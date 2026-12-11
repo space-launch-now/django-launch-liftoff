@@ -15,7 +15,12 @@ class SingletonModel(models.Model):
         pass
 
     @classmethod
+    def seed(cls) -> dict:
+        """Field values for a new row. A subclass overrides this."""
+        return {}
+
+    @classmethod
     def load(cls):
         """Return the row, and make it first if it is missing."""
-        obj, _ = cls.objects.get_or_create(pk=1)
+        obj, _ = cls.objects.get_or_create(pk=1, defaults=cls.seed())
         return obj

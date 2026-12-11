@@ -98,6 +98,20 @@ def prices_from_json(prices: dict[str, dict[str, str]]) -> dict[str, dict[str, D
     }
 
 
+def to_stored(name: str, value: Any) -> Any:
+    """Turn a dict or DEFAULTS value into the value stored on the row."""
+    if name == "PRICES":
+        return prices_to_json(value)
+    if name == "SITES":
+        return list(value)
+    return value
+
+
+def from_stored(name: str, value: Any) -> Any:
+    """Turn a stored row value back into the shape that services uses."""
+    return prices_from_json(value) if name == "PRICES" else value
+
+
 def get(name: str) -> Any:
     """Return one setting.
 
@@ -112,8 +126,7 @@ def get(name: str) -> Any:
         return host_value(name)
     from launch_liftoff.models import LiftoffAdminSettings
 
-    value = LiftoffAdminSettings.read(name.lower())
-    return prices_from_json(value) if name == "PRICES" else value
+    return from_stored(name, LiftoffAdminSettings.read(name.lower()))
 
 
 def notify_mode() -> str:

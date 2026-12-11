@@ -6,7 +6,7 @@ from decimal import Decimal
 import django.core.validators
 from django.db import migrations, models
 
-import launch_liftoff.models
+import launch_liftoff.settings_fields
 
 
 class Migration(migrations.Migration):
@@ -43,9 +43,9 @@ class Migration(migrations.Migration):
                 (
                     "sites",
                     models.JSONField(
-                        default=launch_liftoff.models.default_sites,
+                        default=launch_liftoff.settings_fields.default_sites,
                         help_text="Sites the module may read. Unit: list of sites (youtube, x). Default: ['youtube', 'x'].",
-                        validators=[launch_liftoff.models.known_sites],
+                        validators=[launch_liftoff.settings_fields.known_sites],
                     ),
                 ),
                 (
@@ -54,7 +54,7 @@ class Migration(migrations.Migration):
                         default=datetime.timedelta(seconds=1800),
                         help_text="How long before the window start a watch may begin. Unit: duration, hh:mm:ss. Default: 0:30:00.",
                         validators=[
-                            launch_liftoff.models.positive,
+                            launch_liftoff.settings_fields.positive,
                             django.core.validators.MaxValueValidator(
                                 datetime.timedelta(seconds=18000)
                             ),
@@ -67,7 +67,7 @@ class Migration(migrations.Migration):
                         default=datetime.timedelta(seconds=1800),
                         help_text="How long after the window end a watch may go on. Unit: duration, hh:mm:ss. Default: 0:30:00.",
                         validators=[
-                            launch_liftoff.models.positive,
+                            launch_liftoff.settings_fields.positive,
                             django.core.validators.MaxValueValidator(
                                 datetime.timedelta(seconds=18000)
                             ),
@@ -80,7 +80,7 @@ class Migration(migrations.Migration):
                         default=datetime.timedelta(seconds=600),
                         help_text="Close mode starts this long before NET. Unit: duration, hh:mm:ss. Default: 0:10:00.",
                         validators=[
-                            launch_liftoff.models.positive,
+                            launch_liftoff.settings_fields.positive,
                             django.core.validators.MaxValueValidator(
                                 datetime.timedelta(seconds=6000)
                             ),
@@ -93,7 +93,7 @@ class Migration(migrations.Migration):
                         default=datetime.timedelta(seconds=600),
                         help_text="Close mode ends this long after NET. Unit: duration, hh:mm:ss. Default: 0:10:00.",
                         validators=[
-                            launch_liftoff.models.positive,
+                            launch_liftoff.settings_fields.positive,
                             django.core.validators.MaxValueValidator(
                                 datetime.timedelta(seconds=6000)
                             ),
@@ -106,7 +106,7 @@ class Migration(migrations.Migration):
                         default=datetime.timedelta(seconds=10800),
                         help_text="A NET move longer than this ends the watch. Unit: duration, hh:mm:ss. Default: 3:00:00.",
                         validators=[
-                            launch_liftoff.models.positive,
+                            launch_liftoff.settings_fields.positive,
                             django.core.validators.MaxValueValidator(
                                 datetime.timedelta(days=1, seconds=21600)
                             ),
@@ -119,7 +119,7 @@ class Migration(migrations.Migration):
                         default=datetime.timedelta(seconds=900),
                         help_text="A new attempt needs NET at least this long after the last row ended. Unit: duration, hh:mm:ss. Default: 0:15:00.",
                         validators=[
-                            launch_liftoff.models.positive,
+                            launch_liftoff.settings_fields.positive,
                             django.core.validators.MaxValueValidator(
                                 datetime.timedelta(seconds=9000)
                             ),
@@ -132,7 +132,7 @@ class Migration(migrations.Migration):
                         default=60.0,
                         help_text="Time between steps when NET is far. Unit: seconds. Default: 60.0.",
                         validators=[
-                            launch_liftoff.models.positive,
+                            launch_liftoff.settings_fields.positive,
                             django.core.validators.MaxValueValidator(600.0),
                         ],
                     ),
@@ -143,7 +143,7 @@ class Migration(migrations.Migration):
                         default=15.0,
                         help_text="Time between steps in close mode. Unit: seconds. Default: 15.0.",
                         validators=[
-                            launch_liftoff.models.positive,
+                            launch_liftoff.settings_fields.positive,
                             django.core.validators.MaxValueValidator(150.0),
                         ],
                     ),
@@ -154,7 +154,7 @@ class Migration(migrations.Migration):
                         default=90.0,
                         help_text="The newest frame may be at most this old. Unit: seconds. Default: 90.0.",
                         validators=[
-                            launch_liftoff.models.positive,
+                            launch_liftoff.settings_fields.positive,
                             django.core.validators.MaxValueValidator(900.0),
                         ],
                     ),
@@ -165,7 +165,7 @@ class Migration(migrations.Migration):
                         default=300.0,
                         help_text="Time between live checks during a watch. Unit: seconds. Default: 300.0.",
                         validators=[
-                            launch_liftoff.models.positive,
+                            launch_liftoff.settings_fields.positive,
                             django.core.validators.MaxValueValidator(3000.0),
                         ],
                     ),
@@ -249,9 +249,9 @@ class Migration(migrations.Migration):
                 (
                     "prices",
                     models.JSONField(
-                        default=launch_liftoff.models.default_prices,
+                        default=launch_liftoff.settings_fields.default_prices,
                         help_text="Price of input and output by model. Unit: USD per million tokens, as strings. Default: {'claude-haiku-5-5': {'input': '0.10', 'output': '0.50'}, 'claude-sonnet-5-5': {'input': '2.00', 'output': '10.00'}}.",
-                        validators=[launch_liftoff.models.valid_prices],
+                        validators=[launch_liftoff.settings_fields.valid_prices],
                     ),
                 ),
             ],

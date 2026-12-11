@@ -73,7 +73,7 @@ class LiftoffAdminSettingsForm(forms.ModelForm):
 
     class Meta:
         model = LiftoffAdminSettings
-        fields = [f.name for f in LiftoffAdminSettings._meta.get_fields() if f.name != "id"]
+        fields = LiftoffAdminSettings.setting_fields()
 
 
 @admin.register(LiftoffAdminSettings)
