@@ -1,9 +1,50 @@
 # django-launch-liftoff
 
 Watch one live launch webcast and record one result for each launch attempt: `liftoff`,
-`scrub`, or the reason why the module saw neither. It sends one notification for a liftoff
-and one for a scrub. It never changes a launch status, and it has no job runner and no host
-model inside it. The host says which launches to watch and supplies the notifier.
+`scrub`, or the reason why the module saw neither. It sends a notification for a liftoff, a
+scrub, a hold (once for each hold episode) and a `no_result`. It never changes a launch
+status, and it has no job runner and no host model inside it. The host says which launches to
+watch and supplies the notifier.
+
+Supported: Python 3.13 and 3.14, Django 5.2.
+
+## Install
+
+From a Git tag (not on PyPI). The tag below is a placeholder; use the newest tag. The extras
+are `[anthropic]` (vision backend), `[ytdlp]` (stream source) and `[whisper]` (transcriber).
+
+uv:
+
+```toml
+# pyproject.toml
+[project]
+dependencies = ["django-launch-liftoff[anthropic,ytdlp,whisper]"]
+
+[tool.uv.sources]
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff", tag = "v0.1.0" }
+```
+
+Poetry:
+
+```toml
+[tool.poetry.dependencies]
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff.git", tag = "v0.1.0", extras = ["anthropic", "ytdlp", "whisper"] }
+```
+
+The build needs `git` and network access to GitHub. Leave out any extra you do not use.
+
+Then add the app and migrate:
+
+```python
+INSTALLED_APPS = [
+    # ...
+    "launch_liftoff",
+]
+```
+
+```sh
+python manage.py migrate launch_liftoff
+```
 
 ## Parts
 
@@ -40,6 +81,8 @@ links; anything else is dropped.
 
 ## Settings (`LAUNCH_LIFTOFF`)
 
+Set one dict, `LAUNCH_LIFTOFF`, in the host settings. Every key is optional. The keys are:
+
 `ENABLED` (default `False`), `NOTIFY` (`off`, `log` or `live`; default `off`), `SITES`, `LEAD`,
 `GRACE`, `STEP_FAR`, `STEP_CLOSE`, `MAX_PARALLEL`, `MAX_COST_USD`, `MAX_WATCH_H`, `LONG_DELAY`,
 `MAX_FRAME_AGE`, `REFUSAL_BREAKER_H`, `LIVE_CHECK_EVERY`, `NEW_ATTEMPT_GAP`, `VISION_ERRORS_MAX`,
@@ -52,7 +95,7 @@ links; anything else is dropped.
 
 ## Holds (a change from the plan text)
 
-A hold is a third kind of detection. When the clock shows the same T- value on three reads at
+A hold is a kind of detection, not a result: a hold never counts as a scrub. When the clock shows the same T- value on three reads at
 least 20 seconds apart, the module writes one `LiftoffEvent` and sends one notification of kind
 `hold` for that episode. The clock moving again sets `resolved_at`; a hold still open when the
 watch ends is closed with it. A hold never ends the watch, never gives the outcome `scrub` and
