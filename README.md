@@ -111,16 +111,20 @@ links; anything else is dropped.
 
 ## Settings
 
-Edit the settings in Django admin: **Liftoff settings** is one row. An empty field means
-"use the next source". A value comes from, in this order:
+Edit the settings in Django admin: **Liftoff admin settings** is one row (a singleton, pk 1)
+with one field for each setting below. You cannot add or delete the row in the admin.
 
-1. the admin row (`LiftoffSettings`),
-2. the `LAUNCH_LIFTOFF` dict in the host settings (every key is optional),
-3. the default in `launch_liftoff/conf.py`.
+The row is made on the first read of any setting, from the `LAUNCH_LIFTOFF` dict in the host
+settings over the defaults in `launch_liftoff/conf.py`. **Once the row exists it wins fully.**
+A later change to the `LAUNCH_LIFTOFF` dict is ignored; change the row in the admin instead.
+To seed again from the dict, delete the row in a shell
+(`LiftoffAdminSettings.objects.all().delete()`).
 
-The module reads the row on every call, with no cache, so a change applies to the next watch
-step and needs no restart. Each field refuses a value out of range: counts and durations from
-1 (above zero), `MAX_COST_USD` from 0, and no value above ten times its default.
+The module reads the row on every call, with one query by primary key and no cache, so a
+change applies to the next watch step and needs no restart. Each field refuses a value out of
+range: counts and durations from 1 (above zero), `MAX_COST_USD` from 0, and no value above ten
+times its default. `SITES` is a multiple choice of `youtube` and `x`. `PRICES` must be a dict
+of model names, each with an `input` and an `output` price of zero or more.
 
 | Setting | Default | Admin | Meaning |
 |---|---|---|---|
@@ -143,14 +147,15 @@ step and needs no restart. Each field refuses a value out of range: counts and d
 | `VISION_ERRORS_MAX` | 10 | yes | Vision errors in a row before the row ends `vision_failed`. |
 | `EVIDENCE_DAYS` | 30 days | yes | Days to keep a confirming sheet. |
 | `MAX_COST_USD` | `1.00` | yes | Model cost cap for one watch, in US dollars. |
-| `TRANSCRIBER` | `"faster_whisper"` | no | Dotted name of the transcriber. |
-| `PRICES` | Haiku and Sonnet | no | USD per million tokens, by model name. |
+| `TRANSCRIBER` | `"faster_whisper"` | yes | Name of the transcriber. |
+| `PRICES` | Haiku and Sonnet | yes | USD per million tokens, by model name. Stored as JSON with each price as a string, for example `{"model": {"input": "0.10", "output": "0.50"}}`. |
 
-`TRANSCRIBER` and `PRICES` stay in the dict or the defaults. The Anthropic key and the webhook
-URL stay in the host's secret store; the admin never holds a secret or a prompt.
+The Anthropic key and the webhook URL stay in the host's secret store; the admin never holds a
+secret or a prompt.
 
 ```python
-LAUNCH_LIFTOFF = {"STEP_FAR": 60, "NOTIFY": "log"}  # host settings; the admin row beats this
+# Host settings. Only the seed for the first row; the admin row wins after that.
+LAUNCH_LIFTOFF = {"STEP_FAR": 60, "NOTIFY": "log"}
 ```
 
 Run `python manage.py migrate launch_liftoff` after each upgrade: the settings row needs its
@@ -163,7 +168,8 @@ table, and `conf.get` reads it.
 - `log`: rows are written, the notifier never runs and `notify_error` is `log_only`.
 - `live`: the notifier runs.
 
-`liftoff_replay` ignores the admin row, so its own `--notify` and `ENABLED` always apply.
+`liftoff_replay` ignores the admin row (it reads the dict over the defaults and never touches
+the row), so its own `--notify` and `ENABLED` always apply.
 
 ## Holds (a change from the plan text)
 
