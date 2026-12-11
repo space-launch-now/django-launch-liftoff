@@ -537,23 +537,28 @@ def _listen(
         return None
     ctx.svc["last_transcript_ask"] = iso(ctx.now)
     reply = _ask(ctx, b"", transcript_prompt(_transcript_lines(ctx, buffer)), "strong")
-    call = parse_speech_call(reply.text, at=ctx.now)
-    heard = [
-        f"{name}: {quote}"
-        for name, flag, quote in (
-            ("liftoff", call.lifted_off, call.lifted_quote),
-            ("scrub", call.called_off, call.quote),
-            ("hold", call.hold, call.hold_quote),
-            ("resume", call.resumed, call.resumed_quote),
-        )
-        if flag
-    ]
+    return _place_in_time(ctx, parse_speech_call(reply.text, at=ctx.now), buffer)
+
+
+def _place_in_time(ctx: _Ctx, call: SpeechCall, buffer: Sequence[dict[str, str]]) -> SpeechCall:
+    """Note what the read heard, and date each call by when its words were spoken."""
+    calls = (
+        ("liftoff", call.lifted_off, call.lifted_quote),
+        ("scrub", call.called_off, call.quote),
+        ("hold", call.hold, call.hold_quote),
+        ("resume", call.resumed, call.resumed_quote),
+    )
+    heard = [f"{name}: {quote}" for name, flag, quote in calls if flag]
     ctx.notes.append("speech read: " + ("; ".join(heard) if heard else "nothing"))
+
+    def said(flag: bool, quote: str) -> datetime | None:
+        return _said_at(buffer, quote, default=ctx.now) if flag else None
+
     return dataclasses.replace(
         call,
-        lifted_at=_said_at(buffer, call.lifted_quote, default=ctx.now) if call.lifted_off else None,
-        hold_at=_said_at(buffer, call.hold_quote, default=ctx.now) if call.hold else None,
-        resumed_at=_said_at(buffer, call.resumed_quote, default=ctx.now) if call.resumed else None,
+        lifted_at=said(call.lifted_off, call.lifted_quote),
+        hold_at=said(call.hold, call.hold_quote),
+        resumed_at=said(call.resumed, call.resumed_quote),
     )
 
 

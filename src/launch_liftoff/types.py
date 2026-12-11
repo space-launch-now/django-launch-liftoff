@@ -43,7 +43,6 @@ __all__ = [
     "Notifier",
     "Observation",
     "Progress",
-    "ScrubCall",
     "Segment",
     "SpeechCall",
     "StepResult",
@@ -316,9 +315,6 @@ class SpeechCall:
     resumed_at: datetime | None = None
 
 
-ScrubCall = SpeechCall  # the first name of this type; kept so old callers still work
-
-
 @dataclass(frozen=True)
 class Observation:
     """Everything one step saw. ``evaluate`` takes this; it does no I/O.
@@ -369,6 +365,9 @@ class Progress:
     scrub_calls: list[dict[str, Any]] = field(default_factory=list)
     liftoff_calls: list[dict[str, Any]] = field(default_factory=list)
     hold: dict[str, Any] | None = None
+    hold_closed_at: str | None = (
+        None  # when the last hold ended: older cards and calls do not count
+    )
     recycles: int = 0
     candidate: dict[str, Any] | None = None
     signals: list[str] = field(default_factory=list)
@@ -387,6 +386,7 @@ class Progress:
             "scrub_calls": list(self.scrub_calls),
             "liftoff_calls": list(self.liftoff_calls),
             "hold": self.hold,
+            "hold_closed_at": self.hold_closed_at,
             "recycles": self.recycles,
             "candidate": self.candidate,
             "signals": list(self.signals),

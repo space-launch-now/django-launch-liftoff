@@ -88,11 +88,9 @@ def test_progress_round_trip_keeps_hold_cards_and_liftoff_calls():
     assert old.hold_cards == [] and old.liftoff_calls == []
 
 
-def test_speech_call_defaults_and_the_old_name():
+def test_speech_call_defaults():
     call = types.SpeechCall()
     assert not (call.called_off or call.hold or call.resumed or call.lifted_off)
-    assert types.ScrubCall is types.SpeechCall  # the first name of the type
-    assert types.ScrubCall(called_off=True, quote="scrub").called_off
 
 
 def test_progress_from_empty_and_unknown_keys():

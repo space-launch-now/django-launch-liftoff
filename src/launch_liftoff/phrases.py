@@ -85,6 +85,9 @@ def has_scrub_phrase(text: str) -> bool:
     return bool(scrub_phrase_hits(text))
 
 
+_KINDS = {"scrub": _SCRUB_RE, "hold": _HOLD_RE, "resume": _RESUME_RE, "liftoff": _LIFTOFF_RE}
+
+
 def has_hold_phrase(text: str) -> bool:
     return bool(_HOLD_RE.search(text.lower()))
 
@@ -99,10 +102,8 @@ def has_liftoff_phrase(text: str) -> bool:
 
 def speech_triggers(text: str) -> set[str]:
     """The kinds of speech in ``text``: any of ``scrub``, ``hold``, ``resume``, ``liftoff``."""
-    found = {
-        "scrub": has_scrub_phrase(text),
-        "hold": has_hold_phrase(text),
-        "resume": has_resume_phrase(text),
-        "liftoff": has_liftoff_phrase(text),
-    }
-    return {kind for kind, hit in found.items() if hit}
+    lowered = text.lower()
+    found = {kind for kind, regex in _KINDS.items() if kind != "scrub" and regex.search(lowered)}
+    if has_scrub_phrase(text):
+        found.add("scrub")
+    return found

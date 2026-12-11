@@ -184,7 +184,7 @@ def _ingest_tiles(p: Progress, obs: Observation) -> None:
 
 
 def _ingest_scrub(p: Progress, obs: Observation) -> None:
-    closed = p.extra.get("hold_closed_at")  # cards of a hold that ended are not seen again
+    closed = p.hold_closed_at  # cards of a hold that ended are not seen again
     for tile in obs.tiles:
         if tile.scrub_card and iso(tile.taken_at) not in p.scrub_cards:
             p.scrub_cards.append(iso(tile.taken_at))
@@ -237,11 +237,11 @@ def _ingest_clock(p: Progress, obs: Observation, notes: list[str]) -> None:
 # --- Hold ---------------------------------------------------------------------------------
 
 
-def _hold_cards_signal(p: Progress) -> bool:
-    if len(p.hold_cards) < 2:
+def _cards_span(cards: Sequence[str], gap_s: float) -> bool:
+    """Two or more cards, the first and the last at least ``gap_s`` seconds apart."""
+    if len(cards) < 2:
         return False
-    span = (parse_iso(p.hold_cards[-1]) - parse_iso(p.hold_cards[0])).total_seconds()
-    return span >= HOLD_CARD_GAP_S
+    return (parse_iso(cards[-1]) - parse_iso(cards[0])).total_seconds() >= gap_s
 
 
 def _update_hold(p: Progress, obs: Observation, notes: list[str]) -> tuple[HoldOpened | None, bool]:
@@ -254,11 +254,11 @@ def _update_hold(p: Progress, obs: Observation, notes: list[str]) -> tuple[HoldO
         if call is not None and call.resumed and resumed_at > parse_iso(p.hold["since"]):
             p.hold = None
             p.hold_cards = []  # the cards of this episode must not open the next one
-            p.extra["hold_closed_at"] = iso(obs.observed_at)
+            p.hold_closed_at = iso(obs.observed_at)
             notes.append("hold_resolved")
             return None, True
         return None, False
-    closed = p.extra.get("hold_closed_at")
+    closed = p.hold_closed_at
     hold_at = (call.hold_at or call.at or obs.observed_at) if call else None
     if (
         call is not None
@@ -267,7 +267,7 @@ def _update_hold(p: Progress, obs: Observation, notes: list[str]) -> tuple[HoldO
         and (closed is None or hold_at > parse_iso(closed))
     ):
         quote, first_at = call.hold_quote, hold_at
-    elif _hold_cards_signal(p):
+    elif _cards_span(p.hold_cards, HOLD_CARD_GAP_S):
         quote, first_at = "hold on screen", parse_iso(p.hold_cards[0])
     else:
         return None, False
@@ -465,18 +465,11 @@ def _maybe_candidate(p: Progress, spec: LaunchSpec, now: datetime, notes: list[s
 # --- Scrub --------------------------------------------------------------------------------
 
 
-def _scrub_cards_signal(p: Progress) -> bool:
-    if len(p.scrub_cards) < 2:
-        return False
-    span = (parse_iso(p.scrub_cards[-1]) - parse_iso(p.scrub_cards[0])).total_seconds()
-    return span >= SCRUB_CARD_GAP_S
-
-
 def _scrub_verdict(
     p: Progress, obs: Observation, spec: LaunchSpec, now: datetime, notes: list[str]
 ) -> tuple[str, tuple[str, ...]] | None:
     signals: list[str] = []
-    if _scrub_cards_signal(p):
+    if _cards_span(p.scrub_cards, SCRUB_CARD_GAP_S):
         signals.append("scrub text on screen")
     if p.scrub_calls:
         quote = p.scrub_calls[-1].get("quote", "")

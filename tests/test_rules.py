@@ -371,6 +371,15 @@ def test_a_call_that_holds_and_resumes_opens_nothing():
     assert step(Progress(), obs(call=both, now_s=5)).hold_opened is None
 
 
+def test_a_stale_hold_call_does_not_reopen_a_hold_that_ended():
+    d1 = step(Progress(), obs(call=hold_call(5), now_s=5))
+    d2 = step(d1.progress, obs(call=resume_call(60), now_s=60))
+    # A later read of the same two minutes still holds the old words, spoken at 5 s.
+    stale = step(d2.progress, obs(call=hold_call(5), now_s=100))
+    assert stale.hold_opened is None
+    assert stale.progress.hold is None
+
+
 def test_hold_then_liftoff_ends_liftoff():
     d1 = step(Progress(), obs(call=hold_call(-80), now_s=-80))
     assert d1.hold_opened is not None

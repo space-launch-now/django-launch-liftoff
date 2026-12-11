@@ -152,6 +152,3 @@ def parse_speech_call(text: str, at: datetime | None = None) -> SpeechCall:
         lifted_quote=lifted_quote,
         at=at,
     )
-
-
-parse_scrub_call = parse_speech_call  # the first name of this function
