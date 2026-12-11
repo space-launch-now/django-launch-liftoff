@@ -1,0 +1,113 @@
+from datetime import UTC, datetime
+
+import pytest
+
+from launch_liftoff import errors, types
+from launch_liftoff.types import (
+    ClockReading,
+    Decision,
+    Frame,
+    LiveCheck,
+    Notification,
+    Progress,
+    notification_kind_for,
+)
+
+T0 = datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
+
+
+def test_errors_share_a_base():
+    for exc in (
+        errors.StreamRefused,
+        errors.StreamEnded,
+        errors.NotLive,
+        errors.StreamError,
+        errors.VisionError,
+        errors.BudgetExceeded,
+    ):
+        assert issubclass(exc, errors.LiftoffError)
+
+
+def test_stream_refused_carries_site_and_reason():
+    exc = errors.StreamRefused(site="youtube", reason="HTTP 429")
+    assert exc.site == "youtube"
+    assert exc.reason == "HTTP 429"
+    assert "429" in str(exc)
+
+
+def test_types_reexports_errors():
+    assert types.StreamRefused is errors.StreamRefused
+    assert types.VisionError is errors.VisionError
+
+
+def test_notification_kinds_include_hold():
+    kinds = types.NotificationKind.__args__
+    assert set(kinds) == {"liftoff", "scrub", "hold", "no_result"}
+
+
+def test_notification_kind_for_outcomes():
+    assert notification_kind_for("liftoff") == "liftoff"
+    assert notification_kind_for("scrub") == "scrub"
+    for outcome in (
+        "window_closed",
+        "budget",
+        "timeout",
+        "vision_failed",
+        "stream_ended",
+        "stream_refused",
+    ):
+        assert notification_kind_for(outcome) == "no_result"
+    for outcome in ("not_live", "net_moved", "host_closed", "disabled", None):
+        assert notification_kind_for(outcome) is None
+
+
+def test_no_outcome_is_hold():
+    assert "hold" not in types.OUTCOMES
+
+
+def test_clock_reading_sign():
+    assert ClockReading(seconds=5, text="T+00:00:05").is_plus
+    assert ClockReading(seconds=-192, text="T-00:03:12").is_minus
+    assert ClockReading(seconds=0, text="T+00:00:00").is_plus
+
+
+def test_progress_round_trip():
+    progress = Progress(mode="close", signals=["scrub_card"], hold={"clock_text": "T-00:03:12"})
+    again = Progress.from_dict(progress.to_dict())
+    assert again == progress
+
+
+def test_progress_from_empty_and_unknown_keys():
+    assert Progress.from_dict(None) == Progress()
+    assert Progress.from_dict({"mode": "close", "future_key": 1}).mode == "close"
+
+
+def test_decision_defaults_do_not_end_the_watch():
+    decision = Decision(progress=Progress())
+    assert decision.done is False
+    assert decision.outcome is None
+    assert decision.hold_opened is None
+
+
+def test_frames_and_notification_are_plain_data():
+    frame = Frame(jpeg=b"x", taken_at=T0)
+    assert frame.jpeg == b"x"
+    note = Notification(
+        kind="hold",
+        launch_key="k",
+        launch_name="n",
+        attempt=1,
+        confidence=None,
+        event_seen_at=T0,
+        stream_kind="youtube",
+        lag_note="",
+        detail="T-00:03:12",
+    )
+    assert note.sheet is None
+    assert note.detail == "T-00:03:12"
+
+
+def test_live_check_defaults_to_live():
+    assert LiveCheck(live=True).status == "live"
+    with pytest.raises(AttributeError):
+        LiveCheck(live=True).live = False  # frozen

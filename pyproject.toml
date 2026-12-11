@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "django-launch-liftoff"
+version = "0.1.0"
+description = "Detect liftoff or scrub on a live launch webcast and send one notification."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.13,<3.15"
+dependencies = [
+    "Django>=5.2,<5.3",
+    "Pillow>=11",
+]
+classifiers = [
+    "Framework :: Django :: 5.2",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=0.40"]
+ytdlp = ["yt-dlp"]
+whisper = ["faster-whisper>=1.1"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-django>=4.9",
+    "ruff>=0.8",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/launch_liftoff"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "tests.settings"
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "DJ"]

@@ -1,0 +1,230 @@
+"""Notification build, send and retry, and the per-site circuit breaker (plan 5, 8.4, 11)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import Any
+
+from django.db import transaction
+
+from launch_liftoff import conf
+from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSiteBreaker
+from launch_liftoff.timeutil import to_utc
+from launch_liftoff.types import Deps, Notification, NotificationKind, notification_kind_for
+
+__all__ = [
+    "NO_RESULT_REASONS",
+    "finish_and_notify",
+    "lag_note",
+    "retry_event_notification",
+    "retry_notification",
+]
+
+NO_RESULT_REASONS = {
+    "window_closed": "the window closed with no liftoff and no scrub",
+    "budget": "the cost cap for this attempt was reached",
+    "timeout": "the watch ran out of time",
+    "vision_failed": "the vision model failed too many times in a row",
+    "stream_ended": "the stream ended with no result",
+    "stream_refused": "a site refused the stream",
+}
+
+
+def lag_note(seen_at: datetime | None, lag_s: float | None = None) -> str:
+    """The notification's time text (plan 7.4). It never gives a liftoff time to the second."""
+    if seen_at is None:
+        return "the stream runs behind real time"
+    text = f"seen on the stream at {to_utc(seen_at):%H:%M:%S} UTC; the stream runs behind real time"
+    if lag_s is not None:
+        text += f" (measured lag {lag_s:.0f} s)"
+    return text
+
+
+# --- The notify claim (plan 5 and 11) ---------------------------------------------------------
+
+
+def _claim_and_send(
+    model: Any,
+    pk: Any,
+    build: Callable[[Any], Notification],
+    deps: Deps,
+    *,
+    claim_extra: dict[str, Any] | None = None,
+) -> bool:
+    """Claim once with an atomic UPDATE, then send. True only when the notifier returned.
+
+    NOTIFY ``off`` does nothing. ``log`` claims and records ``log_only`` without a call.
+    A notifier error sets ``notify_error`` and leaves the claim, so nothing sends twice.
+    """
+    mode = conf.notify_mode()
+    if mode == "off":
+        return False
+    objects = model.objects
+    claimed = objects.filter(pk=pk, notify_claimed_at__isnull=True).update(
+        notify_claimed_at=deps.clock(), **(claim_extra or {})
+    )
+    if claimed != 1:
+        return False
+    if mode == "log":
+        objects.filter(pk=pk).update(notify_error="log_only")
+        return False
+    if deps.notifier is None:
+        objects.filter(pk=pk).update(notify_error="no notifier configured")
+        return False
+    try:
+        deps.notifier(build(objects.get(pk=pk)))
+    except Exception as exc:
+        objects.filter(pk=pk).update(notify_error=f"{type(exc).__name__}: {exc}"[:2000])
+        return False
+    objects.filter(pk=pk).update(notified_at=deps.clock(), notify_error="")
+    return True
+
+
+def _svc_of(row: LiftoffDetection) -> dict[str, Any]:
+    return ((row.progress or {}).get("extra") or {}).get("svc") or {}
+
+
+def _detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Notification:
+    svc = _svc_of(row)
+    detail = ""
+    if kind == "no_result":
+        detail = svc.get("detail") or NO_RESULT_REASONS.get(row.outcome or "", row.outcome or "")
+    seen = row.event_seen_at or (row.ended_at if kind in ("liftoff", "scrub") else None)
+    return Notification(
+        kind=kind,
+        launch_key=row.launch_key,
+        launch_name=svc.get("name") or row.launch_key,
+        attempt=row.attempt,
+        confidence=row.confidence or None,
+        event_seen_at=row.event_seen_at,
+        stream_kind=row.stream_kind,
+        lag_note=lag_note(seen, row.lag_s) if kind in ("liftoff", "scrub") else "",
+        signals=tuple((row.progress or {}).get("signals") or ()),
+        sheet=bytes(row.evidence_sheet) if row.evidence_sheet else None,
+        detail=detail,
+    )
+
+
+def finish_and_notify(detection: LiftoffDetection | int, deps: Deps) -> bool:
+    """Claim and send the one notification for a finished row (plan 5, "Stopping a second").
+
+    Returns True only when this call sent it. A second call, a restart or another process
+    changes zero rows and sends nothing.
+    """
+    pk = detection if isinstance(detection, int) else detection.pk
+    row = LiftoffDetection.objects.get(pk=pk)
+    kind = notification_kind_for(row.outcome)
+    if row.state != LiftoffDetection.State.DONE or kind is None:
+        return False
+    if row.outcome == "stream_refused":
+        # The site breaker sends one notice per site per period. This row adds none.
+        site = (_svc_of(row).get("refused") or {}).get("site") or row.stream_kind
+        if site:
+            _notify_refusal(site, row.launch_key, _svc_of(row).get("name", ""), row.attempt, deps)
+        LiftoffDetection.objects.filter(pk=pk, notify_claimed_at__isnull=True).update(
+            notify_kind="no_result", notify_error="covered by the site breaker notice"
+        )
+        return False
+    return _claim_and_send(
+        LiftoffDetection,
+        pk,
+        lambda r: _detection_notification(r, kind),
+        deps,
+        claim_extra={"notify_kind": kind},
+    )
+
+
+def retry_notification(detection_id: int, deps: Deps) -> bool:
+    """A person runs this. Clear the claim and send once more. Nothing calls it by itself."""
+    LiftoffDetection.objects.filter(pk=detection_id).update(
+        notify_claimed_at=None, notified_at=None, notify_error=""
+    )
+    return finish_and_notify(detection_id, deps)
+
+
+def _event_notification(event: LiftoffEvent) -> Notification:
+    detection = event.detection
+    svc = _svc_of(detection)
+    return Notification(
+        kind="hold",
+        launch_key=detection.launch_key,
+        launch_name=svc.get("name") or detection.launch_key,
+        attempt=detection.attempt,
+        confidence=None,
+        event_seen_at=event.first_seen_at,
+        stream_kind=detection.stream_kind,
+        lag_note=lag_note(event.first_seen_at),
+        detail=event.clock_value,
+    )
+
+
+def _notify_event(event_id: int, deps: Deps) -> bool:
+    """Claim and send the hold notification for one episode, on the event row."""
+    return _claim_and_send(
+        LiftoffEvent,
+        event_id,
+        lambda e: _event_notification(
+            LiftoffEvent.objects.select_related("detection").get(pk=e.pk)
+        ),
+        deps,
+    )
+
+
+def retry_event_notification(event_id: int, deps: Deps) -> bool:
+    LiftoffEvent.objects.filter(pk=event_id).update(
+        notify_claimed_at=None, notified_at=None, notify_error=""
+    )
+    return _notify_event(event_id, deps)
+
+
+# --- The site breaker (plan 8.4) ---------------------------------------------------------------
+
+
+def _breaker_active(site: str, now: datetime) -> LiftoffSiteBreaker | None:
+    return LiftoffSiteBreaker.objects.filter(site=site, until__gt=now).first()
+
+
+def _trip_breaker(site: str, reason: str, now: datetime) -> bool:
+    """Start a breaker period for the site. False when a period is already running."""
+    until = now + timedelta(hours=float(conf.get("REFUSAL_BREAKER_H")))
+    with transaction.atomic():
+        breaker = LiftoffSiteBreaker.objects.select_for_update().filter(site=site).first()
+        if breaker is not None and breaker.until > now:
+            return False
+        fresh = {
+            "until": until,
+            "reason": reason[:500],
+            "notify_claimed_at": None,
+            "notified_at": None,
+            "notify_error": "",
+        }
+        if breaker is None:
+            LiftoffSiteBreaker.objects.create(site=site, **fresh)
+        else:
+            for name, value in fresh.items():
+                setattr(breaker, name, value)
+            breaker.save()
+    return True
+
+
+def _notify_refusal(site: str, key: str, name: str, attempt: int, deps: Deps) -> bool:
+    breaker = LiftoffSiteBreaker.objects.filter(site=site).first()
+    if breaker is None:
+        return False
+    hours = conf.get("REFUSAL_BREAKER_H")
+
+    def build(b: LiftoffSiteBreaker) -> Notification:
+        return Notification(
+            kind="no_result",
+            launch_key=key,
+            launch_name=name or key,
+            attempt=attempt,
+            confidence=None,
+            event_seen_at=None,
+            stream_kind=site,
+            lag_note="",
+            detail=f"{site} refused the stream ({b.reason}); no reads from {site} for {hours} h",
+        )
+
+    return _claim_and_send(LiftoffSiteBreaker, breaker.pk, build, deps)
