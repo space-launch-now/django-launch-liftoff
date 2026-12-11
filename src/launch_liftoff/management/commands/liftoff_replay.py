@@ -87,8 +87,16 @@ class Command(BaseCommand):
             "path and returns one, for example "
             "launch_liftoff.testing.recorded_vision_from_directory",
         )
-        parser.add_argument("--window-start", help="Default: NET.")
-        parser.add_argument("--window-end", help="Default: NET plus one hour.")
+        parser.add_argument(
+            "--window-start",
+            help="Launch window start (the watch starts from it). Default: NET. "
+            "It does not limit a liftoff: that is NET minus 2 to plus 2 minutes.",
+        )
+        parser.add_argument(
+            "--window-end",
+            help="Launch window end (the watch stops after it plus the grace). "
+            "Default: NET plus one hour. It does not limit a liftoff.",
+        )
         parser.add_argument("--start", help="Simulated start time. Default: the first frame.")
         parser.add_argument("--notify", choices=["log", "live"], default="log")
         parser.add_argument("--key", default="replay")

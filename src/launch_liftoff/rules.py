@@ -9,7 +9,9 @@ The clock on screen is saved as evidence (``Progress.clock_reads``, the recycle 
 never decides a liftoff, a scrub, a hold or a mode.
 
 How a liftoff is confirmed. The fast model's tiles make a *candidate*: a climb of
-``CLIMB_TILES`` airborne tiles after two pad or ignition tiles, inside the launch window.
+``CLIMB_TILES`` airborne tiles after two pad or ignition tiles, whose first climbing tile is
+within ``LIFTOFF_BEFORE`` before to ``LIFTOFF_AFTER`` after the NET (the NET in the spec of the
+step, so the span follows a NET that the host moves; the launch window does not widen it).
 ``Decision.want_strong_look`` then asks for the strong model to read the sheet. The strong
 reads arrive in ``Observation.strong_reads`` (one entry per look, oldest first). Two looks, the
 second one newer than the first, must both show the climb with the same airborne tiles where
@@ -45,8 +47,8 @@ from launch_liftoff.types import (
 
 CLIMB_TILES = 3  # airborne tiles in a row that make a candidate
 PRE_TILES = 2  # pad or ignition tiles before the climb
-WINDOW_BEFORE = timedelta(minutes=5)  # a climb this long before the window opens is too early
-WINDOW_AFTER = timedelta(minutes=30)
+LIFTOFF_BEFORE = timedelta(minutes=2)  # a climb this long before the NET is too early
+LIFTOFF_AFTER = timedelta(minutes=2)  # a climb this long after the NET is too late
 CANDIDATE_TTL = timedelta(minutes=5)
 STALL_S = 30.0  # a candidate with no airborne tile for this long has not held
 PERSIST_S = 60.0  # the picture holds when the rocket stays airborne this long
@@ -288,9 +290,9 @@ def _airborne(tile: dict[str, Any]) -> bool:
 def _find_climb(
     p: Progress, spec: LaunchSpec, now: datetime, notes: list[str]
 ) -> dict[str, Any] | None:
-    """A run of ``CLIMB_TILES`` airborne tiles after two pad or ignition tiles, inside the
-    window. Return a candidate or None."""
-    lo, hi = spec.window_start - WINDOW_BEFORE, spec.window_end + WINDOW_AFTER
+    """A run of ``CLIMB_TILES`` airborne tiles after two pad or ignition tiles, whose
+    first tile is inside the span around the NET. Return a candidate or None."""
+    lo, hi = spec.net - LIFTOFF_BEFORE, spec.net + LIFTOFF_AFTER
     rejected = set(p.extra.get("rejected_runs", []))
     tiles = p.tiles
     i = PRE_TILES
@@ -310,7 +312,8 @@ def _find_climb(
             continue
         first_at = parse_iso(run[0]["t"])
         if not lo <= first_at <= hi:
-            notes.append(f"climb outside window at {run[0]['t']}")
+            offset = round((first_at - spec.net).total_seconds())
+            notes.append(f"climb outside span at {run[0]['t']}: {offset:+d} s from NET")
             continue
         return {
             "first_climb_at": run[0]["t"],

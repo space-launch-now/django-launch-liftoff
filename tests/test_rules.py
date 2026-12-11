@@ -73,25 +73,54 @@ def test_climb_without_two_pad_tiles_before_is_not_enough():
     assert step(Progress(), obs(tiles)).progress.candidate is None
 
 
-def test_climb_outside_the_time_window_is_rejected():
-    late = 2 * 3600
-    tiles = [t for t in climb_tiles(start=late)]
-    d = step(Progress(), obs(tiles, now_s=late + 30))
+def _first_climb_start(offset_s):
+    """The ``start`` for ``climb_tiles`` that puts the first climbing tile ``offset_s`` from the
+    NET (the climb begins at the fourth tile, 15 s after the start)."""
+    return offset_s - 15
+
+
+def _candidate_at(offset_s, sp=None):
+    start = _first_climb_start(offset_s)
+    return step(Progress(), obs(climb_tiles(start=start), now_s=start + 30), sp)
+
+
+def test_climb_outside_the_span_is_rejected_and_saves_its_offset():
+    d = _candidate_at(2 * 3600)
     assert d.progress.candidate is None
-    assert any("outside window" in n for n in d.evidence["notes"])
-    early = climb_tiles(start=-900)
-    assert step(Progress(), obs(early, now_s=-870)).progress.candidate is None
+    assert any("+7200 s from NET" in n for n in d.evidence["notes"])
+    d = _candidate_at(-900)
+    assert d.progress.candidate is None
+    assert any("-900 s from NET" in n for n in d.evidence["notes"])
 
 
-def test_window_edges_are_accepted():
-    # Five minutes before window_start is the earliest allowed first climbing frame.
-    start = -300 - 15
-    d = step(Progress(), obs(climb_tiles(start=start), now_s=start + 30))
-    assert d.progress.candidate is not None
-    start = -300 - 20
-    assert (
-        step(Progress(), obs(climb_tiles(start=start), now_s=start + 30)).progress.candidate is None
-    )
+def test_span_edges_are_two_minutes_around_the_net():
+    assert _candidate_at(-119).progress.candidate is not None
+    assert _candidate_at(-121).progress.candidate is None
+    assert _candidate_at(119).progress.candidate is not None
+    assert _candidate_at(121).progress.candidate is None
+
+
+def test_a_long_launch_window_does_not_widen_the_span():
+    long_window = spec(window_start=NET - timedelta(hours=2), window_end=NET + timedelta(hours=4))
+    assert _candidate_at(-119, long_window).progress.candidate is not None
+    assert _candidate_at(-121, long_window).progress.candidate is None
+    assert _candidate_at(121, long_window).progress.candidate is None
+    assert _candidate_at(30 * 60, long_window).progress.candidate is None
+
+
+def test_the_span_follows_a_net_that_moves_between_steps():
+    # The climb starts 1 hour after the first NET: too late. LL then moves the NET to the climb.
+    start = _first_climb_start(3600)
+    first = step(Progress(), obs(climb_tiles(start=start), now_s=start + 30))
+    assert first.progress.candidate is None
+    assert any("+3600 s from NET" in n for n in first.evidence["notes"])
+    moved = spec(net=at(3600 + 5))
+    second = step(first.progress, obs(now_s=start + 35), moved)
+    assert second.progress.candidate is not None
+    # And a NET that moves away drops the same climb again.
+    away = spec(net=at(7200))
+    third = step(Progress(), obs(climb_tiles(start=start), now_s=start + 30), away)
+    assert third.progress.candidate is None
 
 
 def test_strong_second_look_is_required():

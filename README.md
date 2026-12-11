@@ -97,11 +97,14 @@ Set one dict, `LAUNCH_LIFTOFF`, in the host settings. Every key is optional. The
 
 No decision uses the launch clock on the screen. The model may read it, and the module saves
 it as evidence, but it never decides a liftoff, a scrub or a hold, and it does not pick close
-mode. The module uses the picture, the speech and the schedule (the launch window).
+mode. The module uses the picture, the speech and the schedule (the NET and the launch window).
 
 - **Liftoff** needs the picture and a second witness. The picture: three tiles in a row where
-  the rocket is rising or flying, after two pad or ignition tiles, inside the launch window
-  (from 5 minutes before it opens to 30 minutes after it closes); then the strong model reads
+  the rocket is rising or flying, after two pad or ignition tiles, and the first of them is
+  from 2 minutes before to 2 minutes after the NET of the launch record (read again at each
+  step, so a NET that moves after a hold moves the span; the launch window does not widen it;
+  a climb outside the span is saved as evidence with its distance from the NET in seconds);
+  then the strong model reads
   the sheet twice, a step apart, and both reads must show the climb. A replay, a graphic, a
   render or an animation is not a climb (the prompt tells the model to call such a tile
   `none`). The second witness is the speech (the commentary says the rocket lifted off, no
