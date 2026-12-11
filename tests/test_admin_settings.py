@@ -1,4 +1,4 @@
-"""The admin-editable settings row: validation, the singleton, the admin and a live watch."""
+"""The singleton settings row: validation, the singleton, the admin and a live watch."""
 
 from datetime import timedelta
 from decimal import Decimal
@@ -10,7 +10,7 @@ from django.core.exceptions import ValidationError
 from django.test import RequestFactory
 
 from launch_liftoff import conf
-from launch_liftoff.models import LiftoffDetection, LiftoffSettings
+from launch_liftoff.models import LiftoffAdminSettings, LiftoffDetection
 from launch_liftoff.services import watch_launch
 from tests.scenario import Rig, timeline
 from tests.test_replay import BACKEND, recording, run  # noqa: F401
@@ -20,7 +20,7 @@ pytestmark = pytest.mark.django_db
 
 @pytest.fixture
 def model_admin():
-    return admin.site._registry[LiftoffSettings]
+    return admin.site._registry[LiftoffAdminSettings]
 
 
 @pytest.fixture
@@ -35,13 +35,33 @@ def request_for_superuser():
 
 
 def test_the_row_is_a_singleton_with_pk_1():
-    first = LiftoffSettings.objects.create(step_far=30)
+    first = LiftoffAdminSettings(step_far=30)
+    first.save()
     assert first.pk == 1
-    second = LiftoffSettings(step_far=40)
+    second = LiftoffAdminSettings(step_far=40)
     second.save()
     assert second.pk == 1
-    assert LiftoffSettings.objects.count() == 1
-    assert LiftoffSettings.objects.get().step_far == 40
+    assert LiftoffAdminSettings.objects.count() == 1
+    assert LiftoffAdminSettings.objects.get().step_far == 40
+
+
+def test_delete_is_a_no_op_and_load_returns_the_same_row():
+    row = LiftoffAdminSettings.load()
+    row.delete()
+    assert LiftoffAdminSettings.objects.count() == 1
+    assert LiftoffAdminSettings.load().pk == 1
+    assert LiftoffAdminSettings.objects.count() == 1
+
+
+def test_load_makes_the_row_from_the_dict_over_the_defaults(settings):
+    settings.LAUNCH_LIFTOFF = {"STEP_FAR": 60, "SITES": ["x"]}
+    row = LiftoffAdminSettings.load()
+    assert row.step_far == 60
+    assert row.sites == ["x"]
+    assert row.step_close == conf.DEFAULTS["STEP_CLOSE"]
+
+
+GOOD_PRICES = {"m": {"input": "0.10", "output": "0.50"}}
 
 
 @pytest.mark.parametrize(
@@ -65,24 +85,37 @@ def test_the_row_is_a_singleton_with_pk_1():
         ("vision_errors_max", 101),
         ("lead", timedelta(0)),
         ("grace", timedelta(hours=6)),
+        ("prices", ["x"]),
+        ("prices", {"m": 1}),
+        ("prices", {"m": {"input": "1"}}),
+        ("prices", {"m": {"input": "-1", "output": "1"}}),
+        ("prices", {"m": {"input": "abc", "output": "1"}}),
+        ("prices", {"m": {"input": "NaN", "output": "1"}}),
+        ("prices", {"m": {"input": None, "output": "1"}}),
+        ("prices", {"m": {"input": "1", "output": "1", "extra": "1"}}),
     ],
 )
 def test_full_clean_refuses_a_value_out_of_range(field, value):
-    row = LiftoffSettings(**{field: value})
+    row = LiftoffAdminSettings(**{field: value})
     with pytest.raises(ValidationError) as caught:
         row.full_clean()
     assert field in caught.value.message_dict
 
 
-def test_full_clean_accepts_a_row_with_every_column_empty_and_the_edge_values():
-    LiftoffSettings().full_clean()
-    LiftoffSettings(
-        step_far=600, max_cost_usd=Decimal("0"), sites=["youtube", "x"], notify="live"
+def test_full_clean_accepts_the_defaults_and_the_edge_values():
+    LiftoffAdminSettings().full_clean()
+    LiftoffAdminSettings(
+        step_far=600,
+        max_cost_usd=Decimal("0"),
+        sites=["youtube", "x"],
+        notify="live",
+        prices=GOOD_PRICES,
+        transcriber="a.b.C",
     ).full_clean()
 
 
 def test_every_field_names_its_default_and_unit_in_the_help_text():
-    for field in LiftoffSettings._meta.get_fields():
+    for field in LiftoffAdminSettings._meta.get_fields():
         if field.name == "id":
             continue
         assert "Default:" in field.help_text and "Unit:" in field.help_text, field.name
@@ -95,6 +128,35 @@ def form_for(model_admin, request, **data):
     return model_admin.get_form(request)(data=data)
 
 
+def full_data(**overrides):
+    row = LiftoffAdminSettings.load()
+    data = {
+        "enabled": "on" if row.enabled else "",
+        "notify": row.notify,
+        "sites": row.sites,
+        "lead": "0:30:00",
+        "grace": "0:30:00",
+        "close_before": "0:10:00",
+        "close_after": "0:10:00",
+        "long_delay": "3:00:00",
+        "new_attempt_gap": "0:15:00",
+        "step_far": "60",
+        "step_close": "15",
+        "max_frame_age": "90",
+        "live_check_every": "300",
+        "max_parallel": "3",
+        "max_watch_h": "8",
+        "refusal_breaker_h": "6",
+        "vision_errors_max": "10",
+        "evidence_days": "30",
+        "max_cost_usd": "1.00",
+        "transcriber": "faster_whisper",
+        "prices": '{"m": {"input": "0.10", "output": "0.50"}}',
+    }
+    data.update(overrides)
+    return data
+
+
 @pytest.mark.parametrize(
     ("data", "field"),
     [
@@ -102,43 +164,51 @@ def form_for(model_admin, request, **data):
         ({"max_cost_usd": "-1"}, "max_cost_usd"),
         ({"notify": "bogus"}, "notify"),
         ({"sites": ["tiktok"]}, "sites"),
+        ({"prices": '{"m": {"input": "-1", "output": "1"}}'}, "prices"),
+        ({"prices": '["x"]'}, "prices"),
     ],
 )
 def test_the_admin_form_refuses_a_bad_value(model_admin, request_for_superuser, data, field):
-    form = form_for(model_admin, request_for_superuser, **data)
+    form = form_for(model_admin, request_for_superuser, **full_data(**data))
     assert not form.is_valid()
     assert field in form.errors
 
 
-def test_the_admin_form_saves_a_good_row_and_an_empty_sites_pick_means_null(
-    model_admin, request_for_superuser
-):
-    form = form_for(model_admin, request_for_superuser, step_far="30", notify="log", sites=["x"])
+def test_the_admin_form_saves_a_good_row(model_admin, request_for_superuser):
+    data = full_data(step_far="30", notify="log", sites=["x"])
+    form = model_admin.get_form(request_for_superuser)(
+        data=data, instance=LiftoffAdminSettings.load()
+    )
     assert form.is_valid(), form.errors
     row = form.save()
-    assert (row.step_far, row.notify, row.sites) == (30, "log", ["x"])
-    cleared = form_for(model_admin, request_for_superuser, step_far="30")
-    assert cleared.is_valid()
-    assert cleared.cleaned_data["sites"] is None
+    assert (row.pk, row.step_far, row.notify, row.sites) == (1, 30, "log", ["x"])
+    assert row.prices == GOOD_PRICES
+    assert conf.get("STEP_FAR") == 30
+    assert conf.get("PRICES") == {"m": {"input": Decimal("0.10"), "output": Decimal("0.50")}}
 
 
-def test_the_form_has_the_four_groups_and_all_nineteen_fields(model_admin, request_for_superuser):
+def test_the_form_has_the_five_groups_and_all_twenty_one_fields(model_admin, request_for_superuser):
     titles = [title for title, _ in model_admin.get_fieldsets(request_for_superuser)]
-    assert titles == ["Switches", "Timing", "Limits", "Sites"]
-    assert len(model_admin.get_form(request_for_superuser).base_fields) == 19
+    assert titles == ["Switches", "Timing", "Limits", "Sites", "Pricing and advanced"]
+    assert len(model_admin.get_form(request_for_superuser).base_fields) == 21
 
 
-def test_the_admin_adds_one_row_and_never_a_second(model_admin, request_for_superuser):
-    assert model_admin.has_add_permission(request_for_superuser) is True
-    LiftoffSettings.objects.create()
+def test_the_admin_has_no_add_and_no_delete_permission(model_admin, request_for_superuser):
     assert model_admin.has_add_permission(request_for_superuser) is False
-
-
-def test_the_admin_never_deletes(model_admin, request_for_superuser):
-    row = LiftoffSettings.objects.create()
+    LiftoffAdminSettings.load()
+    assert model_admin.has_add_permission(request_for_superuser) is False
+    row = LiftoffAdminSettings.load()
     assert model_admin.has_delete_permission(request_for_superuser) is False
     assert model_admin.has_delete_permission(request_for_superuser, row) is False
     assert "delete_selected" not in model_admin.get_actions(request_for_superuser)
+
+
+def test_opening_the_changelist_makes_the_row(model_admin, request_for_superuser, monkeypatch):
+    # The page itself needs URLs; the parent view is stubbed, the row is what is checked.
+    monkeypatch.setattr(admin.ModelAdmin, "changelist_view", lambda *args, **kwargs: None)
+    assert not LiftoffAdminSettings.objects.exists()
+    model_admin.changelist_view(request_for_superuser)
+    assert LiftoffAdminSettings.objects.count() == 1
 
 
 # --- Used by the module ----------------------------------------------
@@ -153,7 +223,7 @@ def test_a_running_watch_uses_the_notify_mode_changed_in_the_row_between_steps(l
         rig.sleep(seconds)
         sleeps.append(seconds)
         if len(sleeps) == 1:  # after the first step, an admin changes the mode
-            LiftoffSettings.objects.create(notify="live")
+            LiftoffAdminSettings.objects.filter(pk=1).update(notify="live")
 
     spec = rig.spec()
     result = watch_launch(lambda: spec, rig.deps, clock=rig.clock, sleep=sleep)
@@ -165,7 +235,8 @@ def test_a_running_watch_uses_the_notify_mode_changed_in_the_row_between_steps(l
 
 def test_the_row_beats_the_dict_in_a_watch_too(liftoff_settings):
     liftoff_settings(NOTIFY="live")
-    LiftoffSettings.objects.create(notify="off")
+    LiftoffAdminSettings.load()
+    LiftoffAdminSettings.objects.filter(pk=1).update(notify="off")
     rig = Rig(timeline())
     result = rig.watch()
     assert result.outcome is None and result.steps == 1
@@ -174,7 +245,10 @@ def test_the_row_beats_the_dict_in_a_watch_too(liftoff_settings):
 
 def test_the_replay_override_wins_over_the_row(recording):  # noqa: F811
     directory, _, _ = recording
-    LiftoffSettings.objects.create(enabled=False, notify="off", step_far=1, max_cost_usd=0)
+    LiftoffAdminSettings.load()
+    LiftoffAdminSettings.objects.filter(pk=1).update(
+        enabled=False, notify="off", step_far=1, max_cost_usd=0
+    )
     text = run(directory, "--backend", BACKEND, "--keep", "--notify", "live")
     assert "notification: liftoff" in text
     assert LiftoffDetection.objects.get(launch_key="replay").outcome == "liftoff"
