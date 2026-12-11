@@ -1,7 +1,8 @@
 """The one place that reads the module settings (plan section 11).
 
-A value comes from the admin row (``LiftoffSettings``), then the ``LAUNCH_LIFTOFF`` dict in
-the host settings, then ``DEFAULTS``. ``TRANSCRIBER`` and ``PRICES`` skip the admin row.
+Every setting is a field on the one ``LiftoffAdminSettings`` row. The row is made on the
+first read, with its fields taken from the ``LAUNCH_LIFTOFF`` dict in the host settings over
+``DEFAULTS``. After that the row wins fully: a later change to the dict is not applied.
 
 Durations that the plan gives as minutes or hours are ``timedelta`` values. Durations
 that the plan gives as seconds are floats in seconds. ``REFUSAL_BREAKER_H`` and
@@ -21,10 +22,6 @@ from django.conf import settings
 
 NOTIFY_MODES = ("off", "log", "live")
 SITES = ("youtube", "x")
-
-# Settings that the admin row does not carry. Every other name in DEFAULTS has one nullable
-# column on ``LiftoffSettings``, named in lower case (a test checks that the two agree).
-DICT_ONLY = frozenset({"TRANSCRIBER", "PRICES"})
 
 _admin_ignored: ContextVar[bool] = ContextVar("launch_liftoff_admin_ignored", default=False)
 
@@ -66,7 +63,7 @@ DEFAULTS: dict[str, Any] = {
 
 @contextmanager
 def ignore_admin() -> Iterator[None]:
-    """Skip the admin row inside the block, so only the dict and DEFAULTS count.
+    """Skip the admin row inside the block: read the dict over DEFAULTS, and never touch the row.
 
     ``liftoff_replay`` uses it so that its own override beats the row.
     """
@@ -77,30 +74,46 @@ def ignore_admin() -> Iterator[None]:
         _admin_ignored.reset(token)
 
 
-def _admin_value(name: str) -> Any:
-    """Return the admin row's value for ``name``, or None if there is no row or no value.
+def host_value(name: str) -> Any:
+    """Return the value from the host's ``LAUNCH_LIFTOFF`` dict over ``DEFAULTS``."""
+    if name not in DEFAULTS:
+        raise KeyError(f"Unknown LAUNCH_LIFTOFF setting: {name}")
+    user = getattr(settings, "LAUNCH_LIFTOFF", None) or {}
+    return user[name] if name in user else DEFAULTS[name]
 
-    One query by primary key on each call and no cache, so a change in the admin applies to
-    the next watch step. The import is here because ``models`` imports this module.
-    """
-    from launch_liftoff.models import LiftoffSettings
 
-    column = name.lower()
-    return LiftoffSettings.objects.filter(pk=1).values_list(column, flat=True).first()
+def prices_to_json(prices: dict[str, dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """Turn the Decimal price table into JSON, with each price as a string."""
+    return {
+        model: {key: str(Decimal(str(value))) for key, value in entry.items()}
+        for model, entry in prices.items()
+    }
+
+
+def prices_from_json(prices: dict[str, dict[str, str]]) -> dict[str, dict[str, Decimal]]:
+    """Turn the stored JSON price table back into the Decimal shape that services uses."""
+    return {
+        model: {key: Decimal(str(value)) for key, value in entry.items()}
+        for model, entry in prices.items()
+    }
 
 
 def get(name: str) -> Any:
-    """Return one setting: the admin row's value, else the host's, else the default."""
+    """Return one setting.
+
+    The value is read from the ``LiftoffAdminSettings`` row, one query by primary key on each
+    call and no cache, so an admin change applies to the next watch step. A missing row is
+    made first, from the host dict over ``DEFAULTS``. Inside ``ignore_admin`` the row is not
+    touched and the host dict over ``DEFAULTS`` is read.
+    """
     if name not in DEFAULTS:
         raise KeyError(f"Unknown LAUNCH_LIFTOFF setting: {name}")
-    if name not in DICT_ONLY and not _admin_ignored.get():
-        value = _admin_value(name)
-        if value is not None:
-            return value
-    user = getattr(settings, "LAUNCH_LIFTOFF", None) or {}
-    if name in user:
-        return user[name]
-    return DEFAULTS[name]
+    if _admin_ignored.get():
+        return host_value(name)
+    from launch_liftoff.models import LiftoffAdminSettings
+
+    value = LiftoffAdminSettings.read(name.lower())
+    return prices_from_json(value) if name == "PRICES" else value
 
 
 def notify_mode() -> str:

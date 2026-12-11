@@ -1,12 +1,15 @@
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models import Q
 
+from launch_liftoff import conf
 from launch_liftoff.conf import DEFAULTS, NOTIFY_MODES, SITES
+from launch_liftoff.singleton import SingletonModel
 
 
 def positive(value) -> None:
@@ -148,16 +151,43 @@ class LiftoffSiteBreaker(models.Model):
         return f"{self.site} until {self.until.isoformat()}"
 
 
+def valid_prices(value) -> None:
+    """Reject a PRICES value that is not {model: {"input": n, "output": n}} with n >= 0."""
+    message = 'Must be {model: {"input": "0.10", "output": "0.50"}}, with prices of zero or more.'
+    if not isinstance(value, dict):
+        raise ValidationError(message)
+    for entry in value.values():
+        if not isinstance(entry, dict) or set(entry) != {"input", "output"}:
+            raise ValidationError(message)
+        for price in entry.values():
+            if isinstance(price, bool) or not isinstance(price, (str, int, float)):
+                raise ValidationError(message)
+            try:
+                number = Decimal(str(price))
+            except InvalidOperation:
+                raise ValidationError(message) from None
+            if not number.is_finite() or number < 0:
+                raise ValidationError(message)
+
+
+def default_sites() -> list[str]:
+    return list(DEFAULTS["SITES"])
+
+
+def default_prices() -> dict[str, dict[str, str]]:
+    return conf.prices_to_json(DEFAULTS["PRICES"])
+
+
 def _help(name: str, unit: str, text: str) -> str:
     """Help text that names the default (from ``conf.DEFAULTS``) and the unit."""
-    return f"{text} Unit: {unit}. Default: {DEFAULTS[name]}."
+    default = default_prices() if name == "PRICES" else DEFAULTS[name]
+    return f"{text} Unit: {unit}. Default: {default}."
 
 
 def _count(name: str, text: str, unit: str = "count") -> models.PositiveIntegerField:
     """A whole number from 1 to ten times the default."""
     return models.PositiveIntegerField(
-        null=True,
-        blank=True,
+        default=DEFAULTS[name],
         validators=[MinValueValidator(1), MaxValueValidator(DEFAULTS[name] * 10)],
         help_text=_help(name, unit, text),
     )
@@ -166,8 +196,7 @@ def _count(name: str, text: str, unit: str = "count") -> models.PositiveIntegerF
 def _seconds(name: str, text: str) -> models.FloatField:
     """A float in seconds, above zero, up to ten times the default."""
     return models.FloatField(
-        null=True,
-        blank=True,
+        default=DEFAULTS[name],
         validators=[positive, MaxValueValidator(DEFAULTS[name] * 10)],
         help_text=_help(name, "seconds", text),
     )
@@ -176,32 +205,29 @@ def _seconds(name: str, text: str) -> models.FloatField:
 def _duration(name: str, text: str) -> models.DurationField:
     """A duration above zero, up to ten times the default."""
     return models.DurationField(
-        null=True,
-        blank=True,
+        default=DEFAULTS[name],
         validators=[positive, MaxValueValidator(DEFAULTS[name] * 10)],
         help_text=_help(name, "duration, hh:mm:ss", text),
     )
 
 
-class LiftoffSettings(models.Model):
-    """The module settings that an admin may change. One row, pk 1.
+class LiftoffAdminSettings(SingletonModel):
+    """Every module setting, as one field each, on one row (pk 1).
 
-    A column that is empty (null) means: use the host's ``LAUNCH_LIFTOFF`` value, then the
-    default. The order is admin row, then ``LAUNCH_LIFTOFF``, then ``conf.DEFAULTS``. The name
-    of each column is the setting name in lower case. ``TRANSCRIBER`` and ``PRICES`` are not
-    here, and no secret or prompt is ever stored here. ``conf.get`` reads the row on every
-    call, so a change applies to the next watch step.
+    The row is made on the first read (``load``), with each field taken from the host's
+    ``LAUNCH_LIFTOFF`` dict over ``conf.DEFAULTS``. After that the row wins fully: a later
+    change to the host dict is not applied. The name of each field is the setting name in
+    lower case. No secret or prompt is stored here. ``conf.get`` reads the row on every call,
+    so a change applies to the next watch step.
     """
 
     enabled = models.BooleanField(
-        null=True,
-        blank=True,
+        default=DEFAULTS["ENABLED"],
         help_text=_help("ENABLED", "yes or no", "Master switch for watching launches."),
     )
-    notify = models.CharField(  # noqa: DJ001
+    notify = models.CharField(
         max_length=8,
-        null=True,
-        blank=True,
+        default=DEFAULTS["NOTIFY"],
         choices=[(mode, mode.capitalize()) for mode in NOTIFY_MODES],
         help_text=_help(
             "NOTIFY",
@@ -211,8 +237,7 @@ class LiftoffSettings(models.Model):
         ),
     )
     sites = models.JSONField(
-        null=True,
-        blank=True,
+        default=default_sites,
         validators=[known_sites],
         help_text=_help("SITES", "list of sites (youtube, x)", "Sites the module may read."),
     )
@@ -242,10 +267,9 @@ class LiftoffSettings(models.Model):
     evidence_days = _count("EVIDENCE_DAYS", "Days to keep a confirming sheet.", "days")
 
     max_cost_usd = models.DecimalField(
-        max_digits=8,
-        decimal_places=2,
-        null=True,
-        blank=True,
+        max_digits=12,
+        decimal_places=6,  # as ``LiftoffDetection.cost_usd``, so a small cap is kept
+        default=DEFAULTS["MAX_COST_USD"],
         validators=[
             MinValueValidator(Decimal(0)),
             MaxValueValidator(DEFAULTS["MAX_COST_USD"] * 10),
@@ -253,13 +277,53 @@ class LiftoffSettings(models.Model):
         help_text=_help("MAX_COST_USD", "US dollars", "Model cost cap for one watch."),
     )
 
+    transcriber = models.CharField(
+        max_length=200,
+        default=DEFAULTS["TRANSCRIBER"],
+        help_text=_help("TRANSCRIBER", "dotted name", "Name of the transcriber."),
+    )
+    prices = models.JSONField(
+        default=default_prices,
+        validators=[valid_prices],
+        help_text=_help(
+            "PRICES", "USD per million tokens, as strings", "Price of input and output by model."
+        ),
+    )
+
     class Meta:
-        verbose_name = "liftoff settings"
-        verbose_name_plural = "liftoff settings"
+        verbose_name = "liftoff admin settings"
+        verbose_name_plural = "liftoff admin settings"
 
     def __str__(self) -> str:
-        return "Liftoff settings"
+        return "Liftoff admin settings"
 
-    def save(self, *args, **kwargs):
-        self.pk = 1
-        super().save(*args, **kwargs)
+    @classmethod
+    def seed(cls) -> dict[str, Any]:
+        """The first values of a new row: the host dict over ``conf.DEFAULTS``."""
+        values = {}
+        for field in cls._meta.get_fields():
+            if field.name == "id":
+                continue
+            value = conf.host_value(field.name.upper())
+            if field.name == "prices":
+                value = conf.prices_to_json(value)
+            elif field.name == "sites":
+                value = list(value)
+            values[field.name] = value
+        return values
+
+    @classmethod
+    def load(cls):
+        """Return the row. A missing row is made from the host dict over ``conf.DEFAULTS``."""
+        row, _ = cls.objects.get_or_create(pk=1, defaults=cls.seed())
+        return row
+
+    @classmethod
+    def read(cls, field: str) -> Any:
+        """Return one field with one query by pk, after the row exists. No cache."""
+        query = cls.objects.filter(pk=1).values_list(field, flat=True)
+        found = list(query[:1])
+        if not found:
+            cls.load()
+            found = list(query[:1])
+        return found[0]

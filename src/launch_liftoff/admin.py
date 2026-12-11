@@ -3,9 +3,9 @@ from django.contrib import admin
 
 from launch_liftoff.conf import SITES
 from launch_liftoff.models import (
+    LiftoffAdminSettings,
     LiftoffDetection,
     LiftoffEvent,
-    LiftoffSettings,
     LiftoffSiteBreaker,
     LiftoffSwitch,
 )
@@ -61,37 +61,35 @@ class LiftoffSiteBreakerAdmin(admin.ModelAdmin):
     list_display = ("site", "until", "reason", "notified_at", "notify_error")
 
 
-class LiftoffSettingsForm(forms.ModelForm):
-    """Pick SITES from a list. No pick means: use the host setting."""
+class LiftoffAdminSettingsForm(forms.ModelForm):
+    """Pick SITES from a list."""
 
     sites = forms.MultipleChoiceField(
         required=False,
         choices=[(site, site) for site in SITES],
         widget=forms.CheckboxSelectMultiple,
-        help_text=LiftoffSettings._meta.get_field("sites").help_text,
+        help_text=LiftoffAdminSettings._meta.get_field("sites").help_text,
     )
 
     class Meta:
-        model = LiftoffSettings
-        fields = [f.name for f in LiftoffSettings._meta.get_fields() if f.name != "id"]
-
-    def clean_sites(self):
-        return self.cleaned_data["sites"] or None
+        model = LiftoffAdminSettings
+        fields = [f.name for f in LiftoffAdminSettings._meta.get_fields() if f.name != "id"]
 
 
-@admin.register(LiftoffSettings)
-class LiftoffSettingsAdmin(admin.ModelAdmin):
-    """The one settings row. An empty field falls through to the host setting, then the default."""
+@admin.register(LiftoffAdminSettings)
+class LiftoffAdminSettingsAdmin(admin.ModelAdmin):
+    """The one settings row. It is made on first read; it cannot be added or deleted here."""
 
-    form = LiftoffSettingsForm
+    form = LiftoffAdminSettingsForm
     list_display = ("__str__", "enabled", "notify", "sites")
     fieldsets = (
         (
             "Switches",
             {
                 "description": (
-                    "An empty field means: use the LAUNCH_LIFTOFF value in the host settings, "
-                    "then the default. A change applies to the next watch step."
+                    "The row was made on first read from the LAUNCH_LIFTOFF dict in the host "
+                    "settings. It now wins: a later change to that dict is not applied. A "
+                    "change here applies to the next watch step."
                 ),
                 "fields": ("enabled", "notify"),
             },
@@ -127,10 +125,15 @@ class LiftoffSettingsAdmin(admin.ModelAdmin):
             },
         ),
         ("Sites", {"fields": ("sites",)}),
+        ("Pricing and advanced", {"fields": ("prices", "transcriber")}),
     )
 
+    def changelist_view(self, request, extra_context=None):
+        LiftoffAdminSettings.load()  # make sure the row exists when the list opens
+        return super().changelist_view(request, extra_context)
+
     def has_add_permission(self, request):
-        return not LiftoffSettings.objects.exists()
+        return False
 
     def has_delete_permission(self, request, obj=None):
         return False
