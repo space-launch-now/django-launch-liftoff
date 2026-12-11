@@ -83,6 +83,7 @@ class TruthVision:
         self.tokens = tokens
         self.transcript_reply = transcript_reply
         self.calls: list[tuple[str, int]] = []
+        self.replies: list[dict] = []  # what a recording of this run would hold
 
     def _times(self, n: int) -> list[datetime]:
         now = self.clock()
@@ -95,7 +96,7 @@ class TruthVision:
         if not image:  # the transcript prompt
             self.calls.append((tier, 0))
             text = self.transcript_reply or '{"called_off": false, "quote": ""}'
-            return VisionReply(text, *self.tokens, model)
+            return self._reply(text, model)
         match = re.search(r"contact sheet of (\d+) frames", prompt)
         n = int(match.group(1)) if match else 1
         source = self.look if tier == "fast" else self.strong
@@ -111,7 +112,13 @@ class TruthVision:
                 )
             )
         self.calls.append((tier, n))
-        return VisionReply(tiles_reply(readings), *self.tokens, model)
+        return self._reply(tiles_reply(readings), model)
+
+    def _reply(self, text: str, model: str) -> VisionReply:
+        self.replies.append(
+            {"text": text, "tokens_in": self.tokens[0], "tokens_out": self.tokens[1]}
+        )
+        return VisionReply(text, *self.tokens, model)
 
 
 @dataclass
