@@ -8,6 +8,7 @@ from launch_liftoff.parse import (
     parse_clock,
     parse_frame,
     parse_scrub_call,
+    parse_speech_call,
     parse_tiles,
 )
 
@@ -134,6 +135,29 @@ def test_called_off_needs_a_quote():
 def test_scrub_call_junk_raises(junk):
     with pytest.raises(VisionError):
         parse_scrub_call(junk)
+
+
+def test_parse_speech_call_reads_all_four_answers_and_each_needs_its_quote():
+    reply = (
+        '{"lifted_off": true, "lifted_quote": "and liftoff", "called_off": false, "quote": "", '
+        '"hold": true, "hold_quote": "hold, hold, hold", "resumed": true, "resumed_quote": ""}'
+    )
+    call = parse_speech_call(reply, at(5))
+    assert (call.lifted_off, call.lifted_quote) == (True, "and liftoff")
+    assert (call.hold, call.hold_quote) == (True, "hold, hold, hold")
+    assert not call.resumed  # true without a quote does not count
+    assert not call.called_off
+    assert call.at == at(5)
+
+
+def test_parse_speech_call_takes_a_reply_with_only_some_keys():
+    call = parse_speech_call('{"hold": true, "hold_quote": "we are holding"}')
+    assert call.hold and not call.lifted_off and not call.called_off
+
+
+def test_hold_card_is_read_from_a_tile():
+    tiles = parse_tiles('{"tiles": [{"state": "pad", "hold_card": true}, {"state": "pad"}]}', TIMES)
+    assert [t.hold_card for t in tiles] == [True, False]
 
 
 def test_extract_json_raises_on_empty():

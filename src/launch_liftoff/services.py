@@ -8,6 +8,8 @@ Changes from the plan text (Caleb, 2026-12-11), also in the README:
 
 - A hold is a third kind of detection. It writes a ``LiftoffEvent`` and sends one notification
   of kind ``hold`` per episode. It never ends the watch and never gives a scrub.
+- No decision uses the clock on the screen (Caleb, 2026-12-11). Liftoff, scrub and hold come
+  from the picture, the speech and the schedule; see ``rules.py`` and the README.
 - ``NOTIFY=off`` runs the switches and the live check only: no frame, no model call and no
   detection row.
 - A row that ended ``disabled`` or ``host_closed`` allows a new attempt at once (it was not an
@@ -50,8 +52,8 @@ from launch_liftoff.notify import (
     retry_event_notification,
     retry_notification,
 )
-from launch_liftoff.parse import parse_frame, parse_scrub_call, parse_tiles
-from launch_liftoff.phrases import has_scrub_phrase
+from launch_liftoff.parse import parse_frame, parse_speech_call, parse_tiles
+from launch_liftoff.phrases import speech_triggers
 from launch_liftoff.prompts import (
     fast_frame_prompt,
     fast_sheet_prompt,
@@ -78,13 +80,15 @@ from launch_liftoff.switches import disable_launch, enable_launch, purge_evidenc
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
 from launch_liftoff.types import (
     RETRYABLE_OUTCOMES,
+    AudioClip,
     Decision,
     Deps,
     LaunchSpec,
     LiveStream,
     Observation,
     Progress,
-    ScrubCall,
+    Segment,
+    SpeechCall,
     StepResult,
     StreamRef,
     TileReading,
@@ -447,10 +451,64 @@ def _strong_look(ctx: _Ctx, got: _Gathered) -> tuple[TileReading, ...]:
     return tuple(parse_tiles(reply.text, got.times))
 
 
+def _remember_segments(
+    ctx: _Ctx, clip: AudioClip, segments: Sequence[Segment]
+) -> list[dict[str, str]]:
+    """Add the new segments of a clip to the transcript buffer, with their wall times, and
+    drop what is older than ``TRANSCRIPT_WINDOW``. Return the segments added.
+
+    A clip overlaps the one before it, so a segment that ends no later than the newest stored
+    end is not added again.
+    """
+    last_end = ctx.svc.get("transcript_end")
+    floor = parse_iso(last_end) + timedelta(seconds=0.5) if last_end else None
+    added: list[dict[str, str]] = []
+    for seg in segments:
+        text = seg.text.strip()
+        if not text:
+            continue
+        end = clip.started_at + timedelta(seconds=seg.end_s)
+        if floor is not None and end <= floor:
+            continue
+        start = clip.started_at + timedelta(seconds=seg.start_s)
+        added.append({"s": iso(start), "e": iso(end), "text": text})
+    cutoff = ctx.now - TRANSCRIPT_WINDOW
+    buffer = [e for e in ctx.svc.get("transcript", []) if parse_iso(e["e"]) >= cutoff]
+    buffer.extend(added)
+    ctx.svc["transcript"] = buffer
+    if added:
+        ctx.svc["transcript_end"] = max(e["e"] for e in added)
+    return added
+
+
+def _transcript_lines(ctx: _Ctx, buffer: Sequence[dict[str, str]]) -> str:
+    """One line per segment for the prompt: how long ago it ended, then the words."""
+    return "\n".join(
+        f"[{max(0.0, (ctx.now - parse_iso(e['e'])).total_seconds()):.0f} s ago] {e['text']}"
+        for e in buffer
+    )
+
+
+def _said_at(buffer: Sequence[dict[str, str]], quote: str, default: datetime) -> datetime:
+    """When the words of a quote were spoken: the end of the newest segment that holds them."""
+    words = re.sub(r"[^a-z0-9 ]", "", quote.lower()).split()
+    probe = " ".join(words[:4])
+    if probe:
+        for entry in reversed(buffer):
+            if probe in re.sub(r"[^a-z0-9 ]", "", entry["text"].lower()):
+                return parse_iso(entry["e"])
+    return default
+
+
 def _listen(
     ctx: _Ctx, stream: LiveStream, mode: str, want_check: bool, step_s: float
-) -> ScrubCall | None:
-    """Plan 9.2: listen in close mode, in far mode after NET, and when the rules ask."""
+) -> SpeechCall | None:
+    """Plan 9.2: listen in close mode, in far mode after NET, and when the rules ask.
+
+    New speech that holds a liftoff, scrub, hold or resume phrase starts one read by the strong
+    model of the last two minutes (at most one read each ``TRANSCRIPT_ASK_GAP``; a read that
+    waits for the gap is done at the next step).
+    """
     transcriber = ctx.deps.transcriber
     if transcriber is None:
         return None
@@ -465,21 +523,38 @@ def _listen(
     except Exception as exc:
         ctx.notes.append(f"audio failed: {type(exc).__name__}: {exc}")
         return None
-    text = " ".join(s.text.strip() for s in segments if s.text.strip())
-    cutoff = ctx.now - TRANSCRIPT_WINDOW
-    buffer = [e for e in ctx.svc.get("transcript", []) if parse_iso(e["t"]) >= cutoff]
-    if text:
-        buffer.append({"t": iso(ctx.now), "text": text})
-    ctx.svc["transcript"] = buffer
+    added = _remember_segments(ctx, clip, segments)
+    buffer = ctx.svc["transcript"]
     window = " ".join(e["text"] for e in buffer)
-    if not (has_scrub_phrase(text) or (want_check and has_scrub_phrase(window))):
+    kinds = speech_triggers(" ".join(e["text"] for e in added))
+    if want_check or ctx.svc.pop("ask_pending", False):
+        kinds |= speech_triggers(window)
+    if not kinds:
         return None
     last = ctx.svc.get("last_transcript_ask")
     if last is not None and ctx.now - parse_iso(last) < TRANSCRIPT_ASK_GAP:
+        ctx.svc["ask_pending"] = True
         return None
     ctx.svc["last_transcript_ask"] = iso(ctx.now)
-    reply = _ask(ctx, b"", transcript_prompt(window), "strong")
-    return parse_scrub_call(reply.text, at=ctx.now)
+    reply = _ask(ctx, b"", transcript_prompt(_transcript_lines(ctx, buffer)), "strong")
+    call = parse_speech_call(reply.text, at=ctx.now)
+    heard = [
+        f"{name}: {quote}"
+        for name, flag, quote in (
+            ("liftoff", call.lifted_off, call.lifted_quote),
+            ("scrub", call.called_off, call.quote),
+            ("hold", call.hold, call.hold_quote),
+            ("resume", call.resumed, call.resumed_quote),
+        )
+        if flag
+    ]
+    ctx.notes.append("speech read: " + ("; ".join(heard) if heard else "nothing"))
+    return dataclasses.replace(
+        call,
+        lifted_at=_said_at(buffer, call.lifted_quote, default=ctx.now) if call.lifted_off else None,
+        hold_at=_said_at(buffer, call.hold_quote, default=ctx.now) if call.hold else None,
+        resumed_at=_said_at(buffer, call.resumed_quote, default=ctx.now) if call.resumed else None,
+    )
 
 
 def _merge(first: Decision, second: Decision) -> Decision:
@@ -747,7 +822,7 @@ def _apply_observation(
                         observed_at=now,
                         mode=mode,  # type: ignore[arg-type]
                         strong_reads=strong_reads,
-                        scrub_call=call,
+                        speech=call,
                     ),
                     ctx,
                 )

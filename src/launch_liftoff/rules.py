@@ -1,15 +1,25 @@
-"""The pure rules (plan sections 7, 9 and 12). No I/O, no Django, no clock.
+"""The pure rules (plan sections 7, 9 and 12, with the 2026-12-11 change: no decision uses the
+on-screen clock). No I/O, no Django, no clock.
 
 ``evaluate(progress, observation, spec, now)`` takes the watch's saved progress and what one
 step saw, and returns a ``Decision``. It never changes its inputs. Part C applies the
 decision to the rows.
 
-How a liftoff is confirmed (plan 7.2, rule 4). The fast model's tiles make a *candidate* when
-rules 1 to 3 hold. ``Decision.want_strong_look`` then asks for the strong model to read the
-sheet. The strong reads arrive in ``Observation.strong_reads`` (one entry per look, oldest
-first, so the look at the candidate's sheet may come in the same step as the look at the
-next sheet). The candidate stores each look. Liftoff is final when two looks, the second one
-newer than the first, both show the climb with the same airborne tiles where they overlap.
+The clock on screen is saved as evidence (``Progress.clock_reads``, the recycle count). It
+never decides a liftoff, a scrub, a hold or a mode.
+
+How a liftoff is confirmed. The fast model's tiles make a *candidate*: a climb of
+``CLIMB_TILES`` airborne tiles after two pad or ignition tiles, inside the launch window.
+``Decision.want_strong_look`` then asks for the strong model to read the sheet. The strong
+reads arrive in ``Observation.strong_reads`` (one entry per look, oldest first). Two looks, the
+second one newer than the first, must both show the climb with the same airborne tiles where
+they overlap. The picture alone is not enough. A second witness is needed: the speech (the
+launch commentary says the rocket lifted off, ``Progress.liftoff_calls``), or a picture that
+holds, that is, the rocket stays airborne for ``PERSIST_S`` seconds. Speech never decides
+alone, because a pre-show reel can say "liftoff" too.
+
+Scrub and hold come from speech and from text on screen. A clock that has stopped is not a
+hold.
 """
 
 from __future__ import annotations
@@ -33,27 +43,22 @@ from launch_liftoff.types import (
     TileReading,
 )
 
-CLIMB_TILES = 3  # rule 1 with a clock
-NO_CLOCK_CLIMB_TILES = 5  # plan 7.3
+CLIMB_TILES = 3  # airborne tiles in a row that make a candidate
 PRE_TILES = 2  # pad or ignition tiles before the climb
-CLOCK_NEAR_S = 30.0  # a T+ tile must lie within this of the climb
-WINDOW_BEFORE = timedelta(minutes=10)
+WINDOW_BEFORE = timedelta(minutes=5)  # a climb this long before the window opens is too early
 WINDOW_AFTER = timedelta(minutes=30)
-NO_CLOCK_WINDOW_BEFORE = timedelta(minutes=5)
-NO_CLOCK_LOOKBACK = timedelta(minutes=10)
 CANDIDATE_TTL = timedelta(minutes=5)
+STALL_S = 30.0  # a candidate with no airborne tile for this long has not held
+PERSIST_S = 60.0  # the picture holds when the rocket stays airborne this long
+PERSIST_SHARE = 0.6  # ... in this share of the tiles
+SPEECH_BEFORE = timedelta(seconds=120)  # a liftoff call this long before the climb still counts
 SCRUB_CARD_GAP_S = 15.0
-HOLD_READS = 3
-HOLD_SPAN_S = 20.0
-RECYCLE_JUMP_S = 10  # a jump back of at least this many seconds is a recycle
-CLOCK_GONE_AFTER = timedelta(minutes=5)
+HOLD_CARD_GAP_S = 15.0
+RECYCLE_JUMP_S = 10  # a jump back of at least this many seconds is a recycle (evidence only)
 MAX_TILES = 180
 MAX_CLOCK_READS = 180
-CLOSE_CLOCK_S = 600  # the clock reads inside T-10:00
-CLOCK_FRESH = timedelta(minutes=2)
+MAX_CALLS = 20
 OVERLAP_S = 1.0  # tiles this close in time are the same frame
-
-SIGNAL_NO_CLOCK = "no clock on screen"
 
 # Defaults for the settings that the host reads from conf; part C passes the real values.
 DEFAULT_GRACE = timedelta(minutes=30)
@@ -77,13 +82,17 @@ def evaluate(
 
     _ingest_tiles(p, observation)
     _ingest_scrub(p, observation)
-    new_reads = _ingest_clock(p, observation, notes)
-    hold_opened, hold_resolved = _update_hold(p, new_reads, notes)
+    _ingest_clock(p, observation, notes)
+    _ingest_liftoff_calls(p, observation)
+    hold_opened, hold_resolved = _update_hold(p, observation, notes)
 
     liftoff = _update_liftoff(p, observation, spec, now, notes)
     if liftoff is not None:
         confidence, event_seen_at, signals = liftoff
         p.mode = "close"
+        if p.hold is not None:
+            p.hold = None
+            hold_resolved = True
         return Decision(
             progress=p,
             done=True,
@@ -129,8 +138,11 @@ def evaluate(
         progress=p,
         hold_opened=hold_opened,
         hold_resolved=hold_resolved,
-        want_strong_look=p.candidate is not None,
-        want_transcript_check=bool(p.scrub_cards) or p.scrub_suspected,
+        want_strong_look=p.candidate is not None and len(p.candidate["looks"]) < 2,
+        want_transcript_check=bool(p.scrub_cards)
+        or p.scrub_suspected
+        or p.hold is not None
+        or p.candidate is not None,
         next_mode=mode,
         evidence=_evidence(p, observation, now, notes),
     )
@@ -144,17 +156,14 @@ def choose_mode(
     close_before: timedelta = DEFAULT_CLOSE_BEFORE,
     close_after: timedelta = DEFAULT_CLOSE_AFTER,
 ) -> Mode:
-    """Plan 7.1: close from NET-10 min to NET+10 min, or while the clock reads inside T-10:00."""
+    """Plan 7.1: close from NET-10 min to NET+10 min, and while a candidate or a hold is open.
+
+    The on-screen clock plays no part (it used to keep close mode when NET had moved).
+    """
     if spec.net - close_before <= now <= spec.net + close_after:
         return "close"
-    if progress.candidate is not None:
+    if progress.candidate is not None or progress.hold is not None:
         return "close"
-    if progress.clock_reads:
-        last = progress.clock_reads[-1]
-        reading = ClockReading(last["seconds"], last.get("text", ""))
-        age = now - parse_iso(last["t"])
-        if reading.is_minus and -CLOSE_CLOCK_S <= reading.seconds < 0 and age <= CLOCK_FRESH:
-            return "close"
     return "far"
 
 
@@ -175,23 +184,38 @@ def _ingest_tiles(p: Progress, obs: Observation) -> None:
 
 
 def _ingest_scrub(p: Progress, obs: Observation) -> None:
+    closed = p.extra.get("hold_closed_at")  # cards of a hold that ended are not seen again
     for tile in obs.tiles:
         if tile.scrub_card and iso(tile.taken_at) not in p.scrub_cards:
             p.scrub_cards.append(iso(tile.taken_at))
+        if tile.hold_card and iso(tile.taken_at) not in p.hold_cards:
+            if closed is None or tile.taken_at > parse_iso(closed):
+                p.hold_cards.append(iso(tile.taken_at))
     p.scrub_cards.sort(key=parse_iso)
-    call = obs.scrub_call
+    p.hold_cards.sort(key=parse_iso)
+    call = obs.speech
     if call is not None and call.called_off:
         entry = {"t": iso(call.at or obs.observed_at), "quote": call.quote}
         if entry not in p.scrub_calls:
             p.scrub_calls.append(entry)
 
 
-def _ingest_clock(p: Progress, obs: Observation, notes: list[str]) -> list[dict[str, Any]]:
-    """Add clock reads newer than the last stored one, count recycles, return the new reads."""
+def _ingest_liftoff_calls(p: Progress, obs: Observation) -> None:
+    call = obs.speech
+    if call is None or not call.lifted_off:
+        return
+    entry = {"t": iso(call.lifted_at or call.at or obs.observed_at), "quote": call.lifted_quote}
+    if entry not in p.liftoff_calls:
+        p.liftoff_calls.append(entry)
+        p.liftoff_calls.sort(key=lambda c: parse_iso(c["t"]))
+        p.liftoff_calls = p.liftoff_calls[-MAX_CALLS:]
+
+
+def _ingest_clock(p: Progress, obs: Observation, notes: list[str]) -> None:
+    """Keep the clock reads newer than the last stored one, as evidence. They decide nothing."""
     fresh = sorted(
         (tile for tile in obs.tiles if tile.clock is not None), key=lambda tile: tile.taken_at
     )
-    new_reads: list[dict[str, Any]] = []
     for tile in fresh:
         assert tile.clock is not None
         if p.clock_reads and parse_iso(p.clock_reads[-1]["t"]) >= tile.taken_at:
@@ -204,68 +228,57 @@ def _ingest_clock(p: Progress, obs: Observation, notes: list[str]) -> list[dict[
                 p.recycles += 1
                 notes.append(f"recycle {prev.text or prev.seconds} -> {cur.text or cur.seconds}")
         p.clock_reads.append(read)
-        new_reads.append(read)
         if p.clock_first_seen_at is None:
             p.clock_first_seen_at = read["t"]
         p.clock_last_seen_at = read["t"]
     p.clock_reads = p.clock_reads[-MAX_CLOCK_READS:]
-    return new_reads
 
 
 # --- Hold ---------------------------------------------------------------------------------
 
 
-def _trailing_run(reads: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The newest reads that all show the same T- value."""
-    run: list[dict[str, Any]] = []
-    for read in reversed(reads):
-        if run and read["seconds"] != run[-1]["seconds"]:
-            break
-        run.append(read)
-    run.reverse()
-    return run
+def _hold_cards_signal(p: Progress) -> bool:
+    if len(p.hold_cards) < 2:
+        return False
+    span = (parse_iso(p.hold_cards[-1]) - parse_iso(p.hold_cards[0])).total_seconds()
+    return span >= HOLD_CARD_GAP_S
 
 
-def _update_hold(
-    p: Progress, new_reads: Sequence[dict[str, Any]], notes: list[str]
-) -> tuple[HoldOpened | None, bool]:
-    """Plan 9.1 S2 with the 2026-12-11 change: open one hold per episode, close it when the
-    clock moves. A hold is not a scrub signal and never ends the watch."""
-    if not p.clock_reads:
-        return None, False
-    run = _trailing_run(p.clock_reads)
-    latest = run[-1]
+def _update_hold(p: Progress, obs: Observation, notes: list[str]) -> tuple[HoldOpened | None, bool]:
+    """Open one hold per episode from speech or from text on screen, close it when the speech
+    says the count resumed. A hold is not a scrub signal and never ends the watch. A clock that
+    stopped is not a hold."""
+    call = obs.speech
     if p.hold is not None:
-        if latest["seconds"] != p.hold.get("seconds"):
+        resumed_at = (call.resumed_at or call.at or obs.observed_at) if call else None
+        if call is not None and call.resumed and resumed_at > parse_iso(p.hold["since"]):
             p.hold = None
+            p.hold_cards = []  # the cards of this episode must not open the next one
+            p.extra["hold_closed_at"] = iso(obs.observed_at)
             notes.append("hold_resolved")
             return None, True
         return None, False
-    if not new_reads:
+    closed = p.extra.get("hold_closed_at")
+    hold_at = (call.hold_at or call.at or obs.observed_at) if call else None
+    if (
+        call is not None
+        and call.hold
+        and not call.resumed
+        and (closed is None or hold_at > parse_iso(closed))
+    ):
+        quote, first_at = call.hold_quote, hold_at
+    elif _hold_cards_signal(p):
+        quote, first_at = "hold on screen", parse_iso(p.hold_cards[0])
+    else:
         return None, False
-    reading = ClockReading(latest["seconds"], latest.get("text", ""))
-    if not reading.is_minus or len(run) < HOLD_READS:
-        return None, False
-    first_at, last_at = parse_iso(run[0]["t"]), parse_iso(run[-1]["t"])
-    if (last_at - first_at).total_seconds() < HOLD_SPAN_S:
-        return None, False
-    text = run[0].get("text") or f"T{reading.seconds}"
-    p.hold = {"clock_text": text, "since": run[0]["t"], "seconds": run[0]["seconds"]}
-    notes.append(f"hold_seen {text}")
-    return HoldOpened(clock_text=text, first_seen_at=first_at), False
+    last_clock = p.clock_reads[-1].get("text", "") if p.clock_reads else ""
+    p.hold = {"clock_text": last_clock, "since": iso(first_at), "quote": quote}
+    p.hold_cards = []
+    notes.append(f"hold_seen {quote}")
+    return HoldOpened(clock_text=last_clock, first_seen_at=first_at, quote=quote), False
 
 
 # --- Liftoff ------------------------------------------------------------------------------
-
-
-def _clock_of(tile: dict[str, Any]) -> ClockReading | None:
-    if tile.get("clock") is None:
-        return None
-    return ClockReading(tile["clock"], tile.get("clock_text", ""))
-
-
-def _clock_in_last_10_min(p: Progress, now: datetime) -> bool:
-    return any(parse_iso(read["t"]) >= now - NO_CLOCK_LOOKBACK for read in p.clock_reads)
 
 
 def _airborne(tile: dict[str, Any]) -> bool:
@@ -275,12 +288,9 @@ def _airborne(tile: dict[str, Any]) -> bool:
 def _find_climb(
     p: Progress, spec: LaunchSpec, now: datetime, notes: list[str]
 ) -> dict[str, Any] | None:
-    """Rules 1 to 3 (and the no-clock variant) on the stored tiles. Return a candidate or None."""
-    clock_mode = _clock_in_last_10_min(p, now)
-    need = CLIMB_TILES if clock_mode else NO_CLOCK_CLIMB_TILES
-    before = WINDOW_BEFORE if clock_mode else NO_CLOCK_WINDOW_BEFORE
-    after = WINDOW_AFTER if clock_mode else timedelta(0)
-    lo, hi = spec.window_start - before, spec.window_end + after
+    """A run of ``CLIMB_TILES`` airborne tiles after two pad or ignition tiles, inside the
+    window. Return a candidate or None."""
+    lo, hi = spec.window_start - WINDOW_BEFORE, spec.window_end + WINDOW_AFTER
     rejected = set(p.extra.get("rejected_runs", []))
     tiles = p.tiles
     i = PRE_TILES
@@ -294,36 +304,17 @@ def _find_climb(
         run = tiles[i:end]
         start_i = i
         i = end
-        if len(run) < need or tiles[start_i]["t"] in rejected:
+        if len(run) < CLIMB_TILES or tiles[start_i]["t"] in rejected:
             continue
         if any(tiles[start_i - k]["state"] not in PRE_LIFTOFF_STATES for k in (1, 2)):
             continue
-        first_at, last_at = parse_iso(run[0]["t"]), parse_iso(run[-1]["t"])
+        first_at = parse_iso(run[0]["t"])
         if not lo <= first_at <= hi:
             notes.append(f"climb outside window at {run[0]['t']}")
             continue
-        near = [
-            t
-            for t in tiles
-            if first_at - timedelta(seconds=CLOCK_NEAR_S)
-            <= parse_iso(t["t"])
-            <= last_at + timedelta(seconds=CLOCK_NEAR_S)
-        ]
-        in_climb = [
-            t
-            for t in tiles
-            if first_at <= parse_iso(t["t"]) <= last_at + timedelta(seconds=CLOCK_NEAR_S)
-        ]
-        if any((c := _clock_of(t)) is not None and c.is_minus for t in in_climb):
-            notes.append(f"T- clock vetoes the climb at {run[0]['t']}")
-            continue
-        if clock_mode and not any((c := _clock_of(t)) is not None and c.is_plus for t in near):
-            notes.append(f"no T+ clock near the climb at {run[0]['t']}")
-            continue
         return {
             "first_climb_at": run[0]["t"],
-            "need": need,
-            "clock_mode": clock_mode,
+            "need": CLIMB_TILES,
             "created_at": iso(now),
             "states": [t["state"] for t in run],
             "looks": [],
@@ -343,19 +334,21 @@ def _look_tiles(read: Sequence[TileReading]) -> list[dict[str, Any]]:
     ]
 
 
-def _look_shows_climb(look: Sequence[dict[str, Any]], need: int) -> bool:
-    """The look has ``need`` airborne tiles in a row, none with a T- clock."""
+def _judge_look(look: Sequence[dict[str, Any]], first_at: datetime, need: int) -> str:
+    """Read one strong look: ``yes`` when it has ``need`` airborne tiles in a row, ``pending``
+    when it does not yet reach far enough past the first climbing tile to tell (fewer than
+    ``need + 1`` tiles from it on), else ``no``."""
     best = run = 0
     for tile in look:
         if _airborne(tile):
             run += 1
             best = max(best, run)
-            clock = _clock_of(tile)
-            if clock is not None and clock.is_minus:
-                return False
         else:
             run = 0
-    return best >= need
+    if best >= need:
+        return "yes"
+    reach = sum(1 for t in look if (parse_iso(t["t"]) - first_at).total_seconds() >= -OVERLAP_S)
+    return "pending" if reach < need + 1 else "no"
 
 
 def _looks_agree(a: Sequence[dict[str, Any]], b: Sequence[dict[str, Any]]) -> bool:
@@ -381,49 +374,84 @@ def _reject_candidate(p: Progress, reason: str, notes: list[str]) -> None:
     p.candidate = None
 
 
+def _stalled(p: Progress) -> bool:
+    """No tile has been airborne for ``STALL_S``: the climb did not hold."""
+    airborne = [parse_iso(t["t"]) for t in p.tiles if _airborne(t)]
+    if not airborne or not p.tiles:
+        return False
+    return (parse_iso(p.tiles[-1]["t"]) - airborne[-1]).total_seconds() >= STALL_S
+
+
+def _picture_held(p: Progress, first_at: datetime) -> float | None:
+    """Seconds the rocket stayed airborne from the first climbing tile, when it held: at least
+    ``PERSIST_S`` long, ``PERSIST_SHARE`` of the tiles airborne and the newest tile airborne."""
+    tiles = [t for t in p.tiles if parse_iso(t["t"]) >= first_at]
+    airborne = [t for t in tiles if _airborne(t)]
+    if not airborne or not _airborne(tiles[-1]):
+        return None
+    span = (parse_iso(airborne[-1]["t"]) - first_at).total_seconds()
+    if span < PERSIST_S or len(airborne) / len(tiles) < PERSIST_SHARE:
+        return None
+    return span
+
+
+def _second_witness(p: Progress, cand: dict[str, Any]) -> tuple[str, str] | None:
+    """Confidence and signal of the second witness: a liftoff call in the speech, else a
+    picture that held."""
+    first_at = parse_iso(cand["first_climb_at"])
+    for call in reversed(p.liftoff_calls):
+        if parse_iso(call["t"]) >= first_at - SPEECH_BEFORE:
+            quote = call.get("quote", "")
+            return "high", f'commentary: "{quote}"' if quote else "commentary said liftoff"
+    held = _picture_held(p, first_at)
+    if held is not None:
+        return "medium", f"picture held for {held:.0f} s"
+    return None
+
+
 def _update_liftoff(
     p: Progress, obs: Observation, spec: LaunchSpec, now: datetime, notes: list[str]
 ) -> tuple[str, datetime, tuple[str, ...]] | None:
     """Make or test the candidate. Return (confidence, time, signals) when liftoff is final."""
     cand = p.candidate
-    if cand is not None and now - parse_iso(cand["created_at"]) > CANDIDATE_TTL:
-        _reject_candidate(p, "second look did not come in time", notes)
-        cand = None
+    if cand is not None:
+        if now - parse_iso(cand["created_at"]) > CANDIDATE_TTL:
+            _reject_candidate(p, "not confirmed in time", notes)
+            cand = None
+        elif _stalled(p) and _second_witness(p, cand) is None:
+            _reject_candidate(p, "the picture did not hold", notes)
+            cand = None
     if cand is None:
         _maybe_candidate(p, spec, now, notes)
         cand = p.candidate
-    if cand is not None:
-        for read in obs.strong_reads:
-            look = _look_tiles(read)
-            if not look:
-                continue
-            if cand["looks"] and _newest(look) <= _newest(cand["looks"][-1]):
-                continue  # the same sheet again: not a second look
-            if not _look_shows_climb(look, cand["need"]):
-                _reject_candidate(p, "strong model did not see the climb", notes)
-                return None
-            if cand["looks"] and not _looks_agree(cand["looks"][-1], look):
-                _reject_candidate(p, "the two strong looks disagree", notes)
-                return None
-            cand["looks"].append(look)
+    if cand is None:
+        return None
+    for read in obs.strong_reads:
         if len(cand["looks"]) >= 2:
-            event_at = parse_iso(cand["first_climb_at"])
-            if cand["clock_mode"]:
-                signals = (
-                    f"{len(cand['states'])} climbing frames",
-                    "T+ clock on screen",
-                    "strong model confirmed twice",
-                )
-                confidence = "high"
-            else:
-                signals = (
-                    f"{len(cand['states'])} climbing frames",
-                    SIGNAL_NO_CLOCK,
-                    "strong model confirmed twice",
-                )
-                confidence = "medium"
-            return confidence, event_at, signals
-    return None
+            break
+        look = _look_tiles(read)
+        if not look:
+            continue
+        if cand["looks"] and _newest(look) <= _newest(cand["looks"][-1]):
+            continue  # the same sheet again: not a second look
+        verdict = _judge_look(look, parse_iso(cand["first_climb_at"]), cand["need"])
+        if verdict == "pending":
+            continue  # the sheet ends too soon after the climb began: look again next step
+        if verdict == "no":
+            _reject_candidate(p, "strong model did not see the climb", notes)
+            return None
+        if cand["looks"] and not _looks_agree(cand["looks"][-1], look):
+            _reject_candidate(p, "the two strong looks disagree", notes)
+            return None
+        cand["looks"].append(look)
+    if len(cand["looks"]) < 2:
+        return None
+    witness = _second_witness(p, cand)
+    if witness is None:
+        return None
+    confidence, signal = witness
+    signals = (f"{len(cand['states'])} climbing frames", signal, "strong model confirmed twice")
+    return confidence, parse_iso(cand["first_climb_at"]), signals
 
 
 def _maybe_candidate(p: Progress, spec: LaunchSpec, now: datetime, notes: list[str]) -> None:
@@ -444,17 +472,6 @@ def _scrub_cards_signal(p: Progress) -> bool:
     return span >= SCRUB_CARD_GAP_S
 
 
-def _clock_gone_or_held(p: Progress, spec: LaunchSpec, now: datetime) -> str | None:
-    """Support for one scrub signal: the clock is gone or held 5 minutes past NET."""
-    if now < spec.net + CLOCK_GONE_AFTER:
-        return None
-    if p.clock_last_seen_at and now - parse_iso(p.clock_last_seen_at) >= CLOCK_GONE_AFTER:
-        return "clock gone for 5 minutes past NET"
-    if p.hold and now - parse_iso(p.hold["since"]) >= CLOCK_GONE_AFTER:
-        return "clock held for 5 minutes past NET"
-    return None
-
-
 def _scrub_verdict(
     p: Progress, obs: Observation, spec: LaunchSpec, now: datetime, notes: list[str]
 ) -> tuple[str, tuple[str, ...]] | None:
@@ -465,9 +482,6 @@ def _scrub_verdict(
         quote = p.scrub_calls[-1].get("quote", "")
         signals.append(f'launch team called off: "{quote}"' if quote else "launch team called off")
     support: list[str] = []
-    gone = _clock_gone_or_held(p, spec, now)
-    if gone:
-        support.append(gone)
     if obs.stream_ended:
         support.append("stream ended")
     if now >= spec.window_end:
@@ -493,4 +507,5 @@ def _evidence(p: Progress, obs: Observation, now: datetime, notes: list[str]) ->
         "scrub_suspected": p.scrub_suspected,
         "recycles": p.recycles,
         "hold": p.hold,
+        "liftoff_calls": len(p.liftoff_calls),
     }

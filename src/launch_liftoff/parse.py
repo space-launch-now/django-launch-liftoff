@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any
 
 from launch_liftoff.errors import VisionError
-from launch_liftoff.types import TILE_STATES, ClockReading, ScrubCall, TileReading, TileState
+from launch_liftoff.types import TILE_STATES, ClockReading, SpeechCall, TileReading, TileState
 
 _FENCE = re.compile(r"```(?:json|JSON)?\s*(.*?)```", re.DOTALL)
 _CLOCK = re.compile(r"^\s*(?:T\s*)?([+\-\u2212\u2013])\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$", re.I)
@@ -112,6 +112,7 @@ def parse_tiles(text: str, times: Sequence[datetime]) -> list[TileReading]:
             clock=parse_clock(entry.get("clock")),
             overlay_text=_strings(entry.get("overlay_text")),
             scrub_card=entry.get("scrub_card") is True,
+            hold_card=entry.get("hold_card") is True,
         )
     if not readings:
         raise VisionError("Reply has no usable tile")
@@ -123,12 +124,34 @@ def parse_frame(text: str, taken_at: datetime) -> TileReading:
     return parse_tiles(text, [taken_at])[0]
 
 
-def parse_scrub_call(text: str, at: datetime | None = None) -> ScrubCall:
-    """Parse the transcript reply. ``called_off`` must be a real boolean."""
+def _quoted(data: dict[str, Any], flag: str, key: str) -> tuple[bool, str]:
+    """A call counts only with its quote (plan 9.1 S3)."""
+    value = data.get(key)
+    quote = value.strip() if isinstance(value, str) else ""
+    return data.get(flag) is True and bool(quote), quote
+
+
+def parse_speech_call(text: str, at: datetime | None = None) -> SpeechCall:
+    """Parse the speech reply. A flag must be a real boolean; a reply with no flag is junk."""
     data = extract_json(text)
-    if not isinstance(data, dict) or not isinstance(data.get("called_off"), bool):
+    flags = ("called_off", "hold", "resumed", "lifted_off")
+    if not isinstance(data, dict) or not any(isinstance(data.get(f), bool) for f in flags):
         raise VisionError("Reply has no called_off answer")
-    quote = data.get("quote")
-    quote = quote.strip() if isinstance(quote, str) else ""
-    # Plan 9.1 S3: a call counts only with the quote.
-    return ScrubCall(called_off=data["called_off"] and bool(quote), quote=quote, at=at)
+    called_off, quote = _quoted(data, "called_off", "quote")
+    hold, hold_quote = _quoted(data, "hold", "hold_quote")
+    resumed, resumed_quote = _quoted(data, "resumed", "resumed_quote")
+    lifted, lifted_quote = _quoted(data, "lifted_off", "lifted_quote")
+    return SpeechCall(
+        called_off=called_off,
+        quote=quote,
+        hold=hold,
+        hold_quote=hold_quote,
+        resumed=resumed,
+        resumed_quote=resumed_quote,
+        lifted_off=lifted,
+        lifted_quote=lifted_quote,
+        at=at,
+    )
+
+
+parse_scrub_call = parse_speech_call  # the first name of this function

@@ -45,6 +45,7 @@ __all__ = [
     "Progress",
     "ScrubCall",
     "Segment",
+    "SpeechCall",
     "StepResult",
     "StreamEnded",
     "StreamError",
@@ -289,15 +290,33 @@ class TileReading:
     clock: ClockReading | None = None
     overlay_text: tuple[str, ...] = ()
     scrub_card: bool = False
+    hold_card: bool = False  # on-screen text says the count is on hold
 
 
 @dataclass(frozen=True)
-class ScrubCall:
-    """The strong model's verdict on the last 2 minutes of transcript (plan 9.1 S3)."""
+class SpeechCall:
+    """The strong model's read of the last 2 minutes of speech (plan 9.1 S3, widened 2026-12-11).
 
-    called_off: bool  # the launch team called off today's attempt
+    Each call counts only with its quote. ``at`` is when the read happened. ``lifted_at``,
+    ``hold_at`` and ``resumed_at`` are when the words of that call were spoken, when the module
+    could place them: the read covers two minutes, so an old call can come back in a later read.
+    """
+
+    called_off: bool = False  # the launch team called off today's attempt
     quote: str = ""
+    hold: bool = False  # the count is on hold now
+    hold_quote: str = ""
+    resumed: bool = False  # the count resumed after a hold
+    resumed_quote: str = ""
+    lifted_off: bool = False  # the speaker says the rocket has lifted off, as it happens
+    lifted_quote: str = ""
     at: datetime | None = None
+    lifted_at: datetime | None = None
+    hold_at: datetime | None = None
+    resumed_at: datetime | None = None
+
+
+ScrubCall = SpeechCall  # the first name of this type; kept so old callers still work
 
 
 @dataclass(frozen=True)
@@ -306,7 +325,8 @@ class Observation:
 
     ``tiles`` come from the fast model, oldest first. ``strong_reads`` holds the strong
     model's reads of a sheet, one entry per look, taken this step (rule 4: the second look
-    is one step later, so the first look lives in ``Progress.candidate``).
+    is one step later, so the first look lives in ``Progress.candidate``). ``speech`` is the
+    strong model's read of the transcript, when this step made one.
     ``frame_times`` are the wall times of every frame taken this step.
     """
 
@@ -314,7 +334,7 @@ class Observation:
     mode: Mode
     tiles: tuple[TileReading, ...] = ()
     strong_reads: tuple[tuple[TileReading, ...], ...] = ()
-    scrub_call: ScrubCall | None = None
+    speech: SpeechCall | None = None
     stream_ended: bool = False
     frame_times: tuple[datetime, ...] = ()
     lag_s: float | None = None
@@ -327,11 +347,13 @@ class Progress:
     All timestamps are ISO 8601 strings in the stored form. Keys of the dict entries:
 
     - ``tiles``: ``{"t": iso, "state": str, "clock": int | None, "clock_text": str}``,
-      the most recent tiles, de-duplicated by ``t``, newest last.
-    - ``clock_reads``: ``{"t": iso, "seconds": int, "text": str}``, newest last.
-    - ``scrub_cards``: ISO times of tiles with ``scrub_card`` true.
+      the most recent tiles, de-duplicated by ``t``, newest last. The clock is evidence only.
+    - ``clock_reads``: ``{"t": iso, "seconds": int, "text": str}``, newest last. Evidence only.
+    - ``scrub_cards`` and ``hold_cards``: ISO times of tiles with ``scrub_card`` or
+      ``hold_card`` true.
     - ``scrub_calls``: ``{"t": iso, "quote": str}`` from the strong transcript read.
-    - ``hold``: None, or ``{"clock_text": str, "since": iso}`` for a hold that is open.
+    - ``liftoff_calls``: ``{"t": iso, "quote": str}``, ``t`` is when the words were spoken.
+    - ``hold``: None, or ``{"clock_text": str, "since": iso, "quote": str}`` for an open hold.
     - ``candidate``: None, or the state of a liftoff candidate waiting for its second look.
     - ``signals``: short strings kept for the notification.
     - ``extra``: free space for rules that need more.
@@ -343,7 +365,9 @@ class Progress:
     clock_first_seen_at: str | None = None
     clock_last_seen_at: str | None = None
     scrub_cards: list[str] = field(default_factory=list)
+    hold_cards: list[str] = field(default_factory=list)
     scrub_calls: list[dict[str, Any]] = field(default_factory=list)
+    liftoff_calls: list[dict[str, Any]] = field(default_factory=list)
     hold: dict[str, Any] | None = None
     recycles: int = 0
     candidate: dict[str, Any] | None = None
@@ -359,7 +383,9 @@ class Progress:
             "clock_first_seen_at": self.clock_first_seen_at,
             "clock_last_seen_at": self.clock_last_seen_at,
             "scrub_cards": list(self.scrub_cards),
+            "hold_cards": list(self.hold_cards),
             "scrub_calls": list(self.scrub_calls),
+            "liftoff_calls": list(self.liftoff_calls),
             "hold": self.hold,
             "recycles": self.recycles,
             "candidate": self.candidate,
@@ -378,10 +404,15 @@ class Progress:
 
 @dataclass(frozen=True)
 class HoldOpened:
-    """A hold the rules just saw (plan 9.1 S2, with the 2026-12-11 change)."""
+    """A hold the rules just saw (plan 9.1 S2, with the 2026-12-11 changes).
+
+    A hold comes from speech or from on-screen text. ``clock_text`` is the last clock value
+    seen on screen, kept as evidence (it can be empty). ``quote`` is the words that called it.
+    """
 
     clock_text: str
     first_seen_at: datetime
+    quote: str = ""
 
 
 @dataclass(frozen=True)

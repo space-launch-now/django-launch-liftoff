@@ -9,9 +9,11 @@ one, so nothing live ever runs by accident. The function
 backend you write may call a model with your own key.
 
 Strict no look-ahead: the file source reveals only frames up to the simulated now, and the
-simulated clock moves only by the watch's own sleeps. The rows are rolled back at the end
-unless you pass ``--keep``. No notifier of the host runs: ``--notify log`` writes the rows,
-``--notify live`` also prints each notification.
+simulated clock moves only by the watch's own sleeps. ``--transcript FILE`` adds speech: a JSON
+list of timed segments (``start_s``, ``end_s``, ``text``, seconds from the first frame). The
+watch hears only the segments that end at or before the simulated now. The rows are rolled
+back at the end unless you pass ``--keep``. No notifier of the host runs: ``--notify log``
+writes the rows, ``--notify live`` also prints each notification.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from launch_liftoff import conf
 from launch_liftoff.models import LiftoffDetection
 from launch_liftoff.services import model_price, watch_launch
 from launch_liftoff.sources.file import FileFrameSource, load_frames
+from launch_liftoff.testing import TranscriptFrameSource, TranscriptTranscriber, load_transcript
 from launch_liftoff.types import Deps, LaunchSpec, Notification, StreamRef, Tier, VisionReply
 
 
@@ -94,6 +97,11 @@ class Command(BaseCommand):
         parser.add_argument(
             "--truth", help="The real first climbing frame (ISO), to print the error."
         )
+        parser.add_argument(
+            "--transcript",
+            help="A JSON transcript (timed segments, seconds from the first frame). The watch "
+            "hears each segment only after it ends, as if the speech were live.",
+        )
         parser.add_argument("--keep", action="store_true", help="Keep the rows in the database.")
 
     def handle(self, *args, **options):
@@ -151,7 +159,21 @@ class Command(BaseCommand):
             simulate_live=True,
             started_at=net - timedelta(minutes=5),
         )
-        deps = Deps(frame_sources=[source], vision=counting, clock=clock, notifier=notifier)
+        transcriber = None
+        if options["transcript"]:
+            try:
+                segments = load_transcript(options["transcript"])
+            except (OSError, ValueError, KeyError) as exc:
+                raise CommandError(f"Cannot read --transcript: {exc}") from exc
+            transcriber = TranscriptTranscriber(segments, frames[0].taken_at, clock)
+            source = TranscriptFrameSource(source, clock)
+        deps = Deps(
+            frame_sources=[source],
+            vision=counting,
+            clock=clock,
+            transcriber=transcriber,
+            notifier=notifier,
+        )
         override = {
             **(getattr(settings, "LAUNCH_LIFTOFF", None) or {}),
             "ENABLED": True,
