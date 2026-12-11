@@ -60,9 +60,39 @@ python manage.py migrate launch_liftoff
 
 ## Run a watch
 
+The names `post_to_staff`, `current_spec`, `specs` and `KEY` are host code. The stubs below
+only show their shape.
+
 ```python
+import time
+
+from django.utils import timezone
+
+from launch_liftoff.backends.anthropic import AnthropicVision
 from launch_liftoff.services import due_watches, watch_launch
-from launch_liftoff.types import Deps
+from launch_liftoff.sources.ytdlp import YtDlpFrameSource
+from launch_liftoff.types import Deps, LaunchSpec, Notification
+
+KEY = "..."  # host code: the Anthropic API key, read from the host's secret store
+
+
+def utcnow():
+    return timezone.now()
+
+
+def post_to_staff(notification: Notification) -> None:
+    """Host code: send the notification, for example to a webhook."""
+
+
+def specs() -> list[LaunchSpec]:
+    """Host code: one LaunchSpec for each launch to consider (use streams_from_vid_urls)."""
+    return []
+
+
+def current_spec(key: str) -> LaunchSpec | None:
+    """Host code: the launch as it is now, or None if the host no longer wants a watch."""
+    return next((s for s in specs() if s.key == key), None)
+
 
 deps = Deps(
     frame_sources=[YtDlpFrameSource("youtube"), YtDlpFrameSource("x")],
@@ -70,7 +100,7 @@ deps = Deps(
     clock=utcnow,
     notifier=post_to_staff,
 )
-for spec in due_watches(specs, utcnow()):  # each minute
+for spec in due_watches(specs(), utcnow()):  # each minute
     watch_launch(lambda: current_spec(spec.key), deps, clock=utcnow, sleep=time.sleep)
 ```
 
@@ -79,19 +109,61 @@ Run `watch_launch` in its own child process, not on a normal job queue (plan 6.1
 `url` key, or plain strings) into stream references: YouTube first, then X broadcast or status
 links; anything else is dropped.
 
-## Settings (`LAUNCH_LIFTOFF`)
+## Settings
 
-Set one dict, `LAUNCH_LIFTOFF`, in the host settings. Every key is optional. The keys are:
+Edit the settings in Django admin: **Liftoff settings** is one row. An empty field means
+"use the next source". A value comes from, in this order:
 
-`ENABLED` (default `False`), `NOTIFY` (`off`, `log` or `live`; default `off`), `SITES`, `LEAD`,
-`GRACE`, `STEP_FAR`, `STEP_CLOSE`, `MAX_PARALLEL`, `MAX_COST_USD`, `MAX_WATCH_H`, `LONG_DELAY`,
-`MAX_FRAME_AGE`, `REFUSAL_BREAKER_H`, `LIVE_CHECK_EVERY`, `NEW_ATTEMPT_GAP`, `VISION_ERRORS_MAX`,
-`EVIDENCE_DAYS`, `TRANSCRIBER` and `PRICES`. See `launch_liftoff/conf.py`.
+1. the admin row (`LiftoffSettings`),
+2. the `LAUNCH_LIFTOFF` dict in the host settings (every key is optional),
+3. the default in `launch_liftoff/conf.py`.
+
+The module reads the row on every call, with no cache, so a change applies to the next watch
+step and needs no restart. Each field refuses a value out of range: counts and durations from
+1 (above zero), `MAX_COST_USD` from 0, and no value above ten times its default.
+
+| Setting | Default | Admin | Meaning |
+|---|---|---|---|
+| `ENABLED` | `False` | yes | Master switch. Off until you turn it on. |
+| `NOTIFY` | `off` | yes | `off`, `log` or `live` (see below). |
+| `SITES` | `["youtube", "x"]` | yes | Sites the module may read: `youtube`, `x`. |
+| `LEAD` | 30 minutes | yes | How long before the window start a watch may begin. |
+| `GRACE` | 30 minutes | yes | How long after the window end a watch may go on. |
+| `CLOSE_BEFORE` | 10 minutes | yes | Close mode starts this long before NET. |
+| `CLOSE_AFTER` | 10 minutes | yes | Close mode ends this long after NET. |
+| `LONG_DELAY` | 3 hours | yes | A NET move longer than this ends the watch. |
+| `NEW_ATTEMPT_GAP` | 15 minutes | yes | A new attempt needs NET this long after the last row ended. |
+| `STEP_FAR` | 60 seconds | yes | Time between steps when NET is far. |
+| `STEP_CLOSE` | 15 seconds | yes | Time between steps in close mode. |
+| `MAX_FRAME_AGE` | 90 seconds | yes | The newest frame may be at most this old. |
+| `LIVE_CHECK_EVERY` | 300 seconds | yes | Time between live checks during a watch. |
+| `MAX_PARALLEL` | 3 | yes | Watches that may run at once. |
+| `MAX_WATCH_H` | 8 hours | yes | A watch ends after this long. |
+| `REFUSAL_BREAKER_H` | 6 hours | yes | A site that refused is not read for this long. |
+| `VISION_ERRORS_MAX` | 10 | yes | Vision errors in a row before the row ends `vision_failed`. |
+| `EVIDENCE_DAYS` | 30 days | yes | Days to keep a confirming sheet. |
+| `MAX_COST_USD` | `1.00` | yes | Model cost cap for one watch, in US dollars. |
+| `TRANSCRIBER` | `"faster_whisper"` | no | Dotted name of the transcriber. |
+| `PRICES` | Haiku and Sonnet | no | USD per million tokens, by model name. |
+
+`TRANSCRIBER` and `PRICES` stay in the dict or the defaults. The Anthropic key and the webhook
+URL stay in the host's secret store; the admin never holds a secret or a prompt.
+
+```python
+LAUNCH_LIFTOFF = {"STEP_FAR": 60, "NOTIFY": "log"}  # host settings; the admin row beats this
+```
+
+Run `python manage.py migrate launch_liftoff` after each upgrade: the settings row needs its
+table, and `conf.get` reads it.
+
+`NOTIFY`:
 
 - `off`: the switches and the live check run; no frame is read, no model is called and no
   detection row is written.
 - `log`: rows are written, the notifier never runs and `notify_error` is `log_only`.
 - `live`: the notifier runs.
+
+`liftoff_replay` ignores the admin row, so its own `--notify` and `ENABLED` always apply.
 
 ## Holds (a change from the plan text)
 
