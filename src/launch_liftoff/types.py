@@ -256,6 +256,9 @@ class Deps:
     clock: Clock
     transcriber: Transcriber | None = None
     notifier: Notifier | None = None
+    # Working state of the service functions in this process: the open streams and the
+    # leases this process holds. Leave it alone; ``watch_step`` fills it.
+    state: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
 # --- Pure-rule inputs and outputs (rules.py) ---------------------------------------------

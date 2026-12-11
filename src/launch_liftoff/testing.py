@@ -10,6 +10,7 @@ import io
 import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
@@ -177,6 +178,31 @@ class FakeTranscriber:
         return list(self._scripts.pop(0) if len(self._scripts) > 1 else self._scripts[0])
 
 
+def _recorded_entry(entry: Any) -> Any:
+    if isinstance(entry, Mapping):
+        return (str(entry["text"]), int(entry.get("tokens_in", 0)), int(entry.get("tokens_out", 0)))
+    return entry
+
+
+def recorded_vision_from_directory(recording: str | Path) -> RecordedVision:
+    """Build ``RecordedVision`` from ``<recording>/replies.json`` (for ``liftoff_replay``).
+
+    The file holds a list (replayed in call order) or an object keyed by image digest. Each
+    entry is the reply text, or ``{"text": ..., "tokens_in": ..., "tokens_out": ...}``.
+    """
+    data = json.loads((Path(recording) / "replies.json").read_text(encoding="utf-8"))
+    if isinstance(data, Mapping) and "replies" in data:
+        data = data["replies"]
+    if isinstance(data, Mapping):
+        replies: Any = {
+            k: [_recorded_entry(e) for e in v] if isinstance(v, list) else _recorded_entry(v)
+            for k, v in data.items()
+        }
+    else:
+        replies = [_recorded_entry(e) for e in data]
+    return RecordedVision(replies)
+
+
 # --- Synthetic frames ---------------------------------------------------------------------
 
 STATE_COLOURS = {
@@ -244,6 +270,7 @@ __all__ = [
     "RecordedVision",
     "StreamError",
     "image_digest",
+    "recorded_vision_from_directory",
     "scrub_reply",
     "stub_frame",
     "stub_frames",
