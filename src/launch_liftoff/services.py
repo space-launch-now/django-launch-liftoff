@@ -578,7 +578,13 @@ def _acquire(ctx: _Ctx) -> _Acq:
     max_age = float(conf.get("MAX_FRAME_AGE"))
 
     def probe(stream: LiveStream) -> Any:
-        return check_live(stream, spec, clock=deps.clock, sleep=ctx.sleep, max_frame_age=max_age)
+        return check_live(
+            stream,
+            spec,
+            clock=lambda: max(now, deps.clock()),
+            sleep=ctx.sleep,
+            max_frame_age=max_age,
+        )
 
     def fail(ref: StreamRef, exc: Exception) -> None:
         details.append(f"{ref.kind}: {exc}")
@@ -660,7 +666,7 @@ def _acquire(ctx: _Ctx) -> _Acq:
 def _ask(ctx: _Ctx, image: bytes, prompt: str, tier: str) -> VisionReply:
     cap = Decimal(str(conf.get("MAX_COST_USD")))
     if ctx.base_cost + ctx.cost >= cap:
-        raise BudgetExceeded(f"cost {ctx.base_cost + ctx.cost} reached the cap {cap}")
+        raise BudgetExceeded(f"MAX_COST_USD reached: {ctx.base_cost + ctx.cost} of {cap}")
     reply = ctx.deps.vision.ask(image, prompt, tier)  # type: ignore[arg-type]
     ctx.calls += 1
     ctx.cost += model_price(reply)
@@ -1043,6 +1049,8 @@ def _run_step(row: LiftoffDetection, ctx: _Ctx, progress: Progress) -> StepResul
                 return _wait(row, ctx, progress, acq.wait_s, acq.detail)
             return _finish_stream_failure(row, ctx, progress, acq)
         assert acq.ref is not None
+        ctx.now = max(ctx.now, deps.clock())  # the live check may have slept
+        now = ctx.now
         mode = choose_mode(
             progress,
             spec,

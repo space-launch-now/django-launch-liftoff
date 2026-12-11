@@ -60,3 +60,14 @@ def make_spec():
         return LaunchSpec(**fields)
 
     return build
+
+
+@pytest.fixture
+def liftoff_settings(settings):
+    """Switch the module on with NOTIFY live. Call it again with overrides to change them."""
+
+    def apply(**overrides):
+        settings.LAUNCH_LIFTOFF = {"ENABLED": True, "NOTIFY": "live", **overrides}
+
+    apply()
+    return apply
