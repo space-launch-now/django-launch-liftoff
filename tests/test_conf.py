@@ -5,6 +5,8 @@ import pytest
 
 from launch_liftoff import conf
 
+pytestmark = pytest.mark.django_db
+
 
 def test_defaults():
     assert conf.get("ENABLED") is False

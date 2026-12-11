@@ -1,5 +1,25 @@
+from datetime import timedelta
+from decimal import Decimal
+
+from django.core.exceptions import ValidationError
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models import Q
+
+from launch_liftoff.conf import DEFAULTS, NOTIFY_MODES, SITES
+
+
+def positive(value) -> None:
+    """Reject zero and below. Used for every duration and every seconds value."""
+    zero = timedelta(0) if isinstance(value, timedelta) else 0
+    if value <= zero:
+        raise ValidationError("Must be greater than zero.")
+
+
+def known_sites(value) -> None:
+    """Reject a SITES value that is not a list of known sites."""
+    if not isinstance(value, list) or not all(site in SITES for site in value):
+        raise ValidationError(f"Must be a list of sites from {list(SITES)}.")
 
 
 class LiftoffDetection(models.Model):
@@ -126,3 +146,120 @@ class LiftoffSiteBreaker(models.Model):
 
     def __str__(self) -> str:
         return f"{self.site} until {self.until.isoformat()}"
+
+
+def _help(name: str, unit: str, text: str) -> str:
+    """Help text that names the default (from ``conf.DEFAULTS``) and the unit."""
+    return f"{text} Unit: {unit}. Default: {DEFAULTS[name]}."
+
+
+def _count(name: str, text: str, unit: str = "count") -> models.PositiveIntegerField:
+    """A whole number from 1 to ten times the default."""
+    return models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(DEFAULTS[name] * 10)],
+        help_text=_help(name, unit, text),
+    )
+
+
+def _seconds(name: str, text: str) -> models.FloatField:
+    """A float in seconds, above zero, up to ten times the default."""
+    return models.FloatField(
+        null=True,
+        blank=True,
+        validators=[positive, MaxValueValidator(DEFAULTS[name] * 10)],
+        help_text=_help(name, "seconds", text),
+    )
+
+
+def _duration(name: str, text: str) -> models.DurationField:
+    """A duration above zero, up to ten times the default."""
+    return models.DurationField(
+        null=True,
+        blank=True,
+        validators=[positive, MaxValueValidator(DEFAULTS[name] * 10)],
+        help_text=_help(name, "duration, hh:mm:ss", text),
+    )
+
+
+class LiftoffSettings(models.Model):
+    """The module settings that an admin may change. One row, pk 1.
+
+    A column that is empty (null) means: use the host's ``LAUNCH_LIFTOFF`` value, then the
+    default. The order is admin row, then ``LAUNCH_LIFTOFF``, then ``conf.DEFAULTS``. The name
+    of each column is the setting name in lower case. ``TRANSCRIBER`` and ``PRICES`` are not
+    here, and no secret or prompt is ever stored here. ``conf.get`` reads the row on every
+    call, so a change applies to the next watch step.
+    """
+
+    enabled = models.BooleanField(
+        null=True,
+        blank=True,
+        help_text=_help("ENABLED", "yes or no", "Master switch for watching launches."),
+    )
+    notify = models.CharField(  # noqa: DJ001
+        max_length=8,
+        null=True,
+        blank=True,
+        choices=[(mode, mode.capitalize()) for mode in NOTIFY_MODES],
+        help_text=_help(
+            "NOTIFY",
+            "mode",
+            "off: no frame is read and no row is written. log: rows are written, no notifier "
+            "runs. live: the notifier runs.",
+        ),
+    )
+    sites = models.JSONField(
+        null=True,
+        blank=True,
+        validators=[known_sites],
+        help_text=_help("SITES", "list of sites (youtube, x)", "Sites the module may read."),
+    )
+
+    lead = _duration("LEAD", "How long before the window start a watch may begin.")
+    grace = _duration("GRACE", "How long after the window end a watch may go on.")
+    close_before = _duration("CLOSE_BEFORE", "Close mode starts this long before NET.")
+    close_after = _duration("CLOSE_AFTER", "Close mode ends this long after NET.")
+    long_delay = _duration("LONG_DELAY", "A NET move longer than this ends the watch.")
+    new_attempt_gap = _duration(
+        "NEW_ATTEMPT_GAP", "A new attempt needs NET at least this long after the last row ended."
+    )
+
+    step_far = _seconds("STEP_FAR", "Time between steps when NET is far.")
+    step_close = _seconds("STEP_CLOSE", "Time between steps in close mode.")
+    max_frame_age = _seconds("MAX_FRAME_AGE", "The newest frame may be at most this old.")
+    live_check_every = _seconds("LIVE_CHECK_EVERY", "Time between live checks during a watch.")
+
+    max_parallel = _count("MAX_PARALLEL", "Watches that may run at once.", "watches")
+    max_watch_h = _count("MAX_WATCH_H", "A watch ends after this long.", "hours")
+    refusal_breaker_h = _count(
+        "REFUSAL_BREAKER_H", "A site that refused is not read for this long.", "hours"
+    )
+    vision_errors_max = _count(
+        "VISION_ERRORS_MAX", "Vision errors in a row before the watch ends.", "errors"
+    )
+    evidence_days = _count("EVIDENCE_DAYS", "Days to keep a confirming sheet.", "days")
+
+    max_cost_usd = models.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[
+            MinValueValidator(Decimal(0)),
+            MaxValueValidator(DEFAULTS["MAX_COST_USD"] * 10),
+        ],
+        help_text=_help("MAX_COST_USD", "US dollars", "Model cost cap for one watch."),
+    )
+
+    class Meta:
+        verbose_name = "liftoff settings"
+        verbose_name_plural = "liftoff settings"
+
+    def __str__(self) -> str:
+        return "Liftoff settings"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)

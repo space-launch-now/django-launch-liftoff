@@ -1,4 +1,7 @@
-"""The one place that reads the LAUNCH_LIFTOFF settings dict (plan section 11).
+"""The one place that reads the module settings (plan section 11).
+
+A value comes from the admin row (``LiftoffSettings``), then the ``LAUNCH_LIFTOFF`` dict in
+the host settings, then ``DEFAULTS``. ``TRANSCRIBER`` and ``PRICES`` skip the admin row.
 
 Durations that the plan gives as minutes or hours are ``timedelta`` values. Durations
 that the plan gives as seconds are floats in seconds. ``REFUSAL_BREAKER_H`` and
@@ -7,6 +10,9 @@ that the plan gives as seconds are floats in seconds. ``REFUSAL_BREAKER_H`` and
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -14,13 +20,20 @@ from typing import Any
 from django.conf import settings
 
 NOTIFY_MODES = ("off", "log", "live")
+SITES = ("youtube", "x")
+
+# Settings that the admin row does not carry. Every other name in DEFAULTS has one nullable
+# column on ``LiftoffSettings``, named in lower case (a test checks that the two agree).
+DICT_ONLY = frozenset({"TRANSCRIBER", "PRICES"})
+
+_admin_ignored: ContextVar[bool] = ContextVar("launch_liftoff_admin_ignored", default=False)
 
 DEFAULTS: dict[str, Any] = {
     # Off until Tasks#1794.
     "ENABLED": False,
     # off: nothing written after the live check. log: rows written, notifier not called.
     "NOTIFY": "off",
-    "SITES": ["youtube", "x"],
+    "SITES": list(SITES),
     "LEAD": timedelta(minutes=30),
     "GRACE": timedelta(minutes=30),
     "STEP_FAR": 60.0,
@@ -51,10 +64,39 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
+@contextmanager
+def ignore_admin() -> Iterator[None]:
+    """Skip the admin row inside the block, so only the dict and DEFAULTS count.
+
+    ``liftoff_replay`` uses it so that its own override beats the row.
+    """
+    token = _admin_ignored.set(True)
+    try:
+        yield
+    finally:
+        _admin_ignored.reset(token)
+
+
+def _admin_value(name: str) -> Any:
+    """Return the admin row's value for ``name``, or None if there is no row or no value.
+
+    One query by primary key on each call and no cache, so a change in the admin applies to
+    the next watch step. The import is here because ``models`` imports this module.
+    """
+    from launch_liftoff.models import LiftoffSettings
+
+    column = name.lower()
+    return LiftoffSettings.objects.filter(pk=1).values_list(column, flat=True).first()
+
+
 def get(name: str) -> Any:
-    """Return one setting: the host's value if given, else the default."""
+    """Return one setting: the admin row's value, else the host's, else the default."""
     if name not in DEFAULTS:
         raise KeyError(f"Unknown LAUNCH_LIFTOFF setting: {name}")
+    if name not in DICT_ONLY and not _admin_ignored.get():
+        value = _admin_value(name)
+        if value is not None:
+            return value
     user = getattr(settings, "LAUNCH_LIFTOFF", None) or {}
     if name in user:
         return user[name]
