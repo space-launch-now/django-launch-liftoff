@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSwitch
+from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSiteBreaker, LiftoffSwitch
 
 
 class LiftoffEventInline(admin.TabularInline):
@@ -46,3 +46,8 @@ class LiftoffSwitchAdmin(admin.ModelAdmin):
     list_display = ("launch_key", "enabled", "reason", "set_by", "set_at")
     list_filter = ("enabled",)
     search_fields = ("launch_key",)
+
+
+@admin.register(LiftoffSiteBreaker)
+class LiftoffSiteBreakerAdmin(admin.ModelAdmin):
+    list_display = ("site", "until", "reason", "notified_at", "notify_error")

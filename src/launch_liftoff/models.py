@@ -108,3 +108,21 @@ class LiftoffSwitch(models.Model):
 
     def __str__(self) -> str:
         return f"{self.launch_key} {'on' if self.enabled else 'off'}"
+
+
+class LiftoffSiteBreaker(models.Model):
+    """The refusal breaker for one site (plan section 8.4).
+
+    After a refusal the module reads nothing from the site until ``until``. The staff
+    notification for the period is claimed on this row, so it goes once per site per period.
+    """
+
+    site = models.CharField(max_length=16, unique=True)
+    until = models.DateTimeField()
+    reason = models.TextField(blank=True, default="")
+    notify_claimed_at = models.DateTimeField(null=True, blank=True)
+    notified_at = models.DateTimeField(null=True, blank=True)
+    notify_error = models.TextField(blank=True, default="")
+
+    def __str__(self) -> str:
+        return f"{self.site} until {self.until.isoformat()}"
