@@ -56,7 +56,13 @@ _REFUSAL_MARKERS = (
     "login required",
     "forbidden",
 )
-_UPCOMING_MARKERS = ("is upcoming", "will begin in", "premieres in", "live event will begin")
+_UPCOMING_MARKERS = (
+    "is upcoming",
+    "is_upcoming",
+    "will begin in",
+    "premieres in",
+    "live event will begin",
+)
 _ENDED_MARKERS = ("was live", "post_live", "live event has ended", "recording is not available")
 
 
