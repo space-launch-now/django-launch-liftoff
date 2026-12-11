@@ -21,8 +21,8 @@ import re
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from urllib.parse import urlparse
 
@@ -38,11 +38,17 @@ from launch_liftoff.errors import (
     VisionError,
 )
 from launch_liftoff.live_check import UPCOMING_RECHECK_S, check_live
-from launch_liftoff.models import (
-    LiftoffDetection,
-    LiftoffEvent,
-    LiftoffSiteBreaker,
-    LiftoffSwitch,
+from launch_liftoff.models import LiftoffDetection, LiftoffSwitch
+from launch_liftoff.notify import (
+    NO_RESULT_REASONS,  # noqa: F401  re-exported
+    _breaker_active,
+    _notify_event,  # noqa: F401  re-exported
+    _notify_refusal,
+    _trip_breaker,
+    finish_and_notify,
+    lag_note,
+    retry_event_notification,
+    retry_notification,
 )
 from launch_liftoff.parse import parse_frame, parse_scrub_call, parse_tiles
 from launch_liftoff.phrases import has_scrub_phrase
@@ -54,14 +60,28 @@ from launch_liftoff.prompts import (
 )
 from launch_liftoff.rules import choose_mode, evaluate
 from launch_liftoff.sheet import build_sheet
+from launch_liftoff.store import (
+    EVIDENCE_KEEP,  # noqa: F401  re-exported
+    LEASE_MIN_S,
+    _apply_events,
+    _end_row,
+    _finish_decision,
+    _finish_with,
+    _held,
+    _money,
+    _new_row,
+    _release,
+    _save_progress,
+    _streams,
+)
+from launch_liftoff.switches import disable_launch, enable_launch, purge_evidence
+from launch_liftoff.timeutil import iso, parse_iso, to_utc
 from launch_liftoff.types import (
     RETRYABLE_OUTCOMES,
     Decision,
     Deps,
     LaunchSpec,
     LiveStream,
-    Notification,
-    NotificationKind,
     Observation,
     Progress,
     ScrubCall,
@@ -70,7 +90,6 @@ from launch_liftoff.types import (
     TileReading,
     VisionReply,
     WatchResult,
-    notification_kind_for,
 )
 
 __all__ = [
@@ -90,47 +109,15 @@ __all__ = [
 ]
 
 LEASED = "leased"
-LEASE_MIN_S = 180.0
 FAR_FRAME_STEP_S = 60.0
 CLOSE_TILES = 9
 CLOSE_TILE_STEP_S = 5.0
 TRANSCRIPT_WINDOW = timedelta(minutes=2)
 TRANSCRIPT_ASK_GAP = timedelta(seconds=30)
-EVIDENCE_KEEP = 20
 SOFT_ERRORS_MAX = 10
-NO_RESULT_REASONS = {
-    "window_closed": "the window closed with no liftoff and no scrub",
-    "budget": "the cost cap for this attempt was reached",
-    "timeout": "the watch ran out of time",
-    "vision_failed": "the vision model failed too many times in a row",
-    "stream_ended": "the stream ended with no result",
-    "stream_refused": "a site refused the stream",
-}
 
 
 # --- Small helpers ---------------------------------------------------------------------------
-
-
-def _iso(value: datetime) -> str:
-    return value.isoformat()
-
-
-def _dt(value: str) -> datetime:
-    return datetime.fromisoformat(value)
-
-
-def _utc(value: datetime) -> datetime:
-    return value.astimezone(UTC)
-
-
-def lag_note(seen_at: datetime | None, lag_s: float | None = None) -> str:
-    """The notification's time text (plan 7.4). It never gives a liftoff time to the second."""
-    if seen_at is None:
-        return "the stream runs behind real time"
-    text = f"seen on the stream at {_utc(seen_at):%H:%M:%S} UTC; the stream runs behind real time"
-    if lag_s is not None:
-        text += f" (measured lag {lag_s:.0f} s)"
-    return text
 
 
 def model_price(reply: VisionReply) -> Decimal:
@@ -148,48 +135,8 @@ def model_price(reply: VisionReply) -> Decimal:
     return total / Decimal(1_000_000)
 
 
-def _money(value: Decimal) -> Decimal:
-    return value.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
-
-
 def _step_seconds(mode: str) -> float:
     return float(conf.get("STEP_CLOSE" if mode == "close" else "STEP_FAR"))
-
-
-def _lease_seconds(next_in_s: float) -> float:
-    return max(3 * next_in_s, LEASE_MIN_S)
-
-
-# --- Switches, streams_from_vid_urls, purge --------------------------------------------------
-
-
-def disable_launch(key: str, reason: str = "", by: str = "") -> LiftoffSwitch:
-    """Turn the launch off. A watch in progress ends at its next step with ``disabled``."""
-    switch, _ = LiftoffSwitch.objects.update_or_create(
-        launch_key=key, defaults={"enabled": False, "reason": reason, "set_by": by}
-    )
-    return switch
-
-
-def enable_launch(key: str, by: str = "") -> LiftoffSwitch:
-    switch, _ = LiftoffSwitch.objects.update_or_create(
-        launch_key=key, defaults={"enabled": True, "reason": "", "set_by": by}
-    )
-    return switch
-
-
-def purge_evidence(older_than: datetime | timedelta, *, now: datetime | None = None) -> int:
-    """Clear ``evidence_sheet`` on rows that ended before the cutoff. Returns the row count.
-
-    ``older_than`` is a cutoff time, or a ``timedelta`` back from ``now``.
-    """
-    if isinstance(older_than, timedelta):
-        if now is None:
-            raise ValueError("purge_evidence needs now when older_than is a timedelta")
-        older_than = now - older_than
-    return LiftoffDetection.objects.filter(
-        ended_at__lt=older_than, evidence_sheet__isnull=False
-    ).update(evidence_sheet=None)
 
 
 _YOUTUBE_HOSTS = {
@@ -300,195 +247,6 @@ def due_watches(specs: Iterable[LaunchSpec], now: datetime) -> list[LaunchSpec]:
     return due
 
 
-# --- The notify claim (plan 5 and 11) ---------------------------------------------------------
-
-
-def _claim_and_send(
-    model: Any,
-    pk: Any,
-    build: Callable[[Any], Notification],
-    deps: Deps,
-    *,
-    claim_extra: dict[str, Any] | None = None,
-) -> bool:
-    """Claim once with an atomic UPDATE, then send. True only when the notifier returned.
-
-    NOTIFY ``off`` does nothing. ``log`` claims and records ``log_only`` without a call.
-    A notifier error sets ``notify_error`` and leaves the claim, so nothing sends twice.
-    """
-    mode = conf.notify_mode()
-    if mode == "off":
-        return False
-    objects = model.objects
-    claimed = objects.filter(pk=pk, notify_claimed_at__isnull=True).update(
-        notify_claimed_at=deps.clock(), **(claim_extra or {})
-    )
-    if claimed != 1:
-        return False
-    if mode == "log":
-        objects.filter(pk=pk).update(notify_error="log_only")
-        return False
-    if deps.notifier is None:
-        objects.filter(pk=pk).update(notify_error="no notifier configured")
-        return False
-    try:
-        deps.notifier(build(objects.get(pk=pk)))
-    except Exception as exc:
-        objects.filter(pk=pk).update(notify_error=f"{type(exc).__name__}: {exc}"[:2000])
-        return False
-    objects.filter(pk=pk).update(notified_at=deps.clock(), notify_error="")
-    return True
-
-
-def _svc_of(row: LiftoffDetection) -> dict[str, Any]:
-    return ((row.progress or {}).get("extra") or {}).get("svc") or {}
-
-
-def _detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Notification:
-    svc = _svc_of(row)
-    detail = ""
-    if kind == "no_result":
-        detail = svc.get("detail") or NO_RESULT_REASONS.get(row.outcome or "", row.outcome or "")
-    seen = row.event_seen_at or (row.ended_at if kind in ("liftoff", "scrub") else None)
-    return Notification(
-        kind=kind,
-        launch_key=row.launch_key,
-        launch_name=svc.get("name") or row.launch_key,
-        attempt=row.attempt,
-        confidence=row.confidence or None,
-        event_seen_at=row.event_seen_at,
-        stream_kind=row.stream_kind,
-        lag_note=lag_note(seen, row.lag_s) if kind in ("liftoff", "scrub") else "",
-        signals=tuple((row.progress or {}).get("signals") or ()),
-        sheet=bytes(row.evidence_sheet) if row.evidence_sheet else None,
-        detail=detail,
-    )
-
-
-def finish_and_notify(detection: LiftoffDetection | int, deps: Deps) -> bool:
-    """Claim and send the one notification for a finished row (plan 5, "Stopping a second").
-
-    Returns True only when this call sent it. A second call, a restart or another process
-    changes zero rows and sends nothing.
-    """
-    pk = detection if isinstance(detection, int) else detection.pk
-    row = LiftoffDetection.objects.get(pk=pk)
-    kind = notification_kind_for(row.outcome)
-    if row.state != LiftoffDetection.State.DONE or kind is None:
-        return False
-    if row.outcome == "stream_refused":
-        # The site breaker sends one notice per site per period. This row adds none.
-        site = (_svc_of(row).get("refused") or {}).get("site") or row.stream_kind
-        if site:
-            _notify_refusal(site, row.launch_key, _svc_of(row).get("name", ""), row.attempt, deps)
-        LiftoffDetection.objects.filter(pk=pk, notify_claimed_at__isnull=True).update(
-            notify_kind="no_result", notify_error="covered by the site breaker notice"
-        )
-        return False
-    return _claim_and_send(
-        LiftoffDetection,
-        pk,
-        lambda r: _detection_notification(r, kind),
-        deps,
-        claim_extra={"notify_kind": kind},
-    )
-
-
-def retry_notification(detection_id: int, deps: Deps) -> bool:
-    """A person runs this. Clear the claim and send once more. Nothing calls it by itself."""
-    LiftoffDetection.objects.filter(pk=detection_id).update(
-        notify_claimed_at=None, notified_at=None, notify_error=""
-    )
-    return finish_and_notify(detection_id, deps)
-
-
-def _event_notification(event: LiftoffEvent) -> Notification:
-    detection = event.detection
-    svc = _svc_of(detection)
-    return Notification(
-        kind="hold",
-        launch_key=detection.launch_key,
-        launch_name=svc.get("name") or detection.launch_key,
-        attempt=detection.attempt,
-        confidence=None,
-        event_seen_at=event.first_seen_at,
-        stream_kind=detection.stream_kind,
-        lag_note=lag_note(event.first_seen_at),
-        detail=event.clock_value,
-    )
-
-
-def _notify_event(event_id: int, deps: Deps) -> bool:
-    """Claim and send the hold notification for one episode, on the event row."""
-    return _claim_and_send(
-        LiftoffEvent,
-        event_id,
-        lambda e: _event_notification(
-            LiftoffEvent.objects.select_related("detection").get(pk=e.pk)
-        ),
-        deps,
-    )
-
-
-def retry_event_notification(event_id: int, deps: Deps) -> bool:
-    LiftoffEvent.objects.filter(pk=event_id).update(
-        notify_claimed_at=None, notified_at=None, notify_error=""
-    )
-    return _notify_event(event_id, deps)
-
-
-# --- The site breaker (plan 8.4) ---------------------------------------------------------------
-
-
-def _breaker_active(site: str, now: datetime) -> LiftoffSiteBreaker | None:
-    return LiftoffSiteBreaker.objects.filter(site=site, until__gt=now).first()
-
-
-def _trip_breaker(site: str, reason: str, now: datetime) -> bool:
-    """Start a breaker period for the site. False when a period is already running."""
-    until = now + timedelta(hours=float(conf.get("REFUSAL_BREAKER_H")))
-    with transaction.atomic():
-        breaker = LiftoffSiteBreaker.objects.select_for_update().filter(site=site).first()
-        if breaker is not None and breaker.until > now:
-            return False
-        fresh = {
-            "until": until,
-            "reason": reason[:500],
-            "notify_claimed_at": None,
-            "notified_at": None,
-            "notify_error": "",
-        }
-        if breaker is None:
-            LiftoffSiteBreaker.objects.create(site=site, **fresh)
-        else:
-            for name, value in fresh.items():
-                setattr(breaker, name, value)
-            breaker.save()
-    return True
-
-
-def _notify_refusal(site: str, key: str, name: str, attempt: int, deps: Deps) -> bool:
-    breaker = LiftoffSiteBreaker.objects.filter(site=site).first()
-    if breaker is None:
-        return False
-    hours = conf.get("REFUSAL_BREAKER_H")
-
-    def build(b: LiftoffSiteBreaker) -> Notification:
-        return Notification(
-            kind="no_result",
-            launch_key=key,
-            launch_name=name or key,
-            attempt=attempt,
-            confidence=None,
-            event_seen_at=None,
-            stream_kind=site,
-            lag_note="",
-            detail=f"{site} refused the stream ({b.reason}); no reads from {site} for {hours} h",
-        )
-
-    return _claim_and_send(LiftoffSiteBreaker, breaker.pk, build, deps)
-
-
 # --- The step ------------------------------------------------------------------------------------
 
 
@@ -513,26 +271,6 @@ class _Acq:
     wait_s: float = 0.0
     outcome: str | None = None  # stream_refused, stream_ended or not_live
     detail: str = ""
-
-
-def _streams(deps: Deps) -> dict[str, tuple[StreamRef, LiveStream]]:
-    return deps.state.setdefault("streams", {})
-
-
-def _held(deps: Deps) -> set[str]:
-    return deps.state.setdefault("held", set())
-
-
-def _release(deps: Deps, key: str) -> None:
-    held = deps.state.get("held")
-    if held is not None:
-        held.discard(key)
-    cur = _streams(deps).pop(key, None)
-    if cur is not None:
-        try:
-            cur[1].close()
-        except Exception:  # noqa: S110  a close error must not hide the result
-            pass
 
 
 def _candidates(spec: LaunchSpec) -> list[StreamRef]:
@@ -596,13 +334,13 @@ def _acquire(ctx: _Ctx) -> _Acq:
         ref, stream = cur
         last = svc.get("last_live_check")
         every = float(conf.get("LIVE_CHECK_EVERY"))
-        if last is not None and (now - _dt(last)).total_seconds() < every:
+        if last is not None and (now - parse_iso(last)).total_seconds() < every:
             return _Acq(stream=stream, ref=ref)
         try:
             check = probe(stream)
             if not check.live:
                 raise NotLive("the stream stopped being live")
-            svc["last_live_check"] = _iso(now)
+            svc["last_live_check"] = iso(now)
             svc["lag_s"] = check.lag_s
             kinds.clear()
             return _Acq(stream=stream, ref=ref)
@@ -642,7 +380,7 @@ def _acquire(ctx: _Ctx) -> _Acq:
             continue
         _streams(deps)[spec.key] = (ref, stream)
         svc["stream"] = {"kind": ref.kind, "url": ref.url}
-        svc["last_live_check"] = _iso(now)
+        svc["last_live_check"] = iso(now)
         svc["lag_s"] = check.lag_s
         kinds.clear()
         return _Acq(stream=stream, ref=ref)
@@ -729,17 +467,17 @@ def _listen(
         return None
     text = " ".join(s.text.strip() for s in segments if s.text.strip())
     cutoff = ctx.now - TRANSCRIPT_WINDOW
-    buffer = [e for e in ctx.svc.get("transcript", []) if _dt(e["t"]) >= cutoff]
+    buffer = [e for e in ctx.svc.get("transcript", []) if parse_iso(e["t"]) >= cutoff]
     if text:
-        buffer.append({"t": _iso(ctx.now), "text": text})
+        buffer.append({"t": iso(ctx.now), "text": text})
     ctx.svc["transcript"] = buffer
     window = " ".join(e["text"] for e in buffer)
     if not (has_scrub_phrase(text) or (want_check and has_scrub_phrase(window))):
         return None
     last = ctx.svc.get("last_transcript_ask")
-    if last is not None and ctx.now - _dt(last) < TRANSCRIPT_ASK_GAP:
+    if last is not None and ctx.now - parse_iso(last) < TRANSCRIPT_ASK_GAP:
         return None
-    ctx.svc["last_transcript_ask"] = _iso(ctx.now)
+    ctx.svc["last_transcript_ask"] = iso(ctx.now)
     reply = _ask(ctx, b"", transcript_prompt(window), "strong")
     return parse_scrub_call(reply.text, at=ctx.now)
 
@@ -771,150 +509,6 @@ def _evaluate(progress: Progress, obs: Observation, ctx: _Ctx) -> Decision:
     )
 
 
-# --- Row work ----------------------------------------------------------------------------------
-
-
-def _new_row(spec: LaunchSpec, attempt: int, now: datetime) -> LiftoffDetection:
-    progress = Progress()
-    progress.extra["svc"] = {"net0": _iso(spec.net), "name": spec.name}
-    return LiftoffDetection.objects.create(
-        launch_key=spec.key,
-        attempt=attempt,
-        started_at=now,
-        last_step_at=now,
-        lease_until=now + timedelta(seconds=LEASE_MIN_S),
-        progress=progress.to_dict(),
-    )
-
-
-def _save_progress(
-    row: LiftoffDetection, ctx: _Ctx, progress: Progress, evidence: dict[str, Any], next_in_s: float
-) -> None:
-    progress.extra["svc"] = ctx.svc
-    row.progress = progress.to_dict()
-    row.evidence = [*list(row.evidence or []), evidence][-EVIDENCE_KEEP:]
-    row.last_step_at = ctx.now
-    row.lease_until = ctx.now + timedelta(seconds=_lease_seconds(next_in_s))
-    row.calls += ctx.calls
-    row.cost_usd = _money(Decimal(row.cost_usd) + ctx.cost)
-    stream = ctx.svc.get("stream")
-    if stream:
-        row.stream_kind, row.stream_url = stream["kind"], stream["url"][:500]
-    row.save()
-
-
-def _finish(
-    row_id: int,
-    now: datetime,
-    outcome: str,
-    deps: Deps,
-    *,
-    fields: dict[str, Any] | None = None,
-) -> LiftoffDetection:
-    """Write the outcome and ``state=done`` in one transaction, with the row locked."""
-    with transaction.atomic():
-        row = LiftoffDetection.objects.select_for_update().get(pk=row_id)
-        if row.state == LiftoffDetection.State.DONE:
-            return row
-        for name, value in (fields or {}).items():
-            setattr(row, name, value)
-        row.state = LiftoffDetection.State.DONE
-        row.outcome = outcome
-        row.ended_at = now
-        row.lease_until = None
-        row.save()
-        row.events.filter(resolved_at__isnull=True).update(resolved_at=now)
-    _release(deps, row.launch_key)
-    return row
-
-
-def _end_row(
-    row: LiftoffDetection | None,
-    spec_key: str,
-    outcome: str,
-    now: datetime,
-    deps: Deps,
-    detail: str,
-) -> StepResult:
-    """End a watching row with a no-notification outcome. Without a row, only report it."""
-    notified = False
-    if row is not None and row.state == LiftoffDetection.State.WATCHING:
-        svc = _svc_of(row)
-        svc["detail"] = detail
-        progress = Progress.from_dict(row.progress)
-        progress.extra["svc"] = svc
-        finished = _finish(row.pk, now, outcome, deps, fields={"progress": progress.to_dict()})
-        notified = finish_and_notify(finished, deps)
-    else:
-        _release(deps, spec_key)
-    return StepResult(done=True, outcome=outcome, next_in_s=0.0, notified=notified, detail=detail)
-
-
-def _apply_events(row: LiftoffDetection, decision: Decision, now: datetime, deps: Deps) -> None:
-    """Hold rows (plan 9.1 S2 with the 2026-12-11 change). One row and one notice per episode."""
-    if decision.hold_resolved:
-        row.events.filter(kind="hold", resolved_at__isnull=True).update(resolved_at=now)
-    opened = decision.hold_opened
-    if opened is not None:
-        event, created = LiftoffEvent.objects.get_or_create(
-            detection=row,
-            kind="hold",
-            first_seen_at=opened.first_seen_at,
-            defaults={"clock_value": opened.clock_text[:32]},
-        )
-        if created:
-            _notify_event(event.pk, deps)
-
-
-def _finish_decision(
-    row: LiftoffDetection, ctx: _Ctx, decision: Decision, sheet: bytes | None
-) -> LiftoffDetection:
-    progress = decision.progress
-    progress.signals = list(decision.signals)
-    progress.extra["svc"] = ctx.svc
-    evidence = [*list(row.evidence or []), decision.evidence][-EVIDENCE_KEEP:]
-    fields: dict[str, Any] = {
-        "progress": progress.to_dict(),
-        "evidence": evidence,
-        "confidence": decision.confidence,
-        "event_seen_at": decision.event_seen_at,
-        "last_step_at": ctx.now,
-        "calls": row.calls + ctx.calls,
-        "cost_usd": _money(Decimal(row.cost_usd) + ctx.cost),
-        "lag_s": ctx.svc.get("lag_s"),
-        "evidence_sheet": sheet if decision.outcome in ("liftoff", "scrub") else None,
-    }
-    stream = ctx.svc.get("stream")
-    if stream:
-        fields["stream_kind"], fields["stream_url"] = stream["kind"], stream["url"][:500]
-    assert decision.outcome is not None
-    return _finish(row.pk, ctx.now, decision.outcome, ctx.deps, fields=fields)
-
-
-def _finish_with(
-    row: LiftoffDetection, ctx: _Ctx, outcome: str, progress: Progress, note: str
-) -> StepResult:
-    """End on an outcome that the rules did not give (budget, timeout, stream failures...)."""
-    ctx.svc["detail"] = ctx.svc.get("detail") or note
-    progress.extra["svc"] = ctx.svc
-    stream = ctx.svc.get("stream")
-    fields: dict[str, Any] = {
-        "progress": progress.to_dict(),
-        "evidence": [
-            *list(row.evidence or []),
-            {"at": _iso(ctx.now), "ended": outcome, "note": note},
-        ][-EVIDENCE_KEEP:],
-        "last_step_at": ctx.now,
-        "calls": row.calls + ctx.calls,
-        "cost_usd": _money(Decimal(row.cost_usd) + ctx.cost),
-    }
-    if stream:
-        fields["stream_kind"], fields["stream_url"] = stream["kind"], stream["url"][:500]
-    finished = _finish(row.pk, ctx.now, outcome, ctx.deps, fields=fields)
-    notified = finish_and_notify(finished, ctx.deps)
-    return StepResult(done=True, outcome=outcome, next_in_s=0.0, notified=notified, detail=note)
-
-
 def _wait(
     row: LiftoffDetection, ctx: _Ctx, progress: Progress, seconds: float, note: str
 ) -> StepResult:
@@ -923,7 +517,7 @@ def _wait(
         row,
         ctx,
         progress,
-        {"at": _iso(ctx.now), "waiting": note, "notes": list(ctx.notes)},
+        {"at": iso(ctx.now), "waiting": note, "notes": list(ctx.notes)},
         seconds,
     )
     return StepResult(done=False, outcome=None, next_in_s=seconds, detail=note)
@@ -994,7 +588,7 @@ def watch_step(
 
     svc = ((row.progress or {}).get("extra") or {}).get("svc") or {}
     svc["name"] = spec.name
-    svc.setdefault("net0", _iso(spec.net))
+    svc.setdefault("net0", iso(spec.net))
     progress = Progress.from_dict(row.progress)
     ctx = _Ctx(
         spec=spec,
@@ -1049,9 +643,9 @@ def _run_step(row: LiftoffDetection, ctx: _Ctx, progress: Progress) -> StepResul
     if ctx.base_cost >= Decimal(str(conf.get("MAX_COST_USD"))):
         return _finish_with(row, ctx, "budget", progress, "MAX_COST_USD reached")
     # NET moved (plan 12).
-    net0 = _dt(svc["net0"])
+    net0 = parse_iso(svc["net0"])
     if spec.net > net0 and (
-        spec.net - net0 > conf.get("LONG_DELAY") or _utc(spec.net).date() != _utc(net0).date()
+        spec.net - net0 > conf.get("LONG_DELAY") or to_utc(spec.net).date() != to_utc(net0).date()
     ):
         return _finish_with(row, ctx, "net_moved", progress, f"NET moved from {svc['net0']}")
 

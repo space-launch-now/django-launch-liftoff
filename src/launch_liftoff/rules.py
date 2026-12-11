@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
+from launch_liftoff.timeutil import iso, parse_iso
 from launch_liftoff.types import (
     AIRBORNE_STATES,
     PRE_LIFTOFF_STATES,
@@ -151,7 +152,7 @@ def choose_mode(
     if progress.clock_reads:
         last = progress.clock_reads[-1]
         reading = ClockReading(last["seconds"], last.get("text", ""))
-        age = now - _dt(last["t"])
+        age = now - parse_iso(last["t"])
         if reading.is_minus and -CLOSE_CLOCK_S <= reading.seconds < 0 and age <= CLOCK_FRESH:
             return "close"
     return "far"
@@ -160,35 +161,27 @@ def choose_mode(
 # --- Ingest -------------------------------------------------------------------------------
 
 
-def _iso(value: datetime) -> str:
-    return value.isoformat()
-
-
-def _dt(value: str) -> datetime:
-    return datetime.fromisoformat(value)
-
-
 def _ingest_tiles(p: Progress, obs: Observation) -> None:
     by_t = {tile["t"]: tile for tile in p.tiles}
     for tile in obs.tiles:
-        by_t[_iso(tile.taken_at)] = {
-            "t": _iso(tile.taken_at),
+        by_t[iso(tile.taken_at)] = {
+            "t": iso(tile.taken_at),
             "state": tile.state,
             "clock": tile.clock.seconds if tile.clock else None,
             "clock_text": tile.clock.text if tile.clock else "",
         }
-    ordered = sorted(by_t.values(), key=lambda tile: _dt(tile["t"]))
+    ordered = sorted(by_t.values(), key=lambda tile: parse_iso(tile["t"]))
     p.tiles = ordered[-MAX_TILES:]
 
 
 def _ingest_scrub(p: Progress, obs: Observation) -> None:
     for tile in obs.tiles:
-        if tile.scrub_card and _iso(tile.taken_at) not in p.scrub_cards:
-            p.scrub_cards.append(_iso(tile.taken_at))
-    p.scrub_cards.sort(key=_dt)
+        if tile.scrub_card and iso(tile.taken_at) not in p.scrub_cards:
+            p.scrub_cards.append(iso(tile.taken_at))
+    p.scrub_cards.sort(key=parse_iso)
     call = obs.scrub_call
     if call is not None and call.called_off:
-        entry = {"t": _iso(call.at or obs.observed_at), "quote": call.quote}
+        entry = {"t": iso(call.at or obs.observed_at), "quote": call.quote}
         if entry not in p.scrub_calls:
             p.scrub_calls.append(entry)
 
@@ -201,9 +194,9 @@ def _ingest_clock(p: Progress, obs: Observation, notes: list[str]) -> list[dict[
     new_reads: list[dict[str, Any]] = []
     for tile in fresh:
         assert tile.clock is not None
-        if p.clock_reads and _dt(p.clock_reads[-1]["t"]) >= tile.taken_at:
+        if p.clock_reads and parse_iso(p.clock_reads[-1]["t"]) >= tile.taken_at:
             continue
-        read = {"t": _iso(tile.taken_at), "seconds": tile.clock.seconds, "text": tile.clock.text}
+        read = {"t": iso(tile.taken_at), "seconds": tile.clock.seconds, "text": tile.clock.text}
         if p.clock_reads:
             prev = ClockReading(p.clock_reads[-1]["seconds"], p.clock_reads[-1]["text"])
             cur = tile.clock
@@ -253,7 +246,7 @@ def _update_hold(
     reading = ClockReading(latest["seconds"], latest.get("text", ""))
     if not reading.is_minus or len(run) < HOLD_READS:
         return None, False
-    first_at, last_at = _dt(run[0]["t"]), _dt(run[-1]["t"])
+    first_at, last_at = parse_iso(run[0]["t"]), parse_iso(run[-1]["t"])
     if (last_at - first_at).total_seconds() < HOLD_SPAN_S:
         return None, False
     text = run[0].get("text") or f"T{reading.seconds}"
@@ -272,7 +265,7 @@ def _clock_of(tile: dict[str, Any]) -> ClockReading | None:
 
 
 def _clock_in_last_10_min(p: Progress, now: datetime) -> bool:
-    return any(_dt(read["t"]) >= now - NO_CLOCK_LOOKBACK for read in p.clock_reads)
+    return any(parse_iso(read["t"]) >= now - NO_CLOCK_LOOKBACK for read in p.clock_reads)
 
 
 def _airborne(tile: dict[str, Any]) -> bool:
@@ -305,7 +298,7 @@ def _find_climb(
             continue
         if any(tiles[start_i - k]["state"] not in PRE_LIFTOFF_STATES for k in (1, 2)):
             continue
-        first_at, last_at = _dt(run[0]["t"]), _dt(run[-1]["t"])
+        first_at, last_at = parse_iso(run[0]["t"]), parse_iso(run[-1]["t"])
         if not lo <= first_at <= hi:
             notes.append(f"climb outside window at {run[0]['t']}")
             continue
@@ -313,11 +306,13 @@ def _find_climb(
             t
             for t in tiles
             if first_at - timedelta(seconds=CLOCK_NEAR_S)
-            <= _dt(t["t"])
+            <= parse_iso(t["t"])
             <= last_at + timedelta(seconds=CLOCK_NEAR_S)
         ]
         in_climb = [
-            t for t in tiles if first_at <= _dt(t["t"]) <= last_at + timedelta(seconds=CLOCK_NEAR_S)
+            t
+            for t in tiles
+            if first_at <= parse_iso(t["t"]) <= last_at + timedelta(seconds=CLOCK_NEAR_S)
         ]
         if any((c := _clock_of(t)) is not None and c.is_minus for t in in_climb):
             notes.append(f"T- clock vetoes the climb at {run[0]['t']}")
@@ -329,7 +324,7 @@ def _find_climb(
             "first_climb_at": run[0]["t"],
             "need": need,
             "clock_mode": clock_mode,
-            "created_at": _iso(now),
+            "created_at": iso(now),
             "states": [t["state"] for t in run],
             "looks": [],
         }
@@ -339,7 +334,7 @@ def _find_climb(
 def _look_tiles(read: Sequence[TileReading]) -> list[dict[str, Any]]:
     return [
         {
-            "t": _iso(t.taken_at),
+            "t": iso(t.taken_at),
             "state": t.state,
             "clock": t.clock.seconds if t.clock else None,
             "clock_text": t.clock.text if t.clock else "",
@@ -367,14 +362,14 @@ def _looks_agree(a: Sequence[dict[str, Any]], b: Sequence[dict[str, Any]]) -> bo
     """Where two looks cover the same moment, both call it airborne or both call it not."""
     for ta in a:
         for tb in b:
-            if abs((_dt(ta["t"]) - _dt(tb["t"])).total_seconds()) <= OVERLAP_S:
+            if abs((parse_iso(ta["t"]) - parse_iso(tb["t"])).total_seconds()) <= OVERLAP_S:
                 if _airborne(ta) != _airborne(tb):
                     return False
     return True
 
 
 def _newest(look: Sequence[dict[str, Any]]) -> datetime:
-    return _dt(look[-1]["t"])
+    return parse_iso(look[-1]["t"])
 
 
 def _reject_candidate(p: Progress, reason: str, notes: list[str]) -> None:
@@ -391,7 +386,7 @@ def _update_liftoff(
 ) -> tuple[str, datetime, tuple[str, ...]] | None:
     """Make or test the candidate. Return (confidence, time, signals) when liftoff is final."""
     cand = p.candidate
-    if cand is not None and now - _dt(cand["created_at"]) > CANDIDATE_TTL:
+    if cand is not None and now - parse_iso(cand["created_at"]) > CANDIDATE_TTL:
         _reject_candidate(p, "second look did not come in time", notes)
         cand = None
     if cand is None:
@@ -412,7 +407,7 @@ def _update_liftoff(
                 return None
             cand["looks"].append(look)
         if len(cand["looks"]) >= 2:
-            event_at = _dt(cand["first_climb_at"])
+            event_at = parse_iso(cand["first_climb_at"])
             if cand["clock_mode"]:
                 signals = (
                     f"{len(cand['states'])} climbing frames",
@@ -445,7 +440,7 @@ def _maybe_candidate(p: Progress, spec: LaunchSpec, now: datetime, notes: list[s
 def _scrub_cards_signal(p: Progress) -> bool:
     if len(p.scrub_cards) < 2:
         return False
-    span = (_dt(p.scrub_cards[-1]) - _dt(p.scrub_cards[0])).total_seconds()
+    span = (parse_iso(p.scrub_cards[-1]) - parse_iso(p.scrub_cards[0])).total_seconds()
     return span >= SCRUB_CARD_GAP_S
 
 
@@ -453,9 +448,9 @@ def _clock_gone_or_held(p: Progress, spec: LaunchSpec, now: datetime) -> str | N
     """Support for one scrub signal: the clock is gone or held 5 minutes past NET."""
     if now < spec.net + CLOCK_GONE_AFTER:
         return None
-    if p.clock_last_seen_at and now - _dt(p.clock_last_seen_at) >= CLOCK_GONE_AFTER:
+    if p.clock_last_seen_at and now - parse_iso(p.clock_last_seen_at) >= CLOCK_GONE_AFTER:
         return "clock gone for 5 minutes past NET"
-    if p.hold and now - _dt(p.hold["since"]) >= CLOCK_GONE_AFTER:
+    if p.hold and now - parse_iso(p.hold["since"]) >= CLOCK_GONE_AFTER:
         return "clock held for 5 minutes past NET"
     return None
 
@@ -490,7 +485,7 @@ def _scrub_verdict(
 def _evidence(p: Progress, obs: Observation, now: datetime, notes: list[str]) -> dict[str, Any]:
     latest = p.clock_reads[-1]["text"] if p.clock_reads else None
     return {
-        "at": _iso(now),
+        "at": iso(now),
         "mode": p.mode,
         "new_tiles": [t.state for t in obs.tiles],
         "clock": latest,
