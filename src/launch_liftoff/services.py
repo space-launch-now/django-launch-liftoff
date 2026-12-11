@@ -988,9 +988,9 @@ def watch_step(
         return StepResult(
             False, None, max(1.0, (row.lease_until - now).total_seconds()), detail=LEASED
         )
+    if not _take_lease(row, now):
+        return StepResult(False, None, float(LEASE_MIN_S), detail=LEASED)
     _held(deps).add(spec.key)
-    row.lease_until = now + timedelta(seconds=LEASE_MIN_S)
-    row.save(update_fields=["lease_until"])
 
     svc = ((row.progress or {}).get("extra") or {}).get("svc") or {}
     svc["name"] = spec.name
@@ -1009,6 +1009,21 @@ def watch_step(
         return _run_step(row, ctx, progress)
     except BudgetExceeded as exc:
         return _finish_with(row, ctx, "budget", progress, str(exc))
+
+
+def _take_lease(row: LiftoffDetection, now: datetime) -> bool:
+    """Take the lease with a compare-and-set on the value this process read.
+
+    The write succeeds only while ``lease_until`` still holds what ``row`` read, so two
+    processes that both saw an expired lease cannot both continue: the loser gets False.
+    """
+    seen = row.lease_until
+    new_until = now + timedelta(seconds=LEASE_MIN_S)
+    guard = {"lease_until__isnull": True} if seen is None else {"lease_until": seen}
+    won = LiftoffDetection.objects.filter(pk=row.pk, **guard).update(lease_until=new_until)
+    if won:
+        row.lease_until = new_until
+    return bool(won)
 
 
 def _live_check_only(

@@ -324,6 +324,20 @@ def test_a_live_lease_blocks_a_second_watch(liftoff_settings):
     assert LiftoffDetection.objects.get().attempt == 1
 
 
+def test_two_processes_cannot_both_take_an_expired_lease(liftoff_settings):
+    from launch_liftoff.services import _take_lease
+
+    rig = Rig(timeline())
+    assert step(rig.spec(), rig.deps, rig.now).done is False
+    later = rig.now + timedelta(minutes=10)  # the lease has run out
+    first = LiftoffDetection.objects.get()
+    second = LiftoffDetection.objects.get()  # both read the same expired lease
+    assert first.lease_until < later
+    assert _take_lease(first, later) is True
+    assert _take_lease(second, later) is False
+    assert LiftoffDetection.objects.get().lease_until == first.lease_until
+
+
 def test_a_stopped_watch_leaves_the_row_watching(liftoff_settings):
     import threading
 
