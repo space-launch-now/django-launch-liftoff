@@ -126,3 +126,7 @@ class LiftoffSiteBreaker(models.Model):
 
     def __str__(self) -> str:
         return f"{self.site} until {self.until.isoformat()}"
+
+
+# Imported last so Django registers the model under this app.
+from launch_liftoff.admin_settings import LiftoffAdminSettings  # noqa: E402,F401
