@@ -141,7 +141,7 @@ def test_recorded_vision_can_raise_a_scripted_error():
 
 
 def test_reply_helpers_round_trip_through_parse():
-    from launch_liftoff.parse import parse_scrub_call, parse_tiles
+    from launch_liftoff.parse import parse_speech_call, parse_tiles
 
     readings = [tile(0, "pad", "T-00:00:10"), tile(5, "rising", "T+00:00:01", card=True)]
     parsed = parse_tiles(tiles_reply(readings), [r.taken_at for r in readings])
@@ -149,7 +149,7 @@ def test_reply_helpers_round_trip_through_parse():
         ("pad", -10, False),
         ("rising", 1, True),
     ]
-    assert parse_scrub_call(scrub_reply(True, "scrub")).called_off
+    assert parse_speech_call(scrub_reply(True, "scrub")).called_off
 
 
 def test_fake_stream_scripts_frames_checks_and_audio():
@@ -189,3 +189,10 @@ def test_fake_frame_source_and_transcriber():
     transcriber = FakeTranscriber([[Segment(0, 1, "scrub")]])
     clip = AudioClip(data=b"x", started_at=NET, duration_s=1.0)
     assert transcriber.transcribe(clip)[0].text == "scrub"
+
+
+def test_anthropic_vision_default_max_tokens_fits_a_full_sheet_reply():
+    """A 15-tile sheet reply runs to about 200 tokens a tile; 1024 cut it off mid-JSON."""
+    client = client_for(response("{}"))
+    AnthropicVision(client=client).ask(b"", "p", "fast")
+    assert client.messages.calls[0]["max_tokens"] >= 4096

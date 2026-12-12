@@ -5,7 +5,16 @@ from PIL import Image
 
 from launch_liftoff import prompts
 from launch_liftoff.errors import StreamError
-from launch_liftoff.phrases import SCRUB_PHRASES, has_scrub_phrase, scrub_phrase_hits
+from launch_liftoff.phrases import (
+    LIFTOFF_PHRASES,
+    SCRUB_PHRASES,
+    has_hold_phrase,
+    has_liftoff_phrase,
+    has_resume_phrase,
+    has_scrub_phrase,
+    scrub_phrase_hits,
+    speech_triggers,
+)
 from launch_liftoff.sheet import build_sheet
 from launch_liftoff.testing import stub_frames
 from launch_liftoff.types import Frame
@@ -69,18 +78,24 @@ def test_prompts_carry_the_vocabulary_and_the_unsure_rule():
         assert 'call it "ignition", not "rising"' in text
         assert "overlay_text" in text
         assert "scrub_card" in text
+        assert "hold_card" in text
         assert "JSON" in text
     assert "9 frames" in prompts.fast_sheet_prompt(9)
-    assert "NOT a scrub card" in " ".join(prompts.fast_sheet_prompt(9).split())
+    sheet = " ".join(prompts.fast_sheet_prompt(9).split())
+    assert "A scrub card is not a hold card" in sheet
+    assert "never from the clock" in sheet  # the clock is a note, not a deciding input
+    assert "replay, a render or an animation" in sheet
 
 
-def test_transcript_prompt_rejects_hypothetical_past_and_hold():
-    text = prompts.transcript_prompt("hold, hold, hold")
+def test_transcript_prompt_asks_four_questions_and_rejects_hypothetical_past_and_replay():
+    text = prompts.transcript_prompt("[3 s ago] hold, hold, hold")
+    for key in ("lifted_off", "called_off", "hold", "resumed", "lifted_quote", "resumed_quote"):
+        assert key in text
     assert "hypothetical" in text
     assert "past event" in text
-    assert "hold" in text
-    assert "called_off" in text
-    assert text.endswith("hold, hold, hold")
+    assert "past launch, a replay" in text
+    assert "hold-down" in text
+    assert text.endswith("[3 s ago] hold, hold, hold")
 
 
 @pytest.mark.parametrize("phrase", SCRUB_PHRASES)
@@ -94,3 +109,29 @@ def test_hold_phrases_are_excluded():
     assert has_scrub_phrase("we are in a hold, but we may scrub")
     assert scrub_phrase_hits("They SCRUBBED on Tuesday") == ["scrubbed"]
     assert not has_scrub_phrase("a clean pad and a clear sky")
+
+
+@pytest.mark.parametrize("phrase", LIFTOFF_PHRASES)
+def test_every_liftoff_phrase_is_found(phrase):
+    assert has_liftoff_phrase(f"Okay, {phrase}, go Falcon.")
+
+
+def test_liftoff_words_as_a_transcriber_writes_them():
+    for text in ("And liftoffs. Go, SpaceX.", "3, 2, 1, lift off the Falcon 9", "Lift-off!"):
+        assert has_liftoff_phrase(text)
+    assert not has_liftoff_phrase("the shiftoffset of the clamp")
+
+
+def test_hold_and_resume_phrases():
+    assert has_hold_phrase("Hold, hold, hold.")
+    assert has_hold_phrase("the count is on hold")
+    assert not has_hold_phrase("the four hold downs of the rocket")  # clamps, not a hold
+    assert has_resume_phrase("We are resuming the count")
+    assert not has_resume_phrase("the rocket is fully loaded")
+
+
+def test_speech_triggers_name_each_kind_once():
+    assert speech_triggers("hold, hold, hold") == {"hold"}
+    assert speech_triggers("we may scrub; ten, nine, liftoff") == {"scrub", "liftoff"}
+    assert speech_triggers("resuming the count after the hold at T-5") == {"resume"}
+    assert speech_triggers("a clean pad and a clear sky") == set()

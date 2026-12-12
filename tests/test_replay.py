@@ -17,15 +17,37 @@ pytestmark = pytest.mark.django_db
 BACKEND = "launch_liftoff.testing.recorded_vision_from_directory"
 
 
+SPEECH = [(0, "ten, nine, three, two, one and liftoff")]
+
+
+def save(rig, directory):
+    """Save the frames, the model replies and the speech of a run of the rig as a recording."""
+    for frame in rig.source.frames:
+        (directory / frame_filename(frame.taken_at)).write_bytes(frame.jpeg)
+    (directory / "replies.json").write_text(json.dumps(rig.vision.replies))
+    origin = (NET - rig.source.frames[0].taken_at).total_seconds()  # seconds from the first frame
+    segments = [{"start_s": origin + s - 2, "end_s": origin + s, "text": t} for s, t in rig.speech]
+    (directory / "transcript.json").write_text(json.dumps({"segments": segments}))
+
+
 @pytest.fixture
 def recording(tmp_path, liftoff_settings):
-    """Run the scripted launch once, and save its frames and model replies as a recording."""
+    """Run the scripted launch once, with no speech, and save it as a recording."""
     rig = Rig(timeline())
     rig.watch()
     first_run = LiftoffDetection.objects.get()
-    for frame in rig.source.frames:
-        (tmp_path / frame_filename(frame.taken_at)).write_bytes(frame.jpeg)
-    (tmp_path / "replies.json").write_text(json.dumps(rig.vision.replies))
+    save(rig, tmp_path)
+    LiftoffDetection.objects.all().delete()
+    return tmp_path, rig, first_run
+
+
+@pytest.fixture
+def speech_recording(tmp_path, liftoff_settings):
+    """The same launch with commentary that says "and liftoff" at NET."""
+    rig = Rig(timeline(), speech=SPEECH)
+    rig.watch()
+    first_run = LiftoffDetection.objects.get()
+    save(rig, tmp_path)
     LiftoffDetection.objects.all().delete()
     return tmp_path, rig, first_run
 
@@ -54,8 +76,7 @@ def test_replay_prints_the_delay_tokens_and_cost(recording, settings):
     directory, rig, first_run = recording
     text = run(directory, "--backend", BACKEND, "--truth", NET.isoformat())
 
-    assert field(text, "outcome") == "liftoff (high)"
-    assert field(text, "delay_s") == "30"
+    assert field(text, "outcome") == "liftoff (medium)"  # no speech: the picture must hold
     assert field(text, "first_climb_error_s") == "0"
     calls = len(rig.vision.calls)
     assert field(text, "calls").startswith(str(calls))
@@ -77,7 +98,43 @@ def test_replay_with_log_calls_no_notifier_and_prints_no_notification(recording)
     directory, _, _ = recording
     text = run(directory, "--backend", BACKEND)
     assert "notification:" not in text
+    assert field(text, "outcome") == "liftoff (medium)"
+
+
+def test_replay_with_a_transcript_plays_the_speech_as_if_live(speech_recording, settings):
+    settings.LAUNCH_LIFTOFF = {}
+    directory, rig, first_run = speech_recording
+    text = run(
+        directory,
+        "--backend",
+        BACKEND,
+        "--transcript",
+        str(directory / "transcript.json"),
+        "--truth",
+        NET.isoformat(),
+    )
     assert field(text, "outcome") == "liftoff (high)"
+    assert field(text, "delay_s") == "30"
+    assert field(text, "first_climb_error_s") == "0"
+    assert field(text, "cost_usd") == f"{first_run.cost_usd:.6f}"
+
+
+def test_replay_without_the_transcript_does_not_hear_the_speech(speech_recording):
+    directory, _, _ = speech_recording
+    # The recorded replies include the speech read; without the transcript no read is made, so
+    # the replies run out of step. The point: the speech file is not read by itself.
+    text = run(directory, "--backend", BACKEND)
+    assert field(text, "outcome") != "liftoff (high)"
+
+
+def test_replay_reads_a_bad_transcript_as_an_error(recording, tmp_path):
+    directory, _, _ = recording
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"segments": [{"text": "no times"}]}')
+    with pytest.raises(CommandError, match="Cannot read --transcript"):
+        run(directory, "--backend", BACKEND, "--transcript", str(bad))
+    with pytest.raises(CommandError, match="Cannot read --transcript"):
+        run(directory, "--backend", BACKEND, "--transcript", str(tmp_path / "missing.json"))
 
 
 def test_replay_needs_a_backend_and_a_real_one(recording, tmp_path):

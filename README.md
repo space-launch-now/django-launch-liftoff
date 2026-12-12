@@ -171,14 +171,41 @@ table, and `conf.get` reads it.
 `liftoff_replay` ignores the admin row (it reads the dict over the defaults and never touches
 the row), so its own `--notify` and `ENABLED` always apply.
 
-## Holds (a change from the plan text)
+## How a liftoff, a scrub and a hold are decided
 
-A hold is a kind of detection, not a result: a hold never counts as a scrub. When the clock shows the same T- value on three reads at
-least 20 seconds apart, the module writes one `LiftoffEvent` and sends one notification of kind
-`hold` for that episode. The clock moving again sets `resolved_at`; a hold still open when the
-watch ends is closed with it. A hold never ends the watch, never gives the outcome `scrub` and
-never counts as a scrub signal. It does not use up the once-only liftoff or scrub notification.
-The plan text says a hold sends no notification; this replaces that line.
+No decision uses the launch clock on the screen. The model may read it, and the module saves
+it as evidence, but it never decides a liftoff, a scrub or a hold, and it does not pick close
+mode. The module uses the picture, the speech and the schedule (the NET and the launch window).
+
+- **Liftoff** needs the picture and a second witness. The picture: three tiles in a row where
+  the rocket is rising or flying, after two pad or ignition tiles, and the first of them is
+  from 2 minutes before to 2 minutes after the NET of the launch record (read again at each
+  step, so a NET that moves after a hold moves the span; the launch window does not widen it;
+  a climb outside the span is saved as evidence with its distance from the NET in seconds);
+  then the strong model reads
+  the sheet twice, a step apart, and both reads must show the climb. A replay, a graphic, a
+  render or an animation is not a climb (the prompt tells the model to call such a tile
+  `none`). The second witness is the speech (the commentary says the rocket lifted off, no
+  more than 2 minutes before the climb began: confidence `high`) or, when no one says it, a
+  picture that holds (the rocket stays airborne for 60 seconds in at least 60% of the tiles:
+  confidence `medium`). Speech alone never gives a liftoff: a pre-show reel can say "liftoff".
+  A candidate whose picture stalls (30 seconds with no airborne tile) is dropped.
+- **Scrub** needs two signals, or one and support (the stream ended or the window closed). The
+  signals are scrub text on the screen (two looks, 15 seconds apart) and a speech call
+  ("we are scrubbing today", with the words as a quote).
+- **Hold** comes from speech ("hold, hold, hold", with the quote) or from hold text on the
+  screen (two looks, 15 seconds apart). A clock that has only stopped is not a hold. The module
+  writes one `LiftoffEvent` and sends one notification of kind `hold` for each episode. A
+  speech call that the count resumed sets `resolved_at`; a liftoff closes an open hold; a hold
+  still open when the watch ends is closed with it. A hold never ends the watch, never gives
+  the outcome `scrub` and never counts as a scrub signal. The plan text says a hold sends no
+  notification; this replaces that line.
+
+The speech comes from the host's `Transcriber` (`Deps.transcriber`; the stream's `audio()`
+gives the clip). The module sends the strong model a text read of the last two minutes when new
+speech holds a liftoff, scrub, hold or resume phrase (`phrases.py`), at most once in 30
+seconds. A call counts only with its quote, and the module places the quote in time, so an old
+call in a later read does not count twice.
 
 ## When a site refuses a stream
 
@@ -198,6 +225,14 @@ The directory holds JPEGs named by wall time (`20261220T135930Z.jpg`) and a `rep
 The command needs a named backend, so nothing live runs by default. It reveals no frame after
 the simulated now, prints the delay (detected minus first climbing frame), tokens in and out
 and the cost, and rolls its rows back unless you pass `--keep`.
+
+Add `--transcript FILE` to play speech: a JSON list (or an object with `segments`) of timed
+segments `{"start_s": 12.0, "end_s": 15.5, "text": "..."}`, in seconds from the first frame.
+The watch hears a segment only when it has ended by the simulated now, so the speech has no
+look-ahead either. Make the file with any speech-to-text tool; the accuracy test of Tasks#1792
+used `faster-whisper` (model `small`, int8, on the CPU, language found from the first 30 seconds
+of each clip, voice-activity filter on). Keep recordings and transcripts of a webcast out of a
+repository: the material is not ours.
 
 ## Tests
 

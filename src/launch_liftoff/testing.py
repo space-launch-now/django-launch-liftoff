@@ -18,7 +18,9 @@ from PIL import Image, ImageDraw, ImageFont
 from launch_liftoff.errors import StreamEnded, StreamError, VisionError
 from launch_liftoff.types import (
     AudioClip,
+    Clock,
     Frame,
+    FrameSource,
     LiveCheck,
     LiveStream,
     Segment,
@@ -178,6 +180,75 @@ class FakeTranscriber:
         return list(self._scripts.pop(0) if len(self._scripts) > 1 else self._scripts[0])
 
 
+class TranscriptTranscriber:
+    """A ``Transcriber`` that plays a recorded transcript as if it were live.
+
+    ``segments`` are timed from ``origin`` (``start_s`` and ``end_s`` in seconds). It returns
+    only the segments that end at or before the simulated now (``clock()``) and after the start
+    of the clip, so no word is heard before it was said. The times in the answer count from
+    the start of the clip, as a real transcriber's do.
+    """
+
+    def __init__(self, segments: Sequence[Segment], origin: datetime, clock: Clock):
+        self._segments = sorted(segments, key=lambda s: s.end_s)
+        self._origin = origin
+        self._clock = clock
+
+    def transcribe(self, clip: AudioClip) -> list[Segment]:
+        now = (self._clock() - self._origin).total_seconds()
+        begin = (clip.started_at - self._origin).total_seconds()
+        return [
+            Segment(max(0.0, s.start_s - begin), s.end_s - begin, s.text)
+            for s in self._segments
+            if begin < s.end_s <= now
+        ]
+
+
+class _TranscriptStream:
+    """Wrap a stream: the frames are the stream's, the audio is a clip that ends at now."""
+
+    def __init__(self, inner: LiveStream, clock: Clock):
+        self._inner = inner
+        self._clock = clock
+
+    def audio(self, seconds: float) -> AudioClip | None:
+        now = self._clock()
+        return AudioClip(
+            data=b"",
+            started_at=now - timedelta(seconds=seconds),
+            duration_s=seconds,
+            encoding="none",
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class TranscriptFrameSource:
+    """Wrap a frame source so that its streams give ``audio`` clips for a ``TranscriptTranscriber``.
+
+    The clips hold no sound (``encoding`` is ``none``); they only say which seconds are asked
+    for. Use it with ``TranscriptTranscriber`` in ``Deps.transcriber``.
+    """
+
+    def __init__(self, inner: FrameSource, clock: Clock):
+        self.kind = inner.kind
+        self._inner = inner
+        self._clock = clock
+
+    def open(self, ref: StreamRef) -> LiveStream:
+        return _TranscriptStream(self._inner.open(ref), self._clock)  # type: ignore[return-value]
+
+
+def load_transcript(path: str | Path) -> list[Segment]:
+    """Read a transcript file: a list of, or an object with ``segments``, each with ``start_s``,
+    ``end_s`` and ``text`` (seconds from the first frame of the recording)."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(data, Mapping):
+        data = data.get("segments", [])
+    return [Segment(float(e["start_s"]), float(e["end_s"]), str(e["text"])) for e in data]
+
+
 def _recorded_entry(entry: Any) -> Any:
     if isinstance(entry, Mapping):
         return (str(entry["text"]), int(entry.get("tokens_in", 0)), int(entry.get("tokens_out", 0)))
@@ -253,6 +324,7 @@ def tiles_reply(readings: Sequence[TileReading]) -> str:
                 "clock": r.clock.text if r.clock else None,
                 "overlay_text": list(r.overlay_text),
                 "scrub_card": r.scrub_card,
+                "hold_card": r.hold_card,
             }
         )
     return json.dumps({"tiles": tiles})
@@ -269,7 +341,10 @@ __all__ = [
     "RecordedRepliesExhausted",
     "RecordedVision",
     "StreamError",
+    "TranscriptFrameSource",
+    "TranscriptTranscriber",
     "image_digest",
+    "load_transcript",
     "recorded_vision_from_directory",
     "scrub_reply",
     "stub_frame",

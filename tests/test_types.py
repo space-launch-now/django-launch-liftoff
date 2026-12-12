@@ -77,6 +77,22 @@ def test_progress_round_trip():
     assert again == progress
 
 
+def test_progress_round_trip_keeps_hold_cards_and_liftoff_calls():
+    progress = Progress(
+        hold_cards=["2026-12-20T14:00:00+00:00"],
+        liftoff_calls=[{"t": "2026-12-20T14:00:05+00:00", "quote": "and liftoff"}],
+        hold={"clock_text": "", "since": "2026-12-20T14:00:00+00:00", "quote": "hold"},
+    )
+    assert Progress.from_dict(progress.to_dict()) == progress
+    old = Progress.from_dict({"mode": "close", "tiles": []})  # a row saved before these keys
+    assert old.hold_cards == [] and old.liftoff_calls == []
+
+
+def test_speech_call_defaults():
+    call = types.SpeechCall()
+    assert not (call.called_off or call.hold or call.resumed or call.lifted_off)
+
+
 def test_progress_from_empty_and_unknown_keys():
     assert Progress.from_dict(None) == Progress()
     assert Progress.from_dict({"mode": "close", "future_key": 1}).mode == "close"

@@ -1,7 +1,8 @@
-"""Phrases for the S3 pre-filter (plan 9.1). Hold phrases are cut out before the scrub search.
+"""Phrases for the speech pre-filter (plan 9.1). They decide only whether the strong model reads
+the transcript; the strong model makes the call (see ``prompts.transcript_prompt``).
 
-The filter only decides whether the strong model reads the transcript. The strong model
-makes the call (see ``prompts.transcript_prompt``).
+Four kinds of speech start a read: a liftoff call, a scrub, a hold and a resume. Hold phrases
+are cut out before the scrub search, because a hold is a pause and not a scrub.
 """
 
 from __future__ import annotations
@@ -21,21 +22,56 @@ SCRUB_PHRASES: tuple[str, ...] = (
     "stand down for today",
 )
 
-# A hold is a pause, not a scrub. These never start a scrub check.
+# A hold is a pause, not a scrub. These never start a scrub check; they start a hold check.
 HOLD_PHRASES: tuple[str, ...] = (
     "hold, hold, hold",
     "hold hold hold",
     "we are in a hold",
     "we're in a hold",
     "in a hold",
+    "on hold",
     "holding the count",
     "holding at",
+    "we are holding",
+    "we're holding",
     "count is holding",
+    "countdown is holding",
     "hold hold",
+)
+
+# The count goes on after a hold.
+RESUME_PHRASES: tuple[str, ...] = (
+    "resume",
+    "resumed",
+    "resuming",
+    "resumes",
+    "back in the count",
+    "picked up the count",
+    "pick up the count",
+    "counting again",
+)
+
+# The words of a liftoff call, and of the calls right after it.
+LIFTOFF_PHRASES: tuple[str, ...] = (
+    "liftoff",
+    "liftoffs",
+    "lift off",
+    "lift-off",
+    "lifts off",
+    "lifted off",
+    "lifting off",
+    "cleared the tower",
+    "clear the tower",
+    "clears the tower",
+    "we have liftoff",
+    "t plus",
+    "t-plus",
 )
 
 _HOLD_RE = re.compile("|".join(re.escape(p) for p in sorted(HOLD_PHRASES, key=len, reverse=True)))
 _SCRUB_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in SCRUB_PHRASES) + r")\b")
+_RESUME_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in RESUME_PHRASES) + r")\b")
+_LIFTOFF_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in LIFTOFF_PHRASES) + r")\b")
 
 
 def scrub_phrase_hits(text: str) -> list[str]:
@@ -45,5 +81,29 @@ def scrub_phrase_hits(text: str) -> list[str]:
 
 
 def has_scrub_phrase(text: str) -> bool:
-    """True when the strong model should read the transcript."""
+    """True when the strong model should read the transcript for a scrub."""
     return bool(scrub_phrase_hits(text))
+
+
+_KINDS = {"scrub": _SCRUB_RE, "hold": _HOLD_RE, "resume": _RESUME_RE, "liftoff": _LIFTOFF_RE}
+
+
+def has_hold_phrase(text: str) -> bool:
+    return bool(_HOLD_RE.search(text.lower()))
+
+
+def has_resume_phrase(text: str) -> bool:
+    return bool(_RESUME_RE.search(text.lower()))
+
+
+def has_liftoff_phrase(text: str) -> bool:
+    return bool(_LIFTOFF_RE.search(text.lower()))
+
+
+def speech_triggers(text: str) -> set[str]:
+    """The kinds of speech in ``text``: any of ``scrub``, ``hold``, ``resume``, ``liftoff``."""
+    lowered = text.lower()
+    found = {kind for kind, regex in _KINDS.items() if kind != "scrub" and regex.search(lowered)}
+    if has_scrub_phrase(text):
+        found.add("scrub")
+    return found

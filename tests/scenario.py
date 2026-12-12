@@ -7,17 +7,24 @@ backend that answers from the same timeline. Time moves only when the watch slee
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from launch_liftoff.parse import parse_clock
 from launch_liftoff.sources.file import FileFrameSource
-from launch_liftoff.testing import stub_frame, tiles_reply
+from launch_liftoff.testing import (
+    TranscriptFrameSource,
+    TranscriptTranscriber,
+    stub_frame,
+    tiles_reply,
+)
 from launch_liftoff.types import (
     Deps,
     LaunchSpec,
     Notification,
+    Segment,
     StreamRef,
     Tier,
     TileReading,
@@ -33,6 +40,7 @@ class Look:
     state: str
     clock: str | None = None
     card: bool = False
+    hold_card: bool = False
 
 
 def _clock_text(seconds: int) -> str:
@@ -41,36 +49,55 @@ def _clock_text(seconds: int) -> str:
     return f"T{sign}{a // 3600:02d}:{a % 3600 // 60:02d}:{a % 60:02d}"
 
 
-def timeline(*, hold=None, never_lifts=False, scrub_after=None, clock_gone_after=None):
+def timeline(*, hold=None, never_lifts=False, scrub_after=None, clock_gone_after=None, clock=True):
     """Return ``look(t)``.
 
-    ``hold=(h0, h1)`` stops the clock between those seconds from NET (``h1`` may be None for a
-    hold that never ends); the real liftoff is then ``h1 - h0`` seconds after NET.
-    ``never_lifts`` keeps the rocket on the pad. ``scrub_after`` shows a scrub card from that
-    second. ``clock_gone_after`` hides the clock from that second.
+    ``hold=(h0, h1)`` stops the clock between those seconds from NET and shows a hold card
+    (``h1`` may be None for a hold that never ends); the real liftoff is then ``h1 - h0``
+    seconds after NET. ``never_lifts`` keeps the rocket on the pad. ``scrub_after`` shows a
+    scrub card from that second. ``clock_gone_after`` hides the clock from that second;
+    ``clock=False`` never shows one (the rules must not need it).
     """
 
     def look(t: datetime) -> Look:
         s = int((t - NET).total_seconds())
         eff = s
+        held = False
         if hold is not None:
             h0, h1 = hold
             if s >= h0 and (h1 is None or s < h1):
-                eff = h0
+                eff, held = h0, True
             elif h1 is not None and s >= h1:
                 eff = s - (h1 - h0)
         card = scrub_after is not None and s >= scrub_after
-        shown = None if clock_gone_after is not None and s >= clock_gone_after else eff
-        text = _clock_text(shown) if shown is not None else None
+        gone = not clock or (clock_gone_after is not None and s >= clock_gone_after)
+        text = None if gone else _clock_text(eff)
         if never_lifts:
-            return Look("pad", text if eff < 0 else None, card)
+            return Look("pad", text if eff < 0 else None, card, held)
         if eff >= 0:
-            return Look("rising" if eff < 10 else "flying", text, card)
+            return Look("rising" if eff < 10 else "flying", text, card, held)
         if eff > -3:
-            return Look("ignition", text, card)
-        return Look("pad", text, card)
+            return Look("ignition", text, card, held)
+        return Look("pad", text, card, held)
 
     return look
+
+
+def _speech_reply(prompt: str) -> str:
+    """A stand-in for the strong model's read of the speech: it looks for a few exact words
+    in the transcript part of the prompt (after ``Transcript:``)."""
+    text = prompt.split("Transcript:", 1)[-1].lower()
+    reply = {
+        "lifted_off": "and liftoff" in text,
+        "lifted_quote": "and liftoff",
+        "called_off": "we are scrubbing today" in text,
+        "quote": "we are scrubbing today",
+        "hold": "hold, hold, hold" in text,
+        "hold_quote": "hold, hold, hold",
+        "resumed": "we are resuming the count" in text,
+        "resumed_quote": "we are resuming the count",
+    }
+    return json.dumps(reply)
 
 
 class TruthVision:
@@ -95,7 +122,7 @@ class TruthVision:
         model = "claude-haiku-5-5" if tier == "fast" else "claude-sonnet-5-5"
         if not image:  # the transcript prompt
             self.calls.append((tier, 0))
-            text = self.transcript_reply or '{"called_off": false, "quote": ""}'
+            text = self.transcript_reply or _speech_reply(prompt)
             return self._reply(text, model)
         match = re.search(r"contact sheet of (\d+) frames", prompt)
         n = int(match.group(1)) if match else 1
@@ -109,6 +136,7 @@ class TruthVision:
                     state=seen.state,
                     clock=parse_clock(seen.clock),
                     scrub_card=seen.card,
+                    hold_card=seen.hold_card,
                 )
             )
         self.calls.append((tier, n))
@@ -133,6 +161,7 @@ class Rig:
     simulate_live: bool = True
     started_before: timedelta = timedelta(minutes=20)
     transcriber: object = None
+    speech: tuple = ()  # (seconds from NET, text): speech played as if live, no look-ahead
     now: datetime = field(init=False)
     sent: list[Notification] = field(default_factory=list)
 
@@ -151,11 +180,17 @@ class Rig:
             started_at=NET - self.started_before,
         )
         self.vision = TruthVision(self.clock, self.look)
+        sources = [self.source]
+        transcriber = self.transcriber
+        if self.speech:
+            segments = [Segment(sec - 2, sec, text) for sec, text in self.speech]
+            transcriber = TranscriptTranscriber(segments, NET, self.clock)
+            sources = [TranscriptFrameSource(self.source, self.clock)]
         self.deps = Deps(
-            frame_sources=[self.source],
+            frame_sources=sources,
             vision=self.vision,
             clock=self.clock,
-            transcriber=self.transcriber,
+            transcriber=transcriber,
             notifier=self.sent.append,
         )
         self.deps.state["test_sleep"] = self.sleep
