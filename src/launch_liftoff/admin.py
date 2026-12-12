@@ -1,6 +1,14 @@
+from django import forms
 from django.contrib import admin
 
-from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSiteBreaker, LiftoffSwitch
+from launch_liftoff.conf import SITES
+from launch_liftoff.models import (
+    LiftoffAdminSettings,
+    LiftoffDetection,
+    LiftoffEvent,
+    LiftoffSiteBreaker,
+    LiftoffSwitch,
+)
 
 
 class LiftoffEventInline(admin.TabularInline):
@@ -51,3 +59,81 @@ class LiftoffSwitchAdmin(admin.ModelAdmin):
 @admin.register(LiftoffSiteBreaker)
 class LiftoffSiteBreakerAdmin(admin.ModelAdmin):
     list_display = ("site", "until", "reason", "notified_at", "notify_error")
+
+
+class LiftoffAdminSettingsForm(forms.ModelForm):
+    """Pick SITES from a list."""
+
+    sites = forms.MultipleChoiceField(
+        required=False,
+        choices=[(site, site) for site in SITES],
+        widget=forms.CheckboxSelectMultiple,
+        help_text=LiftoffAdminSettings._meta.get_field("sites").help_text,
+    )
+
+    class Meta:
+        model = LiftoffAdminSettings
+        fields = LiftoffAdminSettings.setting_fields()
+
+
+@admin.register(LiftoffAdminSettings)
+class LiftoffAdminSettingsAdmin(admin.ModelAdmin):
+    """The one settings row. It is made on first read; it cannot be added or deleted here."""
+
+    form = LiftoffAdminSettingsForm
+    list_display = ("__str__", "enabled", "notify", "sites")
+    fieldsets = (
+        (
+            "Switches",
+            {
+                "description": (
+                    "The row was made on first read from the LAUNCH_LIFTOFF dict in the host "
+                    "settings. It now wins: a later change to that dict is not applied. A "
+                    "change here applies to the next watch step."
+                ),
+                "fields": ("enabled", "notify"),
+            },
+        ),
+        (
+            "Timing",
+            {
+                "fields": (
+                    "lead",
+                    "grace",
+                    "close_before",
+                    "close_after",
+                    "long_delay",
+                    "new_attempt_gap",
+                    "step_far",
+                    "step_close",
+                    "max_frame_age",
+                    "live_check_every",
+                )
+            },
+        ),
+        (
+            "Limits",
+            {
+                "fields": (
+                    "max_parallel",
+                    "max_watch_h",
+                    "refusal_breaker_h",
+                    "vision_errors_max",
+                    "evidence_days",
+                    "max_cost_usd",
+                )
+            },
+        ),
+        ("Sites", {"fields": ("sites",)}),
+        ("Pricing and advanced", {"fields": ("prices", "transcriber")}),
+    )
+
+    def changelist_view(self, request, extra_context=None):
+        LiftoffAdminSettings.load()  # make sure the row exists when the list opens
+        return super().changelist_view(request, extra_context)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

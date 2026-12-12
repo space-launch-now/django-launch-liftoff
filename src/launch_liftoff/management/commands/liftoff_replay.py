@@ -97,6 +97,11 @@ class Command(BaseCommand):
         parser.add_argument("--keep", action="store_true", help="Keep the rows in the database.")
 
     def handle(self, *args, **options):
+        # The override below must win over the admin row, so the row is ignored here.
+        with conf.ignore_admin():
+            self._replay(options)
+
+    def _replay(self, options):
         directory = Path(options["recording"])
         if not directory.is_dir():
             raise CommandError(f"Not a directory: {directory}")
