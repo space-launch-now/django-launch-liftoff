@@ -22,7 +22,7 @@ class AnthropicVision:
         api_key: str | None = None,
         fast_model: str = DEFAULT_FAST_MODEL,
         strong_model: str = DEFAULT_STRONG_MODEL,
-        max_tokens: int = 1024,
+        max_tokens: int = 8192,
         timeout: float = 60.0,
     ):
         if client is None:
