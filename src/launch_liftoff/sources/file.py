@@ -14,7 +14,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from launch_liftoff.engine.feeds import pick_spaced
+from launch_liftoff.engine.feeds import Subscribers, pick_spaced
 from launch_liftoff.errors import StreamEnded, StreamError
 from launch_liftoff.types import AudioClip, Frame, LiveCheck, LiveStream, StreamRef
 
@@ -65,7 +65,7 @@ class FileFeed:
         self._frames = kept
         self._clock = clock
         self._lock = threading.Lock()
-        self._subscribers: list[Callable[[Frame], None]] = []
+        self._subscribers = Subscribers()
         self._delivered = 0  # how many frames the subscribers have been told about
 
     def _visible(self) -> list[Frame]:
@@ -82,15 +82,7 @@ class FileFeed:
         return (self._clock() - visible[-1].taken_at).total_seconds()
 
     def subscribe(self, callback: Callable[[Frame], None]) -> Callable[[], None]:
-        with self._lock:
-            self._subscribers.append(callback)
-
-        def unsubscribe() -> None:
-            with self._lock:
-                if callback in self._subscribers:
-                    self._subscribers.remove(callback)
-
-        return unsubscribe
+        return self._subscribers.add(callback)
 
     def advance(self) -> int:
         """Tell the subscribers about each frame that became visible since the last call, oldest
@@ -99,10 +91,8 @@ class FileFeed:
         with self._lock:
             fresh = visible[self._delivered :]
             self._delivered = len(visible)
-            subscribers = list(self._subscribers)
         for frame in fresh:
-            for callback in subscribers:
-                callback(frame)
+            self._subscribers.notify(frame)
         return len(fresh)
 
 
@@ -120,6 +110,7 @@ class FileStream:
         self._simulate_live = simulate_live
         self._started_at = started_at
         self.closed = False
+        self._feeds: dict[float, FileFeed] = {}
 
     def _visible(self) -> list[Frame]:
         now = self._clock()
@@ -164,7 +155,9 @@ class FileStream:
 
     def open_feed(self, fps: float = 1.0) -> FileFeed:
         """A feed over the recording on the simulated clock, with no look-ahead."""
-        return FileFeed(self._frames, self._clock, fps)
+        if fps not in self._feeds:
+            self._feeds[fps] = FileFeed(self._frames, self._clock, fps)
+        return self._feeds[fps]
 
     def audio(self, seconds: float) -> AudioClip | None:
         return None

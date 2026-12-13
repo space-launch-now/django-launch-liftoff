@@ -286,3 +286,23 @@ def test_the_old_frames_path_is_unchanged_beside_a_feed():
     assert "fps=1/5,scale=640:-2" in started[0]
     assert "fps=1,scale=640:-2" in started[1]
     stream.close()
+
+
+def test_a_failing_file_subscriber_does_not_skip_frames_or_other_subscribers():
+    clock = {"t": NET + timedelta(seconds=2)}
+    feed = file_feed(clock)
+    seen = []
+
+    def bad(frame):
+        raise RuntimeError("witness bug")
+
+    feed.subscribe(bad)
+    feed.subscribe(lambda f: seen.append(f.taken_at))
+    assert feed.advance() == 3
+    assert len(seen) == 3
+
+
+def test_a_file_stream_gives_the_same_feed_for_the_same_rate():
+    stream = FileFrameSource([stub_frame(NET)], lambda: NET).open(StreamRef("youtube", "u"))
+    assert stream.open_feed(1.0) is stream.open_feed(1.0)
+    assert stream.open_feed(5.0) is not stream.open_feed(1.0)

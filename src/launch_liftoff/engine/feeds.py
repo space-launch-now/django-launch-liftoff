@@ -19,7 +19,7 @@ from typing import Protocol, runtime_checkable
 
 from launch_liftoff.types import Frame
 
-__all__ = ["BUFFER_S", "FrameFeed", "FrameFeedLike", "pick_spaced"]
+__all__ = ["BUFFER_S", "FrameFeed", "FrameFeedLike", "Subscribers", "pick_spaced"]
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +52,38 @@ def pick_spaced(frames: Sequence[Frame], count: int, step_s: float) -> list[Fram
     return picked
 
 
+class Subscribers:
+    """The callbacks of a feed. ``notify`` never lets one callback stop the others."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._callbacks: list[Callable[[Frame], None]] = []
+
+    def add(self, callback: Callable[[Frame], None]) -> Callable[[], None]:
+        with self._lock:
+            self._callbacks.append(callback)
+
+        def remove() -> None:
+            with self._lock:
+                if callback in self._callbacks:
+                    self._callbacks.remove(callback)
+
+        return remove
+
+    def clear(self) -> None:
+        with self._lock:
+            self._callbacks.clear()
+
+    def notify(self, frame: Frame) -> None:
+        with self._lock:
+            callbacks = list(self._callbacks)
+        for callback in callbacks:
+            try:
+                callback(frame)
+            except Exception:  # a witness bug must not stop the reader or the replay
+                log.exception("a frame subscriber failed")
+
+
 class FrameFeed:
     """A thread-safe rolling buffer of the newest frames, with subscribers."""
 
@@ -65,7 +97,7 @@ class FrameFeed:
         self._keep_s = keep_s
         self._lock = threading.Lock()
         self._frames: deque[Frame] = deque()
-        self._subscribers: list[Callable[[Frame], None]] = []
+        self._subscribers = Subscribers()
         self.ended = False  # set when the reader stops: the stream ended or the feed closed
 
     def push(self, frame: Frame) -> None:
@@ -76,18 +108,13 @@ class FrameFeed:
             self._frames.append(frame)
             while (frame.taken_at - self._frames[0].taken_at).total_seconds() > self._keep_s:
                 self._frames.popleft()
-            subscribers = list(self._subscribers)
-        for callback in subscribers:
-            try:
-                callback(frame)
-            except Exception:  # a witness bug must not stop the reader
-                log.exception("a frame subscriber failed")
+        self._subscribers.notify(frame)
 
     def finish(self) -> None:
         """The reader has stopped. Later pushes are ignored and no callback runs again."""
         with self._lock:
             self.ended = True
-            self._subscribers.clear()
+        self._subscribers.clear()
 
     def latest(self, count: int, step_s: float) -> list[Frame]:
         """Up to ``count`` frames at least ``step_s`` apart, oldest first (fewer if the buffer
@@ -107,12 +134,4 @@ class FrameFeed:
     def subscribe(self, callback: Callable[[Frame], None]) -> Callable[[], None]:
         """Call ``callback(frame)`` on the reader thread for each new frame. Returns the
         function that removes it."""
-        with self._lock:
-            self._subscribers.append(callback)
-
-        def unsubscribe() -> None:
-            with self._lock:
-                if callback in self._subscribers:
-                    self._subscribers.remove(callback)
-
-        return unsubscribe
+        return self._subscribers.add(callback)
