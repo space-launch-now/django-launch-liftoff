@@ -189,3 +189,10 @@ def test_fake_frame_source_and_transcriber():
     transcriber = FakeTranscriber([[Segment(0, 1, "scrub")]])
     clip = AudioClip(data=b"x", started_at=NET, duration_s=1.0)
     assert transcriber.transcribe(clip)[0].text == "scrub"
+
+
+def test_anthropic_vision_default_max_tokens_fits_a_full_sheet_reply():
+    """A 15-tile sheet reply runs to about 200 tokens a tile; 1024 cut it off mid-JSON."""
+    client = client_for(response("{}"))
+    AnthropicVision(client=client).ask(b"", "p", "fast")
+    assert client.messages.calls[0]["max_tokens"] >= 4096
