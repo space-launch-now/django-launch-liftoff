@@ -9,10 +9,12 @@ The stream says it is live only when the source was built with ``simulate_live=T
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from launch_liftoff.engine.feeds import pick_spaced
 from launch_liftoff.errors import StreamEnded, StreamError
 from launch_liftoff.types import AudioClip, Frame, LiveCheck, LiveStream, StreamRef
 
@@ -44,6 +46,64 @@ def load_frames(directory: str | Path) -> list[Frame]:
         for path in Path(directory).glob("*.jpg")
     ]
     return sorted(frames, key=lambda f: f.taken_at)
+
+
+class FileFeed:
+    """The replay twin of ``FrameFeed``: it shows only the frames taken at or before the
+    simulated now, never one after it. ``fps`` thins the recording to that many frames a second.
+
+    Nothing runs by itself. ``subscribe`` callbacks run from ``advance()``, which the replay
+    loop calls after it moves the clock.
+    """
+
+    def __init__(self, frames: Sequence[Frame], clock: Callable[[], datetime], fps: float = 1.0):
+        gap = 1.0 / fps if fps > 0 else 0.0
+        kept: list[Frame] = []
+        for frame in sorted(frames, key=lambda f: f.taken_at):
+            if not kept or (frame.taken_at - kept[-1].taken_at).total_seconds() >= gap - 1e-6:
+                kept.append(frame)
+        self._frames = kept
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._subscribers: list[Callable[[Frame], None]] = []
+        self._delivered = 0  # how many frames the subscribers have been told about
+
+    def _visible(self) -> list[Frame]:
+        now = self._clock()
+        return [f for f in self._frames if f.taken_at <= now]
+
+    def latest(self, count: int, step_s: float) -> list[Frame]:
+        return pick_spaced(self._visible(), count, step_s)
+
+    def newest_age_s(self) -> float | None:
+        visible = self._visible()
+        if not visible:
+            return None
+        return (self._clock() - visible[-1].taken_at).total_seconds()
+
+    def subscribe(self, callback: Callable[[Frame], None]) -> Callable[[], None]:
+        with self._lock:
+            self._subscribers.append(callback)
+
+        def unsubscribe() -> None:
+            with self._lock:
+                if callback in self._subscribers:
+                    self._subscribers.remove(callback)
+
+        return unsubscribe
+
+    def advance(self) -> int:
+        """Tell the subscribers about each frame that became visible since the last call, oldest
+        first. Returns how many frames that was."""
+        visible = self._visible()
+        with self._lock:
+            fresh = visible[self._delivered :]
+            self._delivered = len(visible)
+            subscribers = list(self._subscribers)
+        for frame in fresh:
+            for callback in subscribers:
+                callback(frame)
+        return len(fresh)
 
 
 class FileStream:
@@ -101,6 +161,10 @@ class FileStream:
                 picked.append(frame)
         picked.reverse()
         return picked
+
+    def open_feed(self, fps: float = 1.0) -> FileFeed:
+        """A feed over the recording on the simulated clock, with no look-ahead."""
+        return FileFeed(self._frames, self._clock, fps)
 
     def audio(self, seconds: float) -> AudioClip | None:
         return None
