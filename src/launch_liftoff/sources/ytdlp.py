@@ -15,6 +15,9 @@ Frames come from one background ``ffmpeg`` that writes a JPEG every ``FRAME_EVER
 into a rolling buffer. Audio comes from a second ``ffmpeg`` that writes 16 kHz mono PCM into a
 rolling buffer. ``frames`` and ``audio`` read the buffers and wait for nothing but the first
 frame.
+
+The new engine uses ``open_feed(fps)``: its own ``ffmpeg`` at ``fps`` frames a second, a
+``FrameFeed`` that it fills. ``frames`` keeps its 5 s reader for the old engine.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from launch_liftoff.engine.feeds import FrameFeed
 from launch_liftoff.errors import NotLive, StreamEnded, StreamError, StreamRefused
 from launch_liftoff.types import AudioClip, Frame, LiveCheck, LiveStream, StreamRef
 
@@ -119,30 +123,45 @@ def media_url(info: dict[str, Any]) -> str:
     return str(max(small, key=lambda f: f.get("height") or 0)["url"])
 
 
-class _JpegBuffer:
-    """Cut a byte stream into JPEG images (SOI ``FFD8`` to EOI ``FFD9``) and keep the newest."""
+class _JpegCutter:
+    """Cut a byte stream into JPEG images (SOI ``FFD8`` to EOI ``FFD9``). Each frame is stamped
+    with the time it leaves the pipe and handed to ``on_frame``."""
 
-    def __init__(self, clock: Callable[[], datetime], keep: int = BUFFER_FRAMES):
+    def __init__(self, clock: Callable[[], datetime], on_frame: Callable[[Frame], None]):
         self._clock = clock
+        self._on_frame = on_frame
         self._pending = b""
-        self._lock = threading.Lock()
-        self.frames: deque[Frame] = deque(maxlen=keep)
 
     def feed(self, chunk: bytes) -> None:
+        self._pending += chunk
+        while True:
+            start = self._pending.find(b"\xff\xd8")
+            if start == -1:
+                self._pending = b""
+                return
+            end = self._pending.find(b"\xff\xd9", start + 2)
+            if end == -1:
+                self._pending = self._pending[start:]
+                return
+            jpeg = self._pending[start : end + 2]
+            self._pending = self._pending[end + 2 :]
+            self._on_frame(Frame(jpeg=jpeg, taken_at=self._clock()))
+
+
+class _JpegBuffer:
+    """Keep the newest frames of a JPEG byte stream (the old ``frames`` path)."""
+
+    def __init__(self, clock: Callable[[], datetime], keep: int = BUFFER_FRAMES):
+        self._lock = threading.Lock()
+        self.frames: deque[Frame] = deque(maxlen=keep)
+        self._cutter = _JpegCutter(clock, self._add)
+
+    def _add(self, frame: Frame) -> None:
         with self._lock:
-            self._pending += chunk
-            while True:
-                start = self._pending.find(b"\xff\xd8")
-                if start == -1:
-                    self._pending = b""
-                    return
-                end = self._pending.find(b"\xff\xd9", start + 2)
-                if end == -1:
-                    self._pending = self._pending[start:]
-                    return
-                jpeg = self._pending[start : end + 2]
-                self._pending = self._pending[end + 2 :]
-                self.frames.append(Frame(jpeg=jpeg, taken_at=self._clock()))
+            self.frames.append(frame)
+
+    def feed(self, chunk: bytes) -> None:
+        self._cutter.feed(chunk)
 
     def snapshot(self) -> list[Frame]:
         with self._lock:
@@ -167,12 +186,18 @@ class _PcmBuffer:
             return bytes(self._data[-size:]) if size else b""
 
 
-def _pump(stream: Any, sink: Callable[[bytes], None]) -> None:
-    while True:
-        chunk = stream.read(65536)
-        if not chunk:
-            return
-        sink(chunk)
+def _pump(
+    stream: Any, sink: Callable[[bytes], None], on_end: Callable[[], None] | None = None
+) -> None:
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                return
+            sink(chunk)
+    finally:
+        if on_end is not None:
+            on_end()
 
 
 class YtDlpStream:
@@ -198,6 +223,7 @@ class YtDlpStream:
         self._video = _JpegBuffer(clock)
         self._pcm = _PcmBuffer()
         self._procs: dict[str, Any] = {}
+        self._feeds: dict[float, FrameFeed] = {}
         self._threads: list[threading.Thread] = []
 
     @property
@@ -236,7 +262,13 @@ class YtDlpStream:
 
     # --- ffmpeg ---------------------------------------------------------------------------
 
-    def _start(self, name: str, args: list[str], sink: Callable[[bytes], None]) -> None:
+    def _start(
+        self,
+        name: str,
+        args: list[str],
+        sink: Callable[[bytes], None],
+        on_end: Callable[[], None] | None = None,
+    ) -> None:
         if name in self._procs:
             return
         if self._url is None:
@@ -248,7 +280,7 @@ class YtDlpStream:
             stderr=subprocess.PIPE,
         )
         self._procs[name] = proc
-        thread = threading.Thread(target=_pump, args=(proc.stdout, sink), daemon=True)
+        thread = threading.Thread(target=_pump, args=(proc.stdout, sink, on_end), daemon=True)
         thread.start()
         self._threads.append(thread)
 
@@ -259,6 +291,40 @@ class YtDlpStream:
             ["-an", "-vf", fps, "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", "-"],
             self._video.feed,
         )
+
+    def open_feed(self, fps: float = 1.0) -> FrameFeed:
+        """Start one ``ffmpeg`` that writes ``fps`` frames a second and return the feed it fills.
+
+        Each frame gets its time when it leaves the pipe. The feed keeps the newest
+        ``BUFFER_S`` seconds. A second call with the same ``fps`` returns the same feed; a
+        different ``fps`` starts its own process. It runs beside the ``frames`` reader, which
+        is not changed.
+        """
+        if fps <= 0:
+            raise StreamError("a frame feed needs a rate above zero")
+        feed = self._feeds.get(fps)
+        if feed is None:
+            feed = FrameFeed(self._clock)
+            cutter = _JpegCutter(self._clock, feed.push)
+            self._start(
+                f"feed-{fps:g}",
+                [
+                    "-an",
+                    "-vf",
+                    f"fps={fps:g},scale=640:-2",
+                    "-f",
+                    "image2pipe",
+                    "-c:v",
+                    "mjpeg",
+                    "-q:v",
+                    "5",
+                    "-",
+                ],
+                cutter.feed,
+                feed.finish,
+            )
+            self._feeds[fps] = feed
+        return feed
 
     def _start_audio(self) -> None:
         args = ["-vn", "-ac", "1", "-ar", str(AUDIO_RATE), "-f", "s16le", "-"]
@@ -318,12 +384,27 @@ class YtDlpStream:
         )
 
     def close(self) -> None:
+        """Stop every ``ffmpeg``, end every feed (no subscriber runs again) and wait up to a
+        second for each reader thread, which ends when its pipe closes. A process that is still
+        alive after the wait is killed."""
+        for feed in self._feeds.values():
+            feed.finish()
         for proc in self._procs.values():
             try:
                 proc.terminate()
             except Exception:  # noqa: BLE001, S110
                 pass
+        for thread in self._threads:
+            thread.join(timeout=1.0)
+        for proc in self._procs.values():
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:  # noqa: BLE001, S110
+                pass
         self._procs.clear()
+        self._feeds.clear()
+        self._threads.clear()
 
 
 class YtDlpFrameSource:

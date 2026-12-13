@@ -31,6 +31,7 @@ from urllib.parse import urlparse
 from django.db import IntegrityError, transaction
 
 from launch_liftoff import conf
+from launch_liftoff.engine.hook import get_engine
 from launch_liftoff.errors import (
     BudgetExceeded,
     NotLive,
@@ -878,6 +879,7 @@ def watch_launch(
     clock: Callable[[], datetime] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     stop: Any = None,
+    engine: str | None = None,
 ) -> WatchResult:
     """Loop ``watch_step`` for one launch until it is done (plan 6).
 
@@ -886,8 +888,14 @@ def watch_launch(
     ``threading.Event``): the loop returns with ``stopped=True`` and the row stays
     ``watching`` with its lease running out. A live lease held by another watch ends the call
     at once with no outcome.
+
+    ``engine`` picks the detector: ``None`` or ``"rules"`` runs the loop below; ``"modes"``
+    hands the same arguments to the runner registered in ``engine.hook``. An unknown name is a
+    ``ValueError``; ``"modes"`` with no runner registered is a ``LiftoffError``.
     """
     clock = clock or deps.clock
+    if engine not in (None, "rules"):
+        return get_engine(engine)(spec_for, deps, clock=clock, sleep=sleep, stop=stop)
     steps = 0
     key: str | None = None
     try:
