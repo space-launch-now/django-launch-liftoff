@@ -50,7 +50,7 @@ SIGNAL_RECORD = "record"
 # Clock witness (U12, merged clock.py): witness "clock", the state is the kind.
 CLOCK_WITNESS = "clock"
 CLOCK_STOPPED_KIND = "stopped"
-# Speech witness (U13, half-done code in Tasks#1879): witness "speech", kind "read".
+# Speech witness (U13, merged speech_read.py): witness "speech", kind "read".
 SPEECH_WITNESS = "speech"
 SPEECH_READ_KIND = "read"
 SPEECH_HOLD_KEY = "hold"

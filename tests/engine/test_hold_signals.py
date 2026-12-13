@@ -328,3 +328,10 @@ def test_the_names_match_the_merged_witnesses():
     assert signals_module.CLOCK_STOPPED_KIND == clock_module.STOPPED
     assert signals_module.TEXT_WITNESS == text_module.NAME
     assert signals_module.TEXT_KIND == text_module.KIND
+
+
+def test_the_speech_names_match_the_merged_witness():
+    from launch_liftoff.engine import speech_read
+
+    assert signals_module.SPEECH_WITNESS == speech_read.WITNESS
+    assert signals_module.SPEECH_READ_KIND == speech_read.READ_KIND
