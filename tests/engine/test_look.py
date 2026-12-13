@@ -126,8 +126,10 @@ class WatchedFeed(FrameFeed):
     def __init__(self):
         super().__init__()
         self.subscribed = threading.Event()
+        self.callbacks = []
 
     def subscribe(self, callback):
+        self.callbacks.append(callback)
         remove = super().subscribe(callback)
         self.subscribed.set()
         return remove
@@ -159,6 +161,15 @@ class Running:
     def push(self, *frames):
         for item in frames:
             self.feed.push(item)
+
+    def push_in_chunks(self, frames, size=4):
+        """Push ``size`` frames, wait for their pulses, and go on (the queue holds few looks)."""
+        events = []
+        for start in range(0, len(frames), size):
+            chunk = frames[start : start + size]
+            self.push(*chunk)
+            events += self.events(len(chunk))
+        return events
 
     def events(self, count):
         events = []
@@ -307,8 +318,7 @@ def test_n_frames_give_n_pulses_with_the_frame_at_of_each_frame():
     frames = [frame(i) for i in range(8)]
     replies = [YES if i >= 5 else NO for i in range(8)]
     with Running(RecordedVision(replies), params=EngineParams(max_looks_in_flight=1)) as run:
-        run.push(*frames)
-        events = run.events(8)
+        events = run.push_in_chunks(frames)
     pulses = [e.pulse for e in events]
     assert [p.frame_at for p in pulses] == [f.taken_at for f in frames]
     assert [p.kind for p in pulses] == [LOOK_KIND] * 8
@@ -376,12 +386,15 @@ def test_a_replay_feed_that_hands_out_frames_in_one_go_never_shows_the_future():
     backend = Spy()
     frames = [frame(i) for i in range(6)]
     with Running(backend, params=EngineParams(max_looks_in_flight=1)) as run:
-        # Every frame is in the feed's buffer before the first callback runs, as a replay does.
-        for item in frames:
-            run.feed._frames.append(item)
-        for item in frames:
-            run.feed._subscribers.notify(item)
-        run.events(6)
+        # A replay feed has every frame visible before the first callback runs; the witness
+        # must show only the frames it was given up to then.
+        (callback,) = run.feed.callbacks
+        for item in frames[:4]:
+            callback(item)
+        run.events(4)
+        for item in frames[4:]:
+            callback(item)
+        run.events(2)
     for call in backend.calls:
         shown = [
             i for i in (frame_in_tile(call["image"], n) for n in (1, 2, 3, 4)) if i is not None
@@ -608,3 +621,22 @@ def test_meter_cap_holds_under_threads():
     for thread in threads:
         thread.join(WAIT)
     assert len(granted) == 50
+
+
+def test_a_backend_slower_than_the_pool_does_not_grow_a_queue_without_limit():
+    release = threading.Event()
+
+    class Stuck(Spy):
+        def ask(self, image, prompt, tier, max_tokens=None, thinking=None):
+            assert release.wait(WAIT)
+            return super().ask(image, prompt, tier, max_tokens, thinking)
+
+    backend = Stuck()
+    params = EngineParams(max_looks_in_flight=2)
+    with Running(backend, params=params) as run:
+        run.push(*[frame(i) for i in range(30)])
+        release.set()
+        events = run.events(8)  # 2 in flight times QUEUE_FACTOR
+        assert run.intake.get(timeout=0.5) is None
+    assert len(events) == 8
+    assert len(backend.calls) == 8

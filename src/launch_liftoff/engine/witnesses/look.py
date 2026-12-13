@@ -39,13 +39,22 @@ from launch_liftoff.errors import BudgetExceeded, VisionError
 from launch_liftoff.parse import extract_json
 from launch_liftoff.types import Frame, VisionBackend
 
-__all__ = ["FRAME_SLACK_S", "LOOK_ERROR", "LOOK_KIND", "WITNESS", "LookWitness", "read_look"]
+__all__ = [
+    "FRAME_SLACK_S",
+    "LOOK_ERROR",
+    "QUEUE_FACTOR",
+    "LOOK_KIND",
+    "WITNESS",
+    "LookWitness",
+    "read_look",
+]
 
 logger = logging.getLogger(__name__)
 
 WITNESS = "look"
 LOOK_KIND = "look"
 LOOK_ERROR = "look_error"
+QUEUE_FACTOR = 4  # looks held in all (running and waiting) = this many times the pool size
 FRAME_SLACK_S = 0.1  # a live frame is stamped when it leaves the pipe: gaps are 0.97 s, 1.03 s
 _MESSAGE_LIMIT = 200
 _WHY_LIMIT = 80
@@ -106,13 +115,21 @@ class LookWitness(Witness):
             max_workers=self._params.max_looks_in_flight, thread_name_prefix="liftoff-look"
         )
 
+        room = threading.BoundedSemaphore(self._params.max_looks_in_flight * QUEUE_FACTOR)
+
         def on_frame(frame: Frame) -> None:
             picked = self._frames_for(frame)
-            if picked is not None:
-                try:
-                    pool.submit(self._look, picked, emit, stop)
-                except RuntimeError:  # the pool has shut down: the witness is stopping
-                    pass
+            if picked is None:
+                return
+            if not room.acquire(blocking=False):
+                # A backend that is slower than the pool would grow the queue without limit, and
+                # the late looks would cost money on old frames. Drop this look.
+                logger.warning("look dropped: the backend is too slow for the pool")
+                return
+            try:
+                pool.submit(self._look_and_release, room, picked, emit, stop)
+            except RuntimeError:  # the pool has shut down: the witness is stopping
+                room.release()
 
         unsubscribe = self._feed.subscribe(on_frame)
         try:
@@ -143,6 +160,18 @@ class LookWitness(Witness):
             params.look_frame_step_s,
             slack_s=FRAME_SLACK_S,
         )
+
+    def _look_and_release(
+        self,
+        room: threading.BoundedSemaphore,
+        frames: list[Frame],
+        emit: Emit,
+        stop: threading.Event,
+    ) -> None:
+        try:
+            self._look(frames, emit, stop)
+        finally:
+            room.release()
 
     def _look(self, frames: list[Frame], emit: Emit, stop: threading.Event) -> None:
         if stop.is_set():
