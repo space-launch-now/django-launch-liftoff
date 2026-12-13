@@ -31,6 +31,7 @@ from urllib.parse import urlparse
 from django.db import IntegrityError, transaction
 
 from launch_liftoff import conf
+from launch_liftoff.engine.hook import get_engine
 from launch_liftoff.errors import (
     BudgetExceeded,
     NotLive,
@@ -894,8 +895,6 @@ def watch_launch(
     """
     clock = clock or deps.clock
     if engine not in (None, "rules"):
-        from launch_liftoff.engine.hook import get_engine  # noqa: PLC0415  Owns: body only
-
         return get_engine(engine)(spec_for, deps, clock=clock, sleep=sleep, stop=stop)
     steps = 0
     key: str | None = None
