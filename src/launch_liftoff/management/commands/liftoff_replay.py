@@ -173,6 +173,20 @@ def _spec(options, rec: _Recording, status: str | None = None) -> LaunchSpec:
     )
 
 
+def _stop_at(rec: _Recording) -> datetime:
+    """The simulated time after which the host drops the launch."""
+    return rec.window_end + conf.get("GRACE") + timedelta(minutes=5)
+
+
+def _override(options) -> dict[str, Any]:
+    """The settings of a replay: the module on, NOTIFY as asked, nothing of the host's notifier."""
+    return {
+        **(getattr(settings, "LAUNCH_LIFTOFF", None) or {}),
+        "ENABLED": True,
+        "NOTIFY": options["notify"],
+    }
+
+
 # --- The modes engine: a replay that waits for its looks -------------------------------------
 
 
@@ -437,7 +451,7 @@ class Command(BaseCommand):
             backend = backend(directory)
         counting = _Counting(backend)
         spec = _spec(options, rec)
-        stop_at = window_end + conf.get("GRACE") + timedelta(minutes=5)
+        stop_at = _stop_at(rec)
 
         def spec_for() -> LaunchSpec | None:
             return spec if clock_state["now"] <= stop_at else None
@@ -464,11 +478,7 @@ class Command(BaseCommand):
             transcriber=transcriber,
             notifier=self._stub_notifier(),
         )
-        override = {
-            **(getattr(settings, "LAUNCH_LIFTOFF", None) or {}),
-            "ENABLED": True,
-            "NOTIFY": options["notify"],
-        }
+        override = _override(options)
         with override_settings(LAUNCH_LIFTOFF=override), transaction.atomic():
             result = watch_launch(spec_for, deps, clock=clock, sleep=sleep)
             row = LiftoffDetection.objects.filter(launch_key=spec.key).order_by("-attempt").first()
@@ -516,7 +526,7 @@ class Command(BaseCommand):
         settle = _Settle()
         clock = _SimClock(start, settle)
         spec = _spec(options, rec, options["status"])
-        stop_at = rec.window_end + conf.get("GRACE") + timedelta(minutes=5)
+        stop_at = _stop_at(rec)
 
         def spec_for() -> LaunchSpec | None:
             return spec if clock() <= stop_at else None
@@ -534,11 +544,7 @@ class Command(BaseCommand):
             clock=clock,
             notifier=self._stub_notifier(),
         )
-        override = {
-            **(getattr(settings, "LAUNCH_LIFTOFF", None) or {}),
-            "ENABLED": True,
-            "NOTIFY": options["notify"],
-        }
+        override = _override(options)
         self.stdout.write(
             f"engine: modes (notifier: stub, nothing is sent; NOTIFY={options['notify']})"
         )
