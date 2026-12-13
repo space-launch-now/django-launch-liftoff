@@ -451,3 +451,12 @@ def test_a_watch_with_no_in_flight_keeps_the_max_watch_limit(liftoff_settings):
 def test_a_status_exit_row_ends_as_the_module_has_outcome():
     valid = {c.value for c in LiftoffDetection.Outcome}
     assert outcome_for_end("status_exit:Success") in valid
+
+
+def test_a_restart_reads_the_saved_in_flight_time_and_ignores_a_bad_one():
+    from launch_liftoff.engine.runner import _Watch
+
+    assert _Watch._saved_in_flight({"in_flight_at": iso(sec(-5))}) == sec(-5)
+    assert _Watch._saved_in_flight({"in_flight_at": "not a time"}) is None
+    assert _Watch._saved_in_flight({"in_flight_at": 5}) is None
+    assert _Watch._saved_in_flight({}) is None
