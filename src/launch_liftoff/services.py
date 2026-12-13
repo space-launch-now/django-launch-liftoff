@@ -250,7 +250,7 @@ def due_watches(
     engine: str | None = None,
     params: EngineParams | None = None,
 ) -> list[LaunchSpec]:
-    """Return the specs that need a watch now. Makes no stream call and writes nothing.
+    """Return the specs that need a watch now. Makes no stream call and writes no row.
 
     ``engine`` ``None`` or ``"rules"`` keeps the old rule: the NET is ``LEAD`` away or less. For
     ``"modes"`` a watch starts when the NET is less than ``params.watch_start_before_s`` away
