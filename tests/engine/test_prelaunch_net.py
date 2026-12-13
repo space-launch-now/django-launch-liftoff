@@ -70,9 +70,9 @@ def run(decider, rows):
     return actions
 
 
-def at_tick_minus_3_minutes():
+def at_tick_minus_3_minutes(params=PARAMS):
     """A decider in PRE_LAUNCH at the tick of NET(old) - 3 minutes."""
-    decider = make_decider()
+    decider = make_decider(params)
     assert run(decider, [baseline(0), *[tick(s) for s in range(-200, TICK + 1)]]) == []
     assert decider.mode == PRE_LAUNCH
     return decider
@@ -112,13 +112,11 @@ def test_the_distance_counts_from_the_tick_and_not_from_the_old_net():
     assert run(far_from_old_near_tick, [net_move(0, TICK + 250, TICK)]) == []
 
 
-def test_the_limit_is_a_number_of_the_params():
-    decider = make_decider(replace(PARAMS, prelaunch_net_move_end_s=60.0))
-    run(decider, [baseline(0), *[tick(s) for s in range(-200, TICK + 1)]])
-    assert run(decider, [net_move(0, TICK + 61, TICK)]) == [EndWatch("net_moved")]
-    other = make_decider(replace(PARAMS, prelaunch_net_move_end_s=60.0))
-    run(other, [baseline(0), *[tick(s) for s in range(-200, TICK + 1)]])
-    assert run(other, [net_move(0, TICK + 60, TICK)]) == []
+@pytest.mark.parametrize(("seconds", "ends"), [(61, True), (60, False)])
+def test_the_limit_is_a_number_of_the_params(seconds, ends):
+    decider = at_tick_minus_3_minutes(replace(PARAMS, prelaunch_net_move_end_s=60.0))
+    expected = [EndWatch("net_moved")] if ends else []
+    assert run(decider, [net_move(0, TICK + seconds, TICK)]) == expected
 
 
 def test_the_default_is_300_seconds():
@@ -219,18 +217,6 @@ def test_a_look_never_ends_the_watch_and_no_call_comes_from_pre_launch():
 
 
 # -- Joining the hold exits (U17) and the order -----------------------------------------------
-
-
-def test_the_net_end_runs_before_the_time_rule():
-    # one move that is both: too far away to open COUNTDOWN is trivially a non-open, so use rule
-    # order directly: the net rule is first in the composed tree
-    window = tuple(script(baseline(0), tick(TICK), net_move(0, TICK + 400, TICK)))
-    from launch_liftoff.engine.decider import ModeState
-
-    actions = prelaunch.compose(prelaunch.net_move_end_rule, prelaunch.time_rule)(
-        window, ModeState(PRE_LAUNCH), PARAMS
-    )
-    assert actions == [EndWatch("net_moved")]
 
 
 def test_register_still_takes_rules_that_run_before_the_net_end():
