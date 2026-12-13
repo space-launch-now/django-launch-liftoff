@@ -79,10 +79,11 @@ def child_environment(source: Mapping[str, str] | None = None) -> dict[str, str]
     """The allowlisted part of ``source`` (default ``os.environ``) plus ``TOKEN_ENV`` when it is
     set and not empty. A new dict every call."""
     source = os.environ if source is None else source
-    passed = ENV_ALLOWLIST | {TOKEN_ENV}
-    return {
-        k: v for k, v in source.items() if k.upper() in passed and (v or k.upper() != TOKEN_ENV)
-    }
+    env = {k: v for k, v in source.items() if k.upper() in ENV_ALLOWLIST}
+    token = next((v for k, v in source.items() if k.upper() == TOKEN_ENV and v), None)
+    if token:
+        env[TOKEN_ENV] = token
+    return env
 
 
 def read_rule(folder: str) -> str:
