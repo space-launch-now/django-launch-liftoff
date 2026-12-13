@@ -14,8 +14,6 @@ from launch_liftoff.errors import LimitReached, NotLoggedIn, VisionError
 from launch_liftoff.testing import stub_jpeg
 from launch_liftoff.types import VisionBackend, VisionReply
 
-SECRET = "sk-abcdefghijklmnopqrstuvwx MODELTEXT"
-
 FAKE_CHILD = r"""
 import json, os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
@@ -39,7 +37,7 @@ def result(text, **extra):
     emit({"type": "result", "subtype": "success", "is_error": False, "result": text, **extra})
 
 
-SECRET = %r
+SECRET = "sk-abcdefghijklmnopqrstuvwx MODELTEXT"  # what the child says; never in an error
 context = []
 clears = 0
 for line in sys.stdin:
@@ -79,7 +77,7 @@ for line in sys.stdin:
                        "images": len(images), "prompt": content[0]["text"]}))
     if mode == "exit_after_answer":
         sys.exit(0)
-""" % (SECRET,)
+"""
 
 
 @pytest.fixture
