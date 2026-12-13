@@ -234,6 +234,20 @@ used `faster-whisper` (model `small`, int8, on the CPU, language found from the 
 of each clip, voice-activity filter on). Keep recordings and transcripts of a webcast out of a
 repository: the material is not ours.
 
+## Engines
+
+`watch_launch(..., engine=None)` picks the detector for one watch.
+
+- `None` or `"rules"`: the loop described above. This is the default.
+- `"modes"`: the runner that the new engine registers with
+  `launch_liftoff.engine.hook.register_engine("modes", runner)`. It gets the same `spec_for`,
+  `deps`, `clock`, `sleep` and `stop` as keyword arguments (after the first two), and its
+  `WatchResult` is returned. Until a runner is registered, `"modes"` raises `LiftoffError`
+  ("the modes engine is not built"), so a host cannot select it by mistake.
+- Any other name raises `ValueError`.
+
+The host chooses the engine for each call; nothing in the database selects it.
+
 ## Tests
 
 `uv run pytest`. No test opens a network connection or starts `yt-dlp` or `ffmpeg`.
