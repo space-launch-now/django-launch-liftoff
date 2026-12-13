@@ -19,6 +19,7 @@ Changes from the plan text (Caleb, 2026-12-11), also in the README:
 from __future__ import annotations
 
 import dataclasses
+import logging
 import re
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -31,7 +32,9 @@ from urllib.parse import urlparse
 from django.db import IntegrityError, transaction
 
 from launch_liftoff import conf
-from launch_liftoff.engine.hook import get_engine
+from launch_liftoff.engine.hook import ENGINE_NAMES, MODES, get_engine
+from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.statuses import is_go_for_launch
 from launch_liftoff.errors import (
     BudgetExceeded,
     NotLive,
@@ -120,6 +123,11 @@ CLOSE_TILE_STEP_S = 5.0
 TRANSCRIPT_WINDOW = timedelta(minutes=2)
 TRANSCRIPT_ASK_GAP = timedelta(seconds=30)
 SOFT_ERRORS_MAX = 10
+NO_STATUS_LOG_EVERY = timedelta(hours=1)
+
+logger = logging.getLogger(__name__)
+# launch key -> when a spec with no status was last logged; per process, for ``due_watches``.
+_NO_STATUS_LOGGED: dict[str, datetime] = {}
 
 
 # --- Small helpers ---------------------------------------------------------------------------
@@ -189,14 +197,20 @@ def streams_from_vid_urls(vid_urls: Iterable[Any]) -> list[StreamRef]:
 # --- due_watches and the new-attempt rule (plan 6 and 12) --------------------------------------
 
 
-def _may_start_attempt(spec: LaunchSpec, row: LiftoffDetection) -> bool:
-    """Plan 12: the latest row is done and the spec asks for a new attempt."""
+def _may_start_attempt(spec: LaunchSpec, row: LiftoffDetection, engine: str | None = None) -> bool:
+    """Plan 12: the latest row is done and the spec asks for a new attempt.
+
+    For the ``modes`` engine a row that ended ``net_moved`` (D22) allows a new attempt at once:
+    the gap does not apply to it (P25). Every other outcome keeps the gap.
+    """
     if row.outcome == "liftoff":
         return False
     if row.outcome in ("disabled", "host_closed"):
         return True
     if row.outcome not in RETRYABLE_OUTCOMES:
         return False
+    if engine == MODES and row.outcome == "net_moved":
+        return True
     ended = row.ended_at or row.last_step_at or row.started_at
     return spec.net >= ended + conf.get("NEW_ATTEMPT_GAP")
 
@@ -214,8 +228,39 @@ def _globally_enabled() -> bool:
     return bool(conf.get("ENABLED"))
 
 
-def due_watches(specs: Iterable[LaunchSpec], now: datetime) -> list[LaunchSpec]:
-    """Return the specs that need a watch now. Makes no stream call and writes nothing."""
+def _modes_start_ok(spec: LaunchSpec, now: datetime, params: EngineParams) -> bool:
+    """D23, P26, P27: the NET is less than the start lead away and the status is Go."""
+    return spec.net - now < timedelta(seconds=params.watch_start_before_s) and is_go_for_launch(
+        spec.status
+    )
+
+
+def _log_no_status(spec: LaunchSpec, now: datetime) -> None:
+    """Say once an hour that a spec has no status, so a host that forgot it is visible (G17)."""
+    last = _NO_STATUS_LOGGED.get(spec.key)
+    if last is not None and now - last < NO_STATUS_LOG_EVERY:
+        return
+    _NO_STATUS_LOGGED[spec.key] = now
+    logger.warning("launch %s has no status; the modes engine does not watch it", spec.key)
+
+
+def due_watches(
+    specs: Iterable[LaunchSpec],
+    now: datetime,
+    engine: str | None = None,
+    params: EngineParams | None = None,
+) -> list[LaunchSpec]:
+    """Return the specs that need a watch now. Makes no stream call and writes nothing.
+
+    ``engine`` ``None`` or ``"rules"`` keeps the old rule: the NET is ``LEAD`` away or less. For
+    ``"modes"`` a watch starts when the NET is less than ``params.watch_start_before_s`` away
+    (5 minutes by default) and the status is Go for Launch; a spec without a status is skipped
+    and logged once an hour. The upper limit ``window_end + GRACE`` is the same for both.
+    """
+    if engine is not None and engine not in ENGINE_NAMES:
+        raise ValueError(f"unknown engine {engine!r}; choose one of {', '.join(ENGINE_NAMES)}")
+    modes = engine == MODES
+    params = params or EngineParams()
     if not _globally_enabled():
         return []
     specs = list(specs)
@@ -241,12 +286,17 @@ def due_watches(specs: Iterable[LaunchSpec], now: datetime) -> list[LaunchSpec]:
             continue
         if not spec.net - lead <= now <= spec.window_end + grace:
             continue
+        if modes:
+            if spec.status is None:
+                _log_no_status(spec, now)
+            if not _modes_start_ok(spec, now, params):
+                continue
         row = latest.get(spec.key)
         if row is not None:
             if row.state == LiftoffDetection.State.WATCHING:
                 if row.lease_until is not None and row.lease_until > now:
                     continue
-            elif not _may_start_attempt(spec, row):
+            elif not _may_start_attempt(spec, row, engine):
                 continue
         due.append(spec)
     return due
