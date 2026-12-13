@@ -15,6 +15,8 @@ from launch_liftoff.types import Deps, Notification, NotificationKind, notificat
 
 __all__ = [
     "NO_RESULT_REASONS",
+    "detection_notification",
+    "event_notification",
     "finish_and_notify",
     "lag_note",
     "retry_event_notification",

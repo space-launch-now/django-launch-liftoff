@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from launch_liftoff import notify
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent
 from launch_liftoff.notify import detection_notification, event_notification
 from launch_liftoff.types import Notification
@@ -53,3 +54,7 @@ def test_public_event_builder_makes_a_hold_notification_from_an_event_row():
     )
     assert note.detail == "T-00:03:12"
     assert note.event_seen_at == T0
+
+
+def test_both_builders_are_listed_in_all():
+    assert {"detection_notification", "event_notification"} <= set(notify.__all__)
