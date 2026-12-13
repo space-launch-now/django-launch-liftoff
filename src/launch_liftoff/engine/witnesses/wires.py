@@ -170,6 +170,15 @@ class _Pictures:
         self._prev_small: Any = None
         self._blocked_left = 0
 
+    def observe(self, jpeg: bytes) -> tuple[Any, bool, bool] | None:
+        """For the next frame: its grey picture, whether it is a cut, whether a cut holds the
+        wire off. None when the bytes are not a picture."""
+        grey = self.grey(jpeg)
+        if grey is None:
+            return None
+        cut = self.is_cut(grey)
+        return grey, cut, self.blocked(cut)
+
     def grey(self, jpeg: bytes) -> Any | None:
         """The 320x180 grey picture, or None when the bytes are not a picture."""
         np, cv2 = self.np, self.cv2
@@ -212,11 +221,10 @@ class LightDetector:
         self._edge = _Edge(LIGHT_SUSTAIN_FRAMES)
 
     def update(self, jpeg: bytes) -> bool:
-        grey = self._pictures.grey(jpeg)
-        if grey is None:
+        seen = self._pictures.observe(jpeg)
+        if seen is None:
             return False
-        cut = self._pictures.is_cut(grey)
-        blocked = self._pictures.blocked(cut)
+        grey, cut, blocked = seen
         if cut:
             self._history.clear()  # the baseline starts again; the cut frame is not in it
         share, mean = self._measure(grey)
@@ -251,11 +259,10 @@ class MotionDetector:
         self._edge = _Edge(MOTION_SUSTAIN_FRAMES)
 
     def update(self, jpeg: bytes) -> bool:
-        grey = self._pictures.grey(jpeg)
-        if grey is None:
+        seen = self._pictures.observe(jpeg)
+        if seen is None:
             return False
-        cut = self._pictures.is_cut(grey)
-        blocked = self._pictures.blocked(cut)
+        grey, cut, blocked = seen
         condition = self._upward(grey)
         return self._edge.step(condition, blocked)
 
