@@ -32,6 +32,16 @@ The same pair goes to the columns ``wire_light`` and ``wire_motion`` of the call
 ``progress`` list stays.
 ``EndWatch`` ends the row with an outcome the module already has (see ``outcome_for_end``).
 
+The truth tracker and the scorer (U33, U34). The loop reads the spec each second anyway, and the
+tracker (``truth.py``) turns each change of status or NET into a ``LiftoffTruth`` row. A liftoff
+call still ends the row and sends the one notice at once; the watch then stops its witnesses and
+writers and goes on reading the spec, and nothing else, while the tail is open (until the In Flight
+row, a final status, or ``TRUTH_TAIL_S``). At the end the tracker reads once more and the runner
+scores the detection once (``score_detection``, rule ``d37-v1``). A fault of the tracker or the
+scorer is logged and changes nothing. A stop ends an open tail early. ``store_events=False``
+turns the tracker, the tail and the scorer off with the stored writers: the replay rolls its
+database work back.
+
 The stream is searched for only while none is bound (see ``_ensure_stream``): the 30 s probe of
 the live check must never stop the loop in the countdown.
 
@@ -72,6 +82,7 @@ from launch_liftoff.engine.table import ModeTable, TreeRegistry
 from launch_liftoff.engine.trees import countdown, hold, prelaunch, signals
 from launch_liftoff.engine.witness import ERROR_KIND, WitnessGroup
 from launch_liftoff.engine.witnesses import clock as clock_witness
+from launch_liftoff.engine.witnesses import stream_live as stream_live_witness
 from launch_liftoff.engine.witnesses import text as text_witness
 from launch_liftoff.engine.witnesses.look import LOOK_ERROR, LOOK_KIND, LookWitness
 from launch_liftoff.engine.witnesses.record import RecordSampler
@@ -79,12 +90,15 @@ from launch_liftoff.engine.witnesses.speech import SPEECH, speech_factory
 from launch_liftoff.engine.witnesses.tick import Ticker
 from launch_liftoff.engine.witnesses.wires import light_factory, motion_factory
 from launch_liftoff.errors import BudgetExceeded
+from launch_liftoff.scorer import score_detection
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
+from launch_liftoff.truth import TruthTracker
 from launch_liftoff.types import Deps, LaunchSpec, LiveStream, WatchResult
 
 __all__ = [
     "CHECKPOINT_EVERY_S",
     "LOOP_STEP_S",
+    "SCORE_RULE",
     "TREE_ERRORS_MAX",
     "WitnessContext",
     "Witnesses",
@@ -128,6 +142,8 @@ END_LIFTOFF = "liftoff"
 END_IN_FLIGHT_LIMIT = "in_flight_limit"
 LIGHT, MOTION = countdown.WIRE_NAMES
 STORE_CLOSE_S = 5.0  # how long the end of a watch waits for the stored log to drain
+SCORE_RULE = "d37-v1"  # the rule version of the scorer (D37)
+STREAM_LOST_OUTCOME = "stream_ended"  # the outcome of the old engine for a stream that ends
 DECIDER_NAME = "modes"  # the name of the decider whose calls go to the notifier (T2 ``decider``)
 _WIRE_KEEP = 120  # pulses kept for each wire: about two minutes at one pulse a second
 
@@ -271,10 +287,14 @@ def default_witnesses(ctx: WitnessContext) -> Witnesses:
     The look, the slow look of ``HOLD``, the clock, the text witness and the ``light`` and
     ``motion`` wires need a frame feed; the wires also need the optional extra ``wires``. The
     speech witness needs an audio path and a transcriber. A witness the stream or the host
-    cannot give is skipped with one warning, and the watch goes on. The table also names
-    ``stream_live``; it has no factory yet, so the group skips it.
+    cannot give is skipped with one warning, and the watch goes on. The ``stream_live`` witness
+    needs only the stream's own ``live_check``, so every stream gets it.
     """
-    factories: dict[str, WitnessFactory] = {}
+    factories: dict[str, WitnessFactory] = {
+        stream_live_witness.NAME: stream_live_witness.stream_live_factory(
+            ctx.stream.live_check, ctx.params, now=ctx.clock
+        )
+    }
     feed = None
     open_feed = getattr(ctx.stream, "open_feed", None)
     if open_feed is None:
@@ -428,6 +448,7 @@ class _Watch:
             row.last_stored_seq() if store_events else 0,
         )
         self._intake = Intake(_sequencer_after(last_seq))
+        self._truth = TruthTracker(detection=row.detection) if store_events else None
         self._writer = EventWriter(path).start() if path is not None else None
         self._stored = row.event_writer().start() if store_events else None
         self._registry = WitnessRegistry()
@@ -514,6 +535,7 @@ class _Watch:
                 spec = self._spec_for()
                 now = self._clock()
                 steps += 1
+                self._observe_truth(spec, now)
                 ending = self._step(spec, now)
                 if ending is not None:
                     return self._end(ending, steps)
@@ -554,7 +576,45 @@ class _Watch:
             cost=self._meter.cost,
             call=ending.call,
         )
+        self._shutdown()  # the notice is out: close the writers before the tail
+        self._close_truth(ending)
         return self._row.result(ending.outcome, steps)
+
+    # -- the truth tracker and the scorer -----------------------------------------------------
+
+    def _observe_truth(self, spec: LaunchSpec | None, now: datetime) -> None:
+        """Hand the spec of this tick to the tracker. It logs its own faults and never raises."""
+        if self._truth is not None and spec is not None:
+            self._truth.poll(lambda: spec, now)
+
+    def _close_truth(self, ending: _Ending) -> None:
+        """After the notice: read on through an open tail, read once more, log the notes, score.
+
+        A tracker or scorer fault is logged and never changes the outcome of the watch."""
+        if self._truth is None:
+            return
+        try:
+            if ending.call is not None and ending.call.kind == CALL_LIFTOFF:
+                self._truth.start_tail(self._clock())
+                self._read_tail(self._truth)
+            self._truth.finish(self._spec_for, self._clock())
+            for note in self._truth.take_notes():
+                logger.info("truth note %s %s", note.kind, note.detail)
+        except Exception as exc:
+            logger.warning("truth tracker failed at the end: %s", type(exc).__name__)
+        try:
+            score_detection(self._row.detection, SCORE_RULE, deciders=(DECIDER_NAME,))
+        except Exception as exc:
+            logger.warning("scoring failed: %s", type(exc).__name__)
+
+    def _read_tail(self, truth: TruthTracker) -> None:
+        """Read the spec once each loop step while the tail is open. The witnesses are stopped.
+        A stop ends the tail early; the clock and the sleep are the loop's own."""
+        while truth.tail_open(self._clock()) and not (
+            self._stop is not None and self._stop.is_set()
+        ):
+            self._sleep(LOOP_STEP_S)
+            truth.poll(self._spec_for, self._clock())
 
     # -- limits and the stream --------------------------------------------------------------
 
@@ -742,6 +802,13 @@ class _Watch:
             self._look_errors += 1
             if self._look_errors >= self._limits.vision_errors_max:
                 return _Ending("vision_failed", "too many look errors in a row")
+        elif (
+            pulse.witness == stream_live_witness.NAME
+            and pulse.kind == stream_live_witness.LOST_KIND
+        ):
+            return _Ending(
+                STREAM_LOST_OUTCOME, f"the stream is not live: {pulse.value.get('status')}"
+            )
         elif pulse.kind == ERROR_KIND:
             # Never log the message: it can hold text a model wrote.
             logger.warning("witness %s failed: %s", pulse.witness, pulse.value.get("error"))
@@ -840,8 +907,9 @@ def run_modes_watch(
     ``witnesses`` builds the witness factories for each stream; ``event_dir`` is a folder for
     the event logs, one file for each launch and attempt (``event_file``); ``event_path`` is one
     file (tests) and loses to ``event_dir``. With neither, no event file is written.
-    ``store_events`` False starts no stored event writer and writes no call row: a run that the
-    caller rolls back (``liftoff_replay``) must not write from another thread and connection.
+    ``store_events`` False starts no stored event writer and writes no call row, no truth row and
+    no score row, and waits for no tail: a run that the caller rolls back (``liftoff_replay``)
+    must not write from another thread and connection, nor wait in real time.
 
     Returns a ``WatchResult``. ``stopped`` is True when ``stop`` ended the loop: the row is then
     still ``watching`` and its lease runs out. A live lease held by another watch ends the call at

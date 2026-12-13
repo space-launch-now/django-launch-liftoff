@@ -296,6 +296,12 @@ class WatchRow:
         return Acquired(found.stream, found.wait_s, found.outcome, found.detail)
 
     @property
+    def detection(self) -> LiftoffDetection:
+        """The row of this watch (for the truth tracker and the scorer)."""
+        assert self._row is not None
+        return self._row
+
+    @property
     def detection_id(self) -> int:
         assert self._row is not None
         return self._row.pk
