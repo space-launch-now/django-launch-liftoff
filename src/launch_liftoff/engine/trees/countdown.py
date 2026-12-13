@@ -38,6 +38,8 @@ __all__ = [
     "LOOK_WITNESS",
     "NET_KIND",
     "RECORD_WITNESS",
+    "TICK_KIND",
+    "TICK_WITNESS",
     "TREE_NAME",
     "YES_KEY",
     "countdown_tree",
@@ -64,11 +66,14 @@ DELTA_KEY = "delta_s"
 # without it the 30 s window would forget the NET.
 KEEP_LATEST_KINDS = (BASELINE_KIND, NET_KIND)
 
+# The clock tick (U8): its frame time is the tree's "now" for the two-minute exit.
+TICK_WITNESS = "tick"
+TICK_KIND = "tick"
+
 # The kinds of what the tree returns. ``CALL_OUT_OF_SPAN`` is a note, not a detector call: it
 # names a climb that was refused because of its distance from the NET.
 CALL_LIFTOFF = "liftoff"
 CALL_OUT_OF_SPAN = "climb_out_of_span"
-SIGNALS = ("look",)
 
 # Guess G11 of the build plan: two looks are "in a row" when their frames are at most this many
 # look steps (``look_every_s``) apart.
@@ -86,7 +91,7 @@ def countdown_tree(
     if not window:
         return
     net = _latest_net(window)
-    now = window[-1].pulse.frame_at
+    now = _latest_tick(window)
     if net is not None:
         pairs = _yes_pairs(window, params.look_every_s * LOOK_GAP_FACTOR)
         inside = [t for t in pairs if _in_span(t, net, params)]
@@ -104,9 +109,17 @@ def _call(kind: str, at: datetime, net: datetime) -> Call:
     return Call(
         kind=kind,
         at=at,
-        signals=SIGNALS,
+        signals=(LOOK_WITNESS,),
         detail={"net": net.isoformat(), "seconds_from_net": (at - net).total_seconds()},
     )
+
+
+def _latest_tick(window: tuple[Event, ...]) -> datetime | None:
+    """The frame time of the newest tick pulse, the only clock the tree has."""
+    for event in reversed(window):
+        if event.pulse.witness == TICK_WITNESS and event.pulse.kind == TICK_KIND:
+            return event.pulse.frame_at
+    return None
 
 
 def _latest_net(window: tuple[Event, ...]) -> datetime | None:
@@ -157,12 +170,12 @@ def _net_moved(window: tuple[Event, ...], mode: ModeState, params: EngineParams)
 
 
 def _no_wire_deadline_passed(
-    net: datetime | None, now: datetime, mode: ModeState, params: EngineParams
+    net: datetime | None, now: datetime | None, mode: ModeState, params: EngineParams
 ) -> bool:
     """D17, P17, P16: ``climb_after_s`` after the NET (or after the entry, when the mode opened
     later than that) and no wire on. Until the wire witnesses exist (U22) no wire is on (guess
     G12 of the build plan); this is the one place to read them."""
-    if net is None:
+    if net is None or now is None:
         return False
     deadline = net + timedelta(seconds=params.climb_after_s)
     if mode.entered_at is not None and mode.entered_at > deadline:

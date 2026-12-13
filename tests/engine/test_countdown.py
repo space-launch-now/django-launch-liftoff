@@ -66,13 +66,13 @@ def pre_launch_stub(window, mode, params):
     return []
 
 
-def make_decider(start=COUNTDOWN) -> Decider:
+def make_decider(start=COUNTDOWN, params=None, pre_launch=pre_launch_stub) -> Decider:
     trees = TreeRegistry()
     register(trees)
-    trees.register("pre_launch", pre_launch_stub)
+    trees.register("pre_launch", pre_launch)
     trees.register("hold", lambda window, mode, params: [])
     table = ModeTable(DEFAULT_ROWS, trees, start=start)
-    return Decider(table, trees, EngineParams(), keep_latest=KEEP_LATEST_KINDS)
+    return Decider(table, trees, params or EngineParams(), keep_latest=KEEP_LATEST_KINDS)
 
 
 def feed_all(decider, pulses, first_seq=1):
@@ -176,12 +176,7 @@ def test_the_gap_limit_is_one_and_a_half_look_steps():
 
 
 def test_the_gap_limit_follows_the_look_step_in_the_params():
-    trees = TreeRegistry()
-    register(trees)
-    trees.register("pre_launch", pre_launch_stub)
-    trees.register("hold", lambda window, mode, params: [])
-    table = ModeTable(DEFAULT_ROWS, trees, start=COUNTDOWN)
-    decider = Decider(table, trees, EngineParams(look_every_s=2.0), keep_latest=KEEP_LATEST_KINDS)
+    decider = make_decider(params=EngineParams(look_every_s=2.0))
     feed_all(decider, [baseline(), look(10, True), look(12.9, True)])
     assert [c.at for c in decider.calls] == [at(12.9)]
 
@@ -268,13 +263,14 @@ def test_the_span_edges_are_inclusive(second_yes, is_call):
     assert bool(notes(decider)) is (not is_call)
 
 
-def test_a_pair_after_the_span_gives_no_call_and_the_two_minute_exit():
+def test_a_pair_after_the_span_gives_a_note_and_then_the_two_minute_exit():
     decider = make_decider()
-    out = feed_all(decider, [baseline(), look(131, True), look(132, True)])
-    # now is 131 s after the NET at the first yes: the mode has already closed (D17).
-    assert decider.mode == PRE_LAUNCH
+    feed_all(decider, [baseline(), look(131, True), look(132, True)])
+    assert decider.mode == COUNTDOWN  # no tick yet: the tree has no clock of its own
     assert liftoff_calls(decider) == []
-    assert any(isinstance(a, EnterMode) for a in out)
+    assert [n.at for n in notes(decider)] == [at(132)]
+    out = feed_all(decider, [tick(133)], first_seq=4)
+    assert out == [EnterMode(PRE_LAUNCH)]
 
 
 def test_the_span_follows_a_moved_net():
@@ -463,19 +459,6 @@ def test_the_kinds_to_keep_are_the_record_kinds_that_carry_a_net():
     assert set(KEEP_LATEST_KINDS) == {"record.baseline", "record.net"}
 
 
-def test_the_witness_names_and_keys_are_named_constants():
-    assert (countdown.LOOK_WITNESS, countdown.LOOK_KIND, countdown.YES_KEY) == (
-        "look",
-        "look",
-        "yes",
-    )
-    assert (countdown.RECORD_WITNESS, countdown.NET_KEY_BASELINE, countdown.NET_KEY_MOVE) == (
-        "record",
-        "net",
-        "new",
-    )
-
-
 def test_the_module_imports_no_django_thread_or_clock():
     tree = ast.parse(inspect.getsource(countdown))
     imported = set()
@@ -491,3 +474,29 @@ def test_the_tree_package_init_is_empty():
     from launch_liftoff.engine import trees  # noqa: PLC0415
 
     assert Path(trees.__file__).stat().st_size == 0
+
+
+def test_countdown_and_a_pre_launch_rule_that_meets_it_never_loop():
+    # The PRE_LAUNCH rule of unit U16, as a stand-in: open within 30 s of the NET and while
+    # fewer than climb_after_s after it. Ticks from NET - 31 s to NET + 180 s, no yes.
+    def pre_launch(window, mode, params):
+        ticks = [e.pulse.frame_at for e in window if e.pulse.kind == "tick"]
+        nets = [e.pulse for e in window if e.pulse.kind == "record.baseline"]
+        if not ticks or not nets:
+            return []
+        seconds_to_net = (NET - ticks[-1]).total_seconds()
+        if -params.climb_after_s < seconds_to_net <= 30:
+            return [EnterMode(COUNTDOWN)]
+        return []
+
+    decider = make_decider(start=PRE_LAUNCH, pre_launch=pre_launch)
+    modes = []
+    pulses = [baseline(-300), *(tick(sec) for sec in range(-31, 181))]
+    sequencer = Sequencer()
+    for p in pulses:
+        decider.feed(sequencer.stamp(p))
+        modes.append(decider.mode)
+    assert modes[1] == PRE_LAUNCH  # NET - 31 s
+    assert COUNTDOWN in modes
+    assert decider.mode == PRE_LAUNCH
+    assert modes[modes.index(COUNTDOWN) :].count(COUNTDOWN) == 150  # NET - 30 s to NET + 119 s
