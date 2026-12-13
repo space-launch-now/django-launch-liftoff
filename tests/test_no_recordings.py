@@ -1,7 +1,10 @@
 """Guard: no webcast recording or recording artefact in the public repository.
 
-Fails for a media file over 20 KB, or a file named ``replies.json`` or ``transcript*.json``,
-under ``src/`` or ``tests/``. Small hand-made stubs are fine.
+Under ``src/`` and ``tests/`` this fails for:
+- any file that is not a known text type (a picture, audio, video, a stream segment) and is
+  over 20 KB;
+- a file whose name holds ``replies`` or ``transcript`` and ends in ``.json`` or ``.jsonl``.
+Small hand-made stubs are fine.
 """
 
 from __future__ import annotations
@@ -12,10 +15,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_MEDIA_BYTES = 20 * 1024
-MEDIA_SUFFIXES = {
-    ".jpg", ".jpeg", ".png", ".gif", ".mp4", ".webm", ".m4a", ".mp3", ".wav", ".srt", ".vtt",
+# Text types the repository uses. Every other type is capped, so a new media type is caught
+# without a list of media suffixes. Caption files (.srt, .vtt) are text but are capped too.
+TEXT_SUFFIXES = {
+    ".py", ".md", ".txt", ".toml", ".json", ".yml", ".yaml", ".cfg", ".ini", ".html", ".css",
+    ".js", ".csv", ".lock", ".rst", ".sh", ".typed", ".po", ".pot",
 }  # fmt: skip
-ARTEFACT_NAMES = ("replies.json", "transcript*.json")
+ARTEFACT_NAMES = ("*replies*.json*", "*transcript*.json*")
 SCANNED = ("src", "tests")
 
 
@@ -42,8 +48,8 @@ def violations(root: Path, files: list[Path]) -> list[str]:
         rel = path.relative_to(root).as_posix()
         if any(fnmatch.fnmatch(name, pattern) for pattern in ARTEFACT_NAMES):
             bad.append(f"{rel}: name of a recording artefact")
-        elif path.suffix.lower() in MEDIA_SUFFIXES and path.stat().st_size > MAX_MEDIA_BYTES:
-            bad.append(f"{rel}: media file over {MAX_MEDIA_BYTES} bytes")
+        elif path.suffix.lower() not in TEXT_SUFFIXES and path.stat().st_size > MAX_MEDIA_BYTES:
+            bad.append(f"{rel}: non-text file over {MAX_MEDIA_BYTES} bytes")
     return bad
 
 
@@ -56,7 +62,7 @@ def test_guard_sees_a_media_file_over_20_kb(tmp_path):
     big.parent.mkdir()
     big.write_bytes(b"x" * (MAX_MEDIA_BYTES + 1))
     assert violations(tmp_path, repo_files(tmp_path)) == [
-        f"tests/frame.jpg: media file over {MAX_MEDIA_BYTES} bytes"
+        f"tests/frame.jpg: non-text file over {MAX_MEDIA_BYTES} bytes"
     ]
 
 
@@ -84,12 +90,34 @@ def test_guard_does_not_flag_python_named_transcript(tmp_path):
     assert violations(tmp_path, [path]) == []
 
 
-def test_scan_finds_a_new_jpg_in_the_real_repo():
-    probe = ROOT / "tests" / "_probe_big.jpg"
-    probe.write_bytes(b"x" * (MAX_MEDIA_BYTES + 1))
-    try:
-        assert violations(ROOT, repo_files(ROOT)) == [
-            f"tests/_probe_big.jpg: media file over {MAX_MEDIA_BYTES} bytes"
-        ]
-    finally:
-        probe.unlink()
+def test_guard_sees_other_media_types_over_20_kb(tmp_path):
+    names = ["clip.webp", "stream.ts", "a.mov", "b.mkv", "c.flac", "d.ogg", "e.m3u8", "f.srt"]
+    files = []
+    for name in names:
+        path = tmp_path / "tests" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"x" * (MAX_MEDIA_BYTES + 1))
+        files.append(path)
+    assert len(violations(tmp_path, files)) == len(names)
+
+
+def test_guard_sees_artefact_name_variants(tmp_path):
+    files = []
+    for name in ("RecordedReplies.json", "replies_x.json", "Transcript-9.JSON", "transcript.jsonl"):
+        path = tmp_path / "src" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("{}")
+        files.append(path)
+    assert len(violations(tmp_path, files)) == 4
+
+
+def test_scan_finds_a_new_untracked_file_in_a_git_repo(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, timeout=30)
+    big = tmp_path / "tests" / "clip.webp"
+    big.parent.mkdir()
+    big.write_bytes(b"x" * (MAX_MEDIA_BYTES + 1))
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "ok.py").write_text("")
+    assert violations(tmp_path, repo_files(tmp_path)) == [
+        f"tests/clip.webp: non-text file over {MAX_MEDIA_BYTES} bytes"
+    ]

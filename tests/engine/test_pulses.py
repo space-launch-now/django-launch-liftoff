@@ -127,3 +127,30 @@ def test_builders():
 def test_builder_events_round_trip():
     events = script((0, False), (1, True))
     assert [from_json(to_json(e)) for e in events] == events
+
+
+def test_witness_and_kind_must_be_non_empty_str():
+    for bad in (5, None, ["x"], ""):
+        with pytest.raises(ValueError, match="witness"):
+            Pulse(bad, "k", {}, BASE, BASE)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="kind"):
+            Pulse("w", bad, {}, BASE, BASE)  # type: ignore[arg-type]
+
+
+def test_value_is_stored_as_its_json_copy():
+    p = pulse(value={1: 2, "t": (1, 2)})
+    assert p.value == {"1": 2, "t": [1, 2]}
+    assert from_json(to_json(Event(p, 1))).pulse == p
+
+
+def test_script_refuses_first_seq_below_one():
+    for bad in (0, -3):
+        with pytest.raises(ValueError, match="first_seq"):
+            script((0, True), first_seq=bad)
+
+
+def test_pulse_and_event_are_not_hashable():
+    with pytest.raises(TypeError):
+        hash(pulse())
+    with pytest.raises(TypeError):
+        hash(Event(pulse(), 1))

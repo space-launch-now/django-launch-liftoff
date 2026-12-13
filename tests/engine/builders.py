@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from launch_liftoff.engine.pulses import Event, Pulse, Sequencer
+from tests.helpers import NET, at
 
-BASE = datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
+BASE = NET
 
 
 def pulse(
@@ -29,7 +30,7 @@ def pulse(
 
 def look(sec: float, yes: bool) -> Pulse:
     """A strong-look answer for the frame at BASE + sec."""
-    return pulse("look", "look", {"yes": yes}, BASE + timedelta(seconds=sec))
+    return pulse("look", "look", {"yes": yes}, at(sec))
 
 
 def script(*rows: Pulse | tuple[float, bool], first_seq: int = 1) -> list[Event]:
@@ -37,6 +38,8 @@ def script(*rows: Pulse | tuple[float, bool], first_seq: int = 1) -> list[Event]
 
     A row is a ``Pulse`` or a ``(sec, yes)`` pair that stands for ``look(sec, yes)``.
     """
+    if first_seq < 1:
+        raise ValueError(f"first_seq must be 1 or more, got {first_seq}")
     sequencer = Sequencer()
     for _ in range(first_seq - 1):
         sequencer.next()

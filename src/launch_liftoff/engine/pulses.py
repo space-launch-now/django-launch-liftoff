@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
+
+from launch_liftoff.timeutil import iso, parse_iso, to_utc
 
 __all__ = ["Event", "Pulse", "Sequencer", "from_json", "to_json"]
 
@@ -21,7 +23,7 @@ def _aware_utc(name: str, value: datetime) -> datetime:
         raise TypeError(f"{name} must be a datetime, got {type(value).__name__}")
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{name} must be a timezone-aware time, got a naive one")
-    return value.astimezone(UTC)
+    return to_utc(value)
 
 
 @dataclass(frozen=True)
@@ -29,7 +31,9 @@ class Pulse:
     """One fact from one witness.
 
     ``value`` holds only JSON types (dict, list, str, int, float, bool, None). The pulse keeps
-    its own copy, so the caller cannot change it later. A pulse is not hashable (it holds a dict).
+    its own JSON copy, so the caller cannot change it later, and the stored value is what a
+    round trip gives: a key such as ``1`` becomes ``"1"`` and a tuple becomes a list. A pulse
+    is not hashable, because the dataclass hashes its fields and a dict has no hash.
     ``frame_at`` is when the thing happened in the stream; ``arrived_at`` is when the pulse
     reached the engine. Both are aware times and are kept in UTC.
     """
@@ -41,8 +45,10 @@ class Pulse:
     arrived_at: datetime
 
     def __post_init__(self) -> None:
-        if not self.witness or not self.kind:
-            raise ValueError("witness and kind must not be empty")
+        for name in ("witness", "kind"):
+            field_value = getattr(self, name)
+            if not isinstance(field_value, str) or not field_value:
+                raise ValueError(f"{name} must be a non-empty str, got {field_value!r}")
         if not isinstance(self.value, dict):
             raise TypeError("value must be a dict")
         try:
@@ -52,8 +58,6 @@ class Pulse:
         object.__setattr__(self, "value", copy)
         object.__setattr__(self, "frame_at", _aware_utc("frame_at", self.frame_at))
         object.__setattr__(self, "arrived_at", _aware_utc("arrived_at", self.arrived_at))
-
-    __hash__ = None  # type: ignore[assignment]
 
 
 @dataclass(frozen=True)
@@ -66,8 +70,6 @@ class Event:
     def __post_init__(self) -> None:
         if isinstance(self.seq, bool) or not isinstance(self.seq, int) or self.seq < 1:
             raise ValueError(f"seq must be an integer of 1 or more, got {self.seq!r}")
-
-    __hash__ = None  # type: ignore[assignment]
 
 
 class Sequencer:
@@ -102,8 +104,8 @@ def to_json(event: Event) -> str:
             "witness": pulse.witness,
             "kind": pulse.kind,
             "value": pulse.value,
-            "frame_at": pulse.frame_at.isoformat(),
-            "arrived_at": pulse.arrived_at.isoformat(),
+            "frame_at": iso(pulse.frame_at),
+            "arrived_at": iso(pulse.arrived_at),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -119,8 +121,8 @@ def from_json(text: str) -> Event:
             witness=data["witness"],
             kind=data["kind"],
             value=data["value"],
-            frame_at=datetime.fromisoformat(data["frame_at"]),
-            arrived_at=datetime.fromisoformat(data["arrived_at"]),
+            frame_at=parse_iso(data["frame_at"]),
+            arrived_at=parse_iso(data["arrived_at"]),
         )
         return Event(pulse=pulse, seq=data["seq"])
     except (KeyError, TypeError) as exc:
