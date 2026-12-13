@@ -16,12 +16,18 @@ import pytest
 from django.core.management import CommandError, call_command
 
 from launch_liftoff.engine.actions import Call
-from launch_liftoff.engine.eventlog import EventLogError, EventWriter, read_events, replay_calls
+from launch_liftoff.engine.eventlog import (
+    EngineParts,
+    EventLogError,
+    EventWriter,
+    no_calls,
+    read_events,
+    replay_calls,
+)
 from launch_liftoff.engine.modes import DEFAULT_ROWS
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import to_json
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
-from launch_liftoff.management.commands.liftoff_replay_events import EngineParts
 from tests.engine.builders import pulse, script
 from tests.engine.test_decider import two_looks_tree
 from tests.helpers import at
@@ -33,17 +39,13 @@ def _engine_with(countdown_tree) -> EngineParts:
     trees = TreeRegistry()
     for row in DEFAULT_ROWS:
         if row.tree is not None:
-            trees.register(row.tree, countdown_tree if row.tree == "countdown" else _idle)
+            trees.register(row.tree, countdown_tree if row.tree == "countdown" else no_calls)
     return EngineParts(ModeTable(DEFAULT_ROWS, trees, start="COUNTDOWN"), trees, EngineParams())
 
 
 def small_engine() -> EngineParts:
     """An engine with the two-looks test tree, for ``--engine``."""
     return _engine_with(two_looks_tree)
-
-
-def _idle(window, mode, params):
-    return []
 
 
 def wait_for(condition, limit_s=WAIT_S):

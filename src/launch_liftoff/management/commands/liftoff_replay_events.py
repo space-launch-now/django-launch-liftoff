@@ -18,36 +18,22 @@ from __future__ import annotations
 
 import importlib
 import json
-from collections.abc import Collection
-from dataclasses import dataclass
 
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 
-from launch_liftoff.engine.decider import Decider
-from launch_liftoff.engine.eventlog import EventLogError, read_events, replay_calls
+from launch_liftoff.engine.eventlog import (
+    EngineParts,
+    EventLogError,
+    no_calls,
+    read_events,
+    replay_calls,
+)
 from launch_liftoff.engine.modes import DEFAULT_ROWS, ModeError
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
 from launch_liftoff.timeutil import iso
 
 __all__ = ["Command", "EngineParts", "default_engine"]
-
-
-@dataclass(frozen=True)
-class EngineParts:
-    """What a decider is made of. The runner and this command build it the same way."""
-
-    table: ModeTable
-    trees: TreeRegistry
-    params: EngineParams
-    keep_latest: Collection[str] = ()
-
-    def decider(self) -> Decider:
-        return Decider(self.table, self.trees, self.params, keep_latest=self.keep_latest)
-
-
-def _no_calls(window, mode, params):
-    return []
 
 
 def default_engine() -> EngineParts:
@@ -60,7 +46,7 @@ def default_engine() -> EngineParts:
     trees = TreeRegistry()
     for row in DEFAULT_ROWS:
         if row.tree is not None:
-            trees.register(row.tree, _no_calls)
+            trees.register(row.tree, no_calls)
     return EngineParts(ModeTable(DEFAULT_ROWS, trees), trees, EngineParams())
 
 
@@ -103,7 +89,9 @@ class Command(BaseCommand):
         except ModeError as exc:
             raise CommandError(f"The engine is not usable: {exc}") from exc
         if not options["engine"]:
-            self.stderr.write("note: the default engine has no decision trees; no calls can be made")
+            self.stderr.write(
+                "note: the default engine has no decision trees; no calls can be made"
+            )
 
         count = 0
         try:

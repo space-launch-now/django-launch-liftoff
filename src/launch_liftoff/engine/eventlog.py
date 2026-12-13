@@ -30,19 +30,23 @@ from __future__ import annotations
 import logging
 import queue
 import threading
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
 from launch_liftoff.engine.actions import Call
 from launch_liftoff.engine.decider import Decider
+from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event, from_json, to_json
+from launch_liftoff.engine.table import ModeTable, TreeRegistry
 
 __all__ = [
+    "EngineParts",
     "EventLogError",
     "EventWriter",
     "ReadResult",
+    "no_calls",
     "read_events",
     "replay_calls",
 ]
@@ -52,6 +56,24 @@ logger = logging.getLogger(__name__)
 # Log the first drop and then every this many, so a blocked file cannot flood the log.
 _LOG_EVERY = 1000
 _POLL_S = 0.05
+
+
+@dataclass(frozen=True)
+class EngineParts:
+    """What a decider is made of. The runner and the replay command build it the same way."""
+
+    table: ModeTable
+    trees: TreeRegistry
+    params: EngineParams
+    keep_latest: Collection[str] = ()
+
+    def decider(self) -> Decider:
+        return Decider(self.table, self.trees, self.params, keep_latest=self.keep_latest)
+
+
+def no_calls(window, mode, params):
+    """A tree that decides nothing."""
+    return []
 
 
 class EventLogError(ValueError):
