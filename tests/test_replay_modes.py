@@ -10,6 +10,7 @@ NET + 2 s.
 """
 
 import json
+import logging
 import re
 import threading
 import time
@@ -20,8 +21,9 @@ import pytest
 from django.core.management import CommandError, call_command
 
 from launch_liftoff.engine.eventlog import read_events
+from launch_liftoff.engine.persist import WatchRow
 from launch_liftoff.management.commands.liftoff_replay import _Settle, _SimClock
-from launch_liftoff.models import LiftoffDetection
+from launch_liftoff.models import LiftoffCall, LiftoffDetection, LiftoffWitnessEvent
 from launch_liftoff.sources.file import FileFrameSource, frame_filename
 from launch_liftoff.testing import RecordedVision, stub_frame
 from launch_liftoff.types import StreamRef
@@ -416,3 +418,27 @@ def test_the_replay_waits_for_any_look_witness_the_runner_builds_the_slow_one_to
     finally:
         stop.set()
         thread.join(5)
+
+
+# --- The stored event log is off in a replay (unit U32) -----------------------------------------
+
+
+@pytest.mark.parametrize("extra", [(), ("--keep",)])
+def test_a_replay_starts_no_stored_writer_and_leaves_no_event_or_call_row(
+    recording, monkeypatch, caplog, extra
+):
+    def refuse(self):
+        raise AssertionError("a replay must not start the stored event writer")
+
+    monkeypatch.setattr(WatchRow, "event_writer", refuse)
+    before = {t.name for t in threading.enumerate()}
+
+    with caplog.at_level(logging.INFO):
+        text = run(recording, *extra)
+
+    assert field(text, "outcome") == "liftoff"
+    assert LiftoffWitnessEvent.objects.count() == 0
+    assert LiftoffCall.objects.count() == 0
+    assert {t.name for t in threading.enumerate()} == before
+    assert "stored event log" not in caplog.text and "call row" not in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]

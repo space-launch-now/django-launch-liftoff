@@ -1209,3 +1209,29 @@ def test_no_writer_thread_is_left_after_a_watch(live):
     Harness(-60, rows=looks((1, True), (2, True))).run()
 
     assert liftoff_threads() == before
+
+
+@stored
+def test_store_events_false_starts_no_writer_and_writes_no_row(live, monkeypatch):
+    from launch_liftoff.engine.persist import WatchRow
+
+    def refuse(self):
+        raise AssertionError("no stored writer is wanted")
+
+    monkeypatch.setattr(WatchRow, "event_writer", refuse)
+    harness = Harness(-60, rows=looks((1, True), (2, True)))
+
+    result = harness.run(store_events=False)
+
+    assert result.outcome == "liftoff"
+    assert [n.kind for n in harness.sent] == ["liftoff"]
+    assert LiftoffWitnessEvent.objects.count() == 0 and LiftoffCall.objects.count() == 0
+
+
+def test_make_runner_passes_store_events_on(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(runner, "run_modes_watch", lambda *a, **kw: seen.update(kw))
+
+    runner.make_runner(store_events=False)(lambda: None, None, clock=None, sleep=None, stop=None)
+
+    assert seen["store_events"] is False

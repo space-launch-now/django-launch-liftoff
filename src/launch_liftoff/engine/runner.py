@@ -402,6 +402,7 @@ class _Watch:
         parts: EngineParts,
         build_witnesses: WitnessBuilder,
         event_path: Path | None,
+        store_events: bool = True,
     ) -> None:
         self._spec_for = spec_for
         self._deps = deps
@@ -420,10 +421,15 @@ class _Watch:
         self._table = parts.table
         self._decider = self._make_decider(parts, saved.get("mode"))
         path = event_path
-        last_seq = max(saved_seq, _last_seq_in(path) if path else 0, row.last_stored_seq())
+        self._store_events = store_events
+        last_seq = max(
+            saved_seq,
+            _last_seq_in(path) if path else 0,
+            row.last_stored_seq() if store_events else 0,
+        )
         self._intake = Intake(_sequencer_after(last_seq))
         self._writer = EventWriter(path).start() if path is not None else None
-        self._stored = row.event_writer().start()
+        self._stored = row.event_writer().start() if store_events else None
         self._registry = WitnessRegistry()
         self._group = WitnessGroup(self._intake, self._registry, now=clock)
         self._sampler = RecordSampler()
@@ -493,7 +499,8 @@ class _Watch:
         if self._writer is not None:
             self._writer.close()
         # A database fault of the writer is logged by the writer and never raised here.
-        self._stored.close(STORE_CLOSE_S)
+        if self._stored is not None:
+            self._stored.close(STORE_CLOSE_S)
 
     # -- the loop -------------------------------------------------------------------------
 
@@ -647,7 +654,8 @@ class _Watch:
         for event in self._intake.drain():
             if self._writer is not None:
                 self._writer.put(event)
-            self._stored.put(event)
+            if self._stored is not None:
+                self._stored.put(event)
             self._wires.note(event.pulse)  # also after a call: a wire pulse of the same batch
             if final is not None or failure is not None:
                 continue  # the watch is ending: the event only goes to the file
@@ -712,6 +720,8 @@ class _Watch:
         call = decided.call
         wires = self._wires.at(call.at)
         self._calls.append({"kind": call.kind, "at": iso(call.at), "wires": wires})
+        if not self._store_events:
+            return
         self._row.record_call(
             call,
             decider=decider,
@@ -821,6 +831,7 @@ def run_modes_watch(
     witnesses: WitnessBuilder = default_witnesses,
     event_dir: str | Path | None = None,
     event_path: str | Path | None = None,
+    store_events: bool = True,
 ) -> WatchResult:
     """Watch one launch with the modes engine until it ends.
 
@@ -828,7 +839,9 @@ def run_modes_watch(
     sets the numbers of the design; ``parts`` replaces the table and the trees (tests);
     ``witnesses`` builds the witness factories for each stream; ``event_dir`` is a folder for
     the event logs, one file for each launch and attempt (``event_file``); ``event_path`` is one
-    file (tests) and loses to ``event_dir``. With neither, no event log is written.
+    file (tests) and loses to ``event_dir``. With neither, no event file is written.
+    ``store_events`` False starts no stored event writer and writes no call row: a run that the
+    caller rolls back (``liftoff_replay``) must not write from another thread and connection.
 
     Returns a ``WatchResult``. ``stopped`` is True when ``stop`` ended the loop: the row is then
     still ``watching`` and its lease runs out. A live lease held by another watch ends the call at
@@ -855,6 +868,7 @@ def run_modes_watch(
             parts=parts or engine_parts(params),
             build_witnesses=witnesses,
             event_path=event_file(event_dir, event_path, spec.key, row.attempt),
+            store_events=store_events,
         )
         return watch.run()
     finally:
@@ -866,6 +880,7 @@ def make_runner(
     params: EngineParams | None = None,
     witnesses: WitnessBuilder = default_witnesses,
     event_dir: str | Path | None = None,
+    store_events: bool = True,
 ) -> hook.EngineRunner:
     """A runner for ``hook.register_engine("modes", ...)`` with the options bound.
 
@@ -895,6 +910,7 @@ def make_runner(
             params=params if params is not None else bound_params,
             witnesses=witnesses,
             event_dir=event_dir,
+            store_events=store_events,
         )
 
     return runner
