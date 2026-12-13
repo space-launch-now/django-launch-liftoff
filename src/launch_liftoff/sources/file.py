@@ -72,8 +72,8 @@ class FileFeed:
         now = self._clock()
         return [f for f in self._frames if f.taken_at <= now]
 
-    def latest(self, count: int, step_s: float) -> list[Frame]:
-        return pick_spaced(self._visible(), count, step_s)
+    def latest(self, count: int, step_s: float, *, slack_s: float = 0.0) -> list[Frame]:
+        return pick_spaced(self._visible(), count, step_s, slack_s=slack_s)
 
     def newest_age_s(self) -> float | None:
         visible = self._visible()

@@ -385,7 +385,8 @@ class YtDlpStream:
 
     def close(self) -> None:
         """Stop every ``ffmpeg``, end every feed (no subscriber runs again) and wait up to a
-        second for each reader thread, which ends when its pipe closes."""
+        second for each reader thread, which ends when its pipe closes. A process that is still
+        alive after the wait is killed."""
         for feed in self._feeds.values():
             feed.finish()
         for proc in self._procs.values():
@@ -395,6 +396,12 @@ class YtDlpStream:
                 pass
         for thread in self._threads:
             thread.join(timeout=1.0)
+        for proc in self._procs.values():
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:  # noqa: BLE001, S110
+                pass
         self._procs.clear()
         self._feeds.clear()
         self._threads.clear()

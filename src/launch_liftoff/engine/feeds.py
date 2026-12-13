@@ -30,23 +30,31 @@ BUFFER_S = 60.0  # how many seconds of frames a live feed keeps
 class FrameFeedLike(Protocol):
     """What a witness uses. ``FrameFeed`` (live) and ``FileFeed`` (replay) both fit."""
 
-    def latest(self, count: int, step_s: float) -> list[Frame]: ...
+    def latest(self, count: int, step_s: float, *, slack_s: float = 0.0) -> list[Frame]: ...
 
     def newest_age_s(self) -> float | None: ...
 
     def subscribe(self, callback: Callable[[Frame], None]) -> Callable[[], None]: ...
 
 
-def pick_spaced(frames: Sequence[Frame], count: int, step_s: float) -> list[Frame]:
-    """Up to ``count`` frames, oldest first, the newest one last, each at least ``step_s``
-    seconds after the one before it. ``frames`` must be ordered oldest first."""
+def pick_spaced(
+    frames: Sequence[Frame], count: int, step_s: float, *, slack_s: float = 0.0
+) -> list[Frame]:
+    """Up to ``count`` frames, oldest first, the newest one last, each at least
+    ``step_s - slack_s`` seconds after the one before it. ``frames`` must be ordered oldest
+    first.
+
+    Why the slack: a live frame is stamped when it leaves the pipe, so a feed at one frame a
+    second has gaps such as 0.97 s and 1.03 s. With a strict ``step_s`` the 0.97 s neighbour is
+    skipped and the picked frames cover 4 to 6 s, not the 3 s that four frames 1 s apart should.
+    A caller that wants "one frame each second" passes a small ``slack_s``, such as 0.1."""
     if count <= 0 or not frames:
         return []
     picked = [frames[-1]]
     for frame in reversed(frames[:-1]):
         if len(picked) >= count:
             break
-        if (picked[-1].taken_at - frame.taken_at).total_seconds() >= step_s:
+        if (picked[-1].taken_at - frame.taken_at).total_seconds() >= step_s - slack_s:
             picked.append(frame)
     picked.reverse()
     return picked
@@ -116,12 +124,12 @@ class FrameFeed:
             self.ended = True
         self._subscribers.clear()
 
-    def latest(self, count: int, step_s: float) -> list[Frame]:
-        """Up to ``count`` frames at least ``step_s`` apart, oldest first (fewer if the buffer
-        holds fewer). Their times rise."""
+    def latest(self, count: int, step_s: float, *, slack_s: float = 0.0) -> list[Frame]:
+        """Up to ``count`` frames at least ``step_s - slack_s`` apart (see ``pick_spaced`` for
+        the slack), oldest first, fewer if the buffer holds fewer. Their times rise."""
         with self._lock:
             frames = list(self._frames)
-        return pick_spaced(frames, count, step_s)
+        return pick_spaced(frames, count, step_s, slack_s=slack_s)
 
     def newest_age_s(self) -> float | None:
         """Seconds since the newest frame was taken, or ``None`` before the first frame."""

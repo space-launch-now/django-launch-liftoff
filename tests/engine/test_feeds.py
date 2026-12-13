@@ -306,3 +306,70 @@ def test_a_file_stream_gives_the_same_feed_for_the_same_rate():
     stream = FileFrameSource([stub_frame(NET)], lambda: NET).open(StreamRef("youtube", "u"))
     assert stream.open_feed(1.0) is stream.open_feed(1.0)
     assert stream.open_feed(5.0) is not stream.open_feed(1.0)
+
+
+def jittered_frames():
+    gaps = (0.97, 1.03, 0.98, 1.02)
+    times = [NET]
+    for gap in (1.0, *gaps, 1.0):
+        times.append(times[-1] + timedelta(seconds=gap))
+    return [stub_frame(t) for t in times]
+
+
+def test_slack_keeps_four_jittered_frames_in_a_row_and_strict_does_not():
+    frames = jittered_frames()
+    picked = pick_spaced(frames, 4, 1.0, slack_s=0.1)
+    assert picked == frames[-4:]
+    assert (picked[-1].taken_at - picked[0].taken_at).total_seconds() == pytest.approx(3.0, abs=0.1)
+    strict = pick_spaced(frames, 4, 1.0)
+    span = (strict[-1].taken_at - strict[0].taken_at).total_seconds()
+    assert strict != frames[-4:] and span > 3.5
+    assert pick_spaced(frames, 4, 1.0, slack_s=0.0) == strict
+
+
+def test_both_feeds_take_the_slack():
+    frames = jittered_frames()
+    live = FrameFeed(keep_s=60.0)
+    for frame in frames:
+        live.push(frame)
+    assert live.latest(4, 1.0, slack_s=0.1) == frames[-4:]
+    clock = {"t": frames[-1].taken_at}
+    replay = FileFrameSource(frames, lambda: clock["t"]).open(StreamRef("youtube", "u"))
+    feed = replay.open_feed(2.0)  # keeps every recorded frame
+    assert feed.latest(4, 1.0, slack_s=0.1) == frames[-4:]
+    assert feed.latest(4, 1.0) != frames[-4:]
+
+
+class StubbornProc(FakeProc):
+    """Ignores terminate(); only kill() ends it."""
+
+    def __init__(self):
+        super().__init__(b"")
+        self.killed = False
+
+    def terminate(self):
+        self.terminated = True
+
+    def poll(self):
+        return 0 if self.killed else None
+
+    def kill(self):
+        self.killed = True
+        self.stdout.gate.set()
+
+
+def test_close_kills_a_process_that_ignores_terminate():
+    proc = StubbornProc()
+    stream, _ = ytdlp_stream([proc])
+    stream.open_feed(1.0)
+    stream.close()
+    assert proc.terminated and proc.killed
+
+
+def test_close_does_not_kill_a_process_that_already_stopped():
+    proc = FakeProc(b"")
+    proc.poll = lambda: 0
+    proc.kill = lambda: pytest.fail("kill on a stopped process")
+    stream, _ = ytdlp_stream([proc])
+    stream.open_feed(1.0)
+    stream.close()
