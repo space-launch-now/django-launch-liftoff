@@ -4,7 +4,6 @@ Every reply is hand-written and every picture is made in code. No model call, no
 sleep: the witness reads the frame time, never the wall clock, and the tests pass a fake ``now``.
 """
 
-import json
 import threading
 
 import pytest
@@ -27,8 +26,8 @@ from launch_liftoff.engine.witnesses.clock import (
 )
 from launch_liftoff.errors import VisionError
 from launch_liftoff.prompts import fast_frame_prompt
-from launch_liftoff.testing import RecordedVision, stub_frame
-from launch_liftoff.types import VisionReply
+from launch_liftoff.testing import RecordedVision, stub_frame, tiles_reply
+from launch_liftoff.types import ClockReading, TileReading, VisionReply
 from tests.helpers import at
 
 WAIT = 5.0
@@ -36,20 +35,8 @@ WAIT = 5.0
 
 def reply(clock_text):
     """The JSON a fast model gives for one frame; ``clock_text`` is a string or None."""
-    return json.dumps(
-        {
-            "tiles": [
-                {
-                    "tile": 1,
-                    "state": "pad",
-                    "clock": clock_text,
-                    "overlay_text": [],
-                    "scrub_card": False,
-                    "hold_card": False,
-                }
-            ]
-        }
-    )
+    clock = ClockReading(0, clock_text) if clock_text else None
+    return tiles_reply([TileReading(taken_at=at(0), state="pad", clock=clock)])
 
 
 class Rig:
@@ -61,9 +48,12 @@ class Rig:
         self.arrived = at(1000)
         self.witness = ClockWitness(self.feed, self.vision, now=lambda: self.arrived, **kwargs)
 
+    def queue(self, reply_or_error):
+        self.vision._by_order.append(reply_or_error)  # the one place that knows the list
+
     def read(self, sec, text):
         """Push a frame at ``sec``, queue the reply for ``text``, run one step."""
-        self.vision._by_order.append(reply(text))
+        self.queue(reply(text))
         self.feed.push(stub_frame(at(sec)))
         return self.witness.step()
 
@@ -200,7 +190,7 @@ def test_it_reads_the_newest_frame():
     rig = Rig()
     rig.feed.push(stub_frame(at(0)))
     rig.feed.push(stub_frame(at(1)))
-    rig.vision._by_order.append(reply("T-00:00:28"))
+    rig.queue(reply("T-00:00:28"))
     p = rig.witness.step()
     assert p.frame_at == at(1)
 
@@ -211,7 +201,7 @@ def test_it_reads_the_newest_frame():
 def test_a_model_error_gives_a_clock_error_pulse_and_keeps_the_state():
     rig = Rig()
     rig.read(0, "T-00:00:28")
-    rig.vision._by_order.append(VisionError("api down"))
+    rig.queue(VisionError("api down"))
     rig.feed.push(stub_frame(at(2)))
     p = rig.witness.step()
     assert p.kind == ERROR_KIND == "clock_error"
@@ -221,7 +211,7 @@ def test_a_model_error_gives_a_clock_error_pulse_and_keeps_the_state():
 
 def test_a_reply_that_is_not_json_gives_a_clock_error_pulse():
     rig = Rig()
-    rig.vision._by_order.append("I cannot see a clock")
+    rig.queue("I cannot see a clock")
     rig.feed.push(stub_frame(at(0)))
     p = rig.witness.step()
     assert p.kind == ERROR_KIND
