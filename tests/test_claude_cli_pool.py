@@ -1,0 +1,383 @@
+"""``ClaudeCliPool`` against a fake child that speaks stream-JSON. No real ``claude`` runs."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from launch_liftoff.backends.claude_cli import ENV_ALLOWLIST, ClaudeCliPool
+from launch_liftoff.errors import LimitReached, NotLoggedIn, VisionError
+from launch_liftoff.testing import stub_jpeg
+from launch_liftoff.types import VisionBackend, VisionReply
+
+SECRET = "sk-abcdefghijklmnopqrstuvwx MODELTEXT"
+
+FAKE_CHILD = r"""
+import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+pid = os.getpid()
+with open(os.path.join(here, f"child-{pid}.json"), "w") as fh:
+    json.dump({
+        "argv": sys.argv[1:],
+        "env": sorted(os.environ),
+        "fixed": {n: os.environ.get(n) for n in
+                  ("DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")},
+        "cwd": os.getcwd(),
+        "files": os.listdir(os.getcwd()),
+    }, fh)
+
+
+def emit(event):
+    print(json.dumps(event), flush=True)
+
+
+def result(text, **extra):
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": text, **extra})
+
+
+SECRET = %r
+context = []
+clears = 0
+for line in sys.stdin:
+    content = json.loads(line)["message"]["content"]
+    mode = open(os.path.join(here, "mode.txt")).read().strip()
+    emit({"type": "system", "subtype": "init", "tools": []})
+    print("this line is not json", flush=True)
+    emit({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}})
+    if content == "/clear":
+        context.clear()
+        clears += 1
+        result("")
+        continue
+    if mode == "die":
+        sys.exit(1)
+    if mode.startswith("sleep:"):
+        time.sleep(float(mode[6:]))
+    if mode == "limit_event":
+        emit({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}})
+    if mode == "limit_result":
+        emit({"type": "result", "subtype": "success", "is_error": True,
+              "result": "You've hit your weekly limit " + SECRET})
+        continue
+    if mode == "login":
+        emit({"type": "result", "subtype": "success", "is_error": True,
+              "result": "Not logged in - Please run /login " + SECRET})
+        continue
+    if mode == "error":
+        emit({"type": "result", "subtype": "error_max_turns", "is_error": True, "result": SECRET})
+        continue
+    if mode == "empty":
+        result("  ")
+        continue
+    context.append(content)
+    images = [b for b in content if b["type"] == "image"]
+    result(json.dumps({"climbing": True, "ctx": len(context), "clears": clears, "pid": pid,
+                       "images": len(images), "prompt": content[0]["text"]}))
+    if mode == "exit_after_answer":
+        sys.exit(0)
+""" % (SECRET,)
+
+
+@pytest.fixture
+def pool(tmp_path):
+    script = tmp_path / "fake_claude.py"
+    script.write_text(FAKE_CHILD, encoding="utf-8")
+    (tmp_path / "mode.txt").write_text("ok")
+    made = []
+
+    def build(mode="ok", **kwargs):
+        (tmp_path / "mode.txt").write_text(mode)
+        kwargs.setdefault("timeout", 20.0)
+        built = ClaudeCliPool(command=[sys.executable, str(script)], **kwargs)
+        made.append(built)
+        return built
+
+    build.mode = lambda mode: (tmp_path / "mode.txt").write_text(mode)
+    build.records = lambda: {
+        int(p.stem.split("-")[1]): json.loads(p.read_text()) for p in tmp_path.glob("child-*.json")
+    }
+    yield build
+    for built in made:
+        built.close()
+
+
+def pid_alive(pid):
+    if sys.platform == "win32":
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True
+        ).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def wait_until(check, seconds=10.0):
+    deadline = time.monotonic() + seconds
+    while not check() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return check()
+
+
+def look(pool_, prompt="is it climbing"):
+    reply = pool_.ask(stub_jpeg(), prompt, "strong", max_tokens=600)
+    return reply, json.loads(reply.text)
+
+
+def test_one_look_sends_the_picture_inline_and_returns_the_reply(pool):
+    backend = pool(model="claude-test-1")
+    assert isinstance(backend, VisionBackend)
+    reply, body = look(backend)
+    assert reply == VisionReply(text=reply.text, tokens_in=0, tokens_out=0, model="claude-test-1")
+    assert body["climbing"] is True and body["images"] == 1 and body["prompt"] == "is it climbing"
+    assert json.loads(backend.ask(b"", "text only", "fast").text)["images"] == 0
+
+
+def test_the_child_is_locked_down(pool):
+    backend = pool(model="claude-test-1")
+    _, body = look(backend)
+    seen = pool.records()[body["pid"]]
+    argv = seen["argv"]
+    assert argv[0] == "-p"
+    assert argv[argv.index("--model") + 1] == "claude-test-1"
+    assert argv[argv.index("--tools") + 1] == ""  # no tool at all
+    assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+    assert argv[argv.index("--permission-prompts") + 1] == "none"
+    assert argv[argv.index("--input-format") + 1] == "stream-json"
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    for flag in ("--restricted", "--strict-mcp-config", "--no-session-persistence", "--verbose"):
+        assert flag in argv
+    for flag in ("--mcp-config", "--dangerously-skip-permissions", "--disable-slash-commands"):
+        assert flag not in argv  # /clear needs the slash commands; the child has no tool
+    denied = argv[argv.index("--disallowedTools") + 1 :]
+    for tool in ("Bash", "Edit", "Write", "WebFetch", "mcp__*"):
+        assert tool in denied
+    assert seen["files"] == []  # an empty working folder
+    cwd = seen["cwd"]
+    backend.close()
+    assert not os.path.exists(cwd)
+
+
+def test_the_context_is_cleared_between_looks_and_not_before_the_first(pool):
+    backend = pool(size=1)
+    bodies = [look(backend)[1] for _ in range(3)]
+    assert {b["pid"] for b in bodies} == {bodies[0]["pid"]}  # one process, used again
+    assert [b["ctx"] for b in bodies] == [1, 1, 1]  # each look starts empty
+    assert [b["clears"] for b in bodies] == [0, 1, 2]  # none before the first look
+
+
+def test_looks_in_parallel_use_one_process_each(pool):
+    backend = pool(mode="sleep:1.0", size=3)
+    bodies, errors = [], []
+
+    def run():
+        try:
+            bodies.append(look(backend)[1])
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(3)]
+    started = time.monotonic()
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    elapsed = time.monotonic() - started
+    assert not errors
+    assert len({b["pid"] for b in bodies}) == 3
+    assert elapsed < 2.9  # three one-second looks ran side by side, not in a row
+
+
+def test_many_threads_share_a_small_pool(pool):
+    backend = pool(mode="sleep:0.05", size=2)
+    bodies, errors = [], []
+
+    def run():
+        try:
+            bodies.append(look(backend)[1])
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert not errors and len(bodies) == 8
+    assert len({b["pid"] for b in bodies}) <= 2
+    assert all(b["ctx"] == 1 for b in bodies)
+
+
+def test_a_call_waits_for_a_free_process_and_then_fails_with_a_clear_error(pool):
+    backend = pool(mode="sleep:2.0", size=1, wait_s=0.3)
+    holder = threading.Thread(target=lambda: look(backend))
+    holder.start()
+    assert wait_until(lambda: len(backend._all) == 1)
+    started = time.monotonic()
+    with pytest.raises(VisionError, match="No claude process was free within 0.3 s"):
+        look(backend)
+    assert time.monotonic() - started < 1.5
+    holder.join(30)
+
+
+def test_a_timeout_kills_the_process_and_the_next_look_gets_a_new_one(pool):
+    backend = pool(mode="sleep:30", size=1, timeout=1.0)
+    started = time.monotonic()
+    with pytest.raises(VisionError, match="timed out after 1 s"):
+        look(backend)
+    assert time.monotonic() - started < 10
+    (old,) = pool.records()
+    assert wait_until(lambda: not pid_alive(old))
+    pool.mode("ok")
+    assert look(backend)[1]["pid"] != old
+    assert len(backend._all) == 1
+
+
+def test_a_process_that_dies_during_a_look_is_replaced(pool):
+    backend = pool(mode="die", size=1)
+    with pytest.raises(VisionError, match="ended before it answered"):
+        look(backend)
+    (old,) = pool.records()
+    assert wait_until(lambda: not pid_alive(old))
+    pool.mode("ok")
+    assert look(backend)[1]["pid"] != old
+
+
+def test_a_process_that_died_while_idle_is_replaced_without_a_failed_look(pool):
+    backend = pool(mode="exit_after_answer", size=1)
+    first = look(backend)[1]["pid"]
+    pool.mode("ok")
+    assert wait_until(lambda: not any(c.alive() for c in backend._all))
+    assert look(backend)[1]["pid"] != first
+
+
+def test_a_process_is_replaced_after_the_set_number_of_looks(pool):
+    backend = pool(size=1, recycle_after=2)
+    pids = [look(backend)[1]["pid"] for _ in range(5)]
+    assert pids[0] == pids[1] != pids[2] == pids[3] != pids[4]
+    assert wait_until(lambda: not pid_alive(pids[0]))
+
+
+def test_close_leaves_no_process_and_later_calls_fail(pool):
+    backend = pool(size=3)
+    for _ in range(2):  # warm two processes
+        look(backend)
+    pids = list(pool.records())
+    assert pids and all(pid_alive(p) for p in pids)
+    backend.close()
+    assert wait_until(lambda: not any(pid_alive(p) for p in pids))
+    with pytest.raises(VisionError, match="closed"):
+        look(backend)
+    backend.close()  # twice is fine
+
+
+def test_close_ends_a_look_that_is_in_flight(pool):
+    backend = pool(mode="sleep:30", size=1)
+    caught = []
+
+    def run():
+        try:
+            look(backend)
+        except VisionError as exc:
+            caught.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert wait_until(lambda: len(backend._all) == 1 and bool(pool.records()))
+    time.sleep(0.5)
+    backend.close()
+    thread.join(15)
+    assert not thread.is_alive() and len(caught) == 1
+    (pid,) = pool.records()
+    assert wait_until(lambda: not pid_alive(pid))
+
+
+@pytest.mark.parametrize("mode", ["limit_event", "limit_result"])
+def test_a_plan_limit_raises_limit_reached_and_is_not_retried(pool, mode):
+    backend = pool(mode=mode, size=1)
+    with pytest.raises(LimitReached):
+        look(backend)
+    assert len(pool.records()) == 1  # one process, one try
+
+
+def test_not_logged_in_raises_a_login_error_even_when_the_subtype_says_success(pool):
+    backend = pool(mode="login", size=1)
+    with pytest.raises(NotLoggedIn, match="not signed in"):
+        look(backend)
+    assert len(pool.records()) == 1
+
+
+@pytest.mark.parametrize("mode", ["limit_event", "limit_result", "login", "error", "empty", "die"])
+def test_no_error_message_holds_child_output(pool, mode, caplog):
+    backend = pool(mode=mode, size=1)
+    with caplog.at_level("DEBUG"):
+        with pytest.raises(VisionError) as caught:
+            look(backend)
+    exc = caught.value
+    for text in (str(exc), repr(exc), caplog.text):
+        assert "MODELTEXT" not in text and "sk-abc" not in text
+        assert "weekly limit" not in text and "max_turns" not in text
+    assert exc.__cause__ is None  # no chained error that could carry child text
+
+
+def test_the_child_environment_never_has_an_anthropic_name(pool, monkeypatch):
+    secrets = {
+        "ANTHROPIC_API_KEY": "sk-test-not-real",
+        "ANTHROPIC_AUTH_TOKEN": "tok-test-not-real",
+        "ANTHROPIC_BASE_URL": "https://example.invalid",
+        "CLAUDE_CODE_USE_BEDROCK": "1",
+        "CLAUDE_CODE_OAUTH_TOKEN": "tok-oauth-not-real",  # waits on the owner's decision
+        "MADE_UP_SECRET": "hunter2",
+    }
+    for name, value in secrets.items():
+        monkeypatch.setenv(name, value)
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in ENV_ALLOWLIST
+    _, body = look(pool(size=1))
+    seen = pool.records()[body["pid"]]
+    names = {n.upper() for n in seen["env"]}
+    assert names.isdisjoint(secrets)
+    assert not any(n.startswith("ANTHROPIC") for n in names)
+    assert "PATH" in names
+    assert seen["fixed"] == {
+        "DISABLE_AUTOUPDATER": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+    for name, value in secrets.items():  # the parent keeps its own
+        assert os.environ[name] == value
+
+
+def test_the_pool_refuses_bad_settings_and_odd_input(pool):
+    for name in ("claude.cmd", "claude.BAT"):
+        with pytest.raises(VisionError, match=r"\.cmd or \.bat"):
+            ClaudeCliPool(command=name)
+    with pytest.raises(VisionError, match="needs a command"):
+        ClaudeCliPool(command=[])
+    with pytest.raises(VisionError, match="at least 1"):
+        ClaudeCliPool(command="claude", size=0)
+    with pytest.raises(VisionError, match="slash"):
+        look(pool(), prompt="/clear")
+
+
+def test_a_missing_command_is_a_vision_error_and_frees_its_slot(tmp_path):
+    backend = ClaudeCliPool(command=[str(tmp_path / "no-such-tool")], size=1, wait_s=0.5)
+    try:
+        for _ in range(2):  # the slot comes back, so the second call fails the same way
+            with pytest.raises(VisionError, match="could not start"):
+                backend.ask(b"", "p", "strong")
+    finally:
+        backend.close()
+
+
+def test_the_conftest_guard_still_blocks_a_real_claude():
+    backend = ClaudeCliPool(command="claude")
+    try:
+        with pytest.raises(AssertionError, match="Subprocess in a test"):
+            backend.ask(b"", "p", "strong")
+    finally:
+        backend.close()

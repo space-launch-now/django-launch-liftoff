@@ -34,3 +34,11 @@ class VisionError(LiftoffError):
 
 class BudgetExceeded(LiftoffError):
     """The attempt reached MAX_COST_USD."""
+
+
+class LimitReached(VisionError):
+    """The plan behind the ``claude`` command is out of room. Never retried."""
+
+
+class NotLoggedIn(VisionError):
+    """The ``claude`` command has no valid sign-in (none, or the token ran out). Never retried."""
