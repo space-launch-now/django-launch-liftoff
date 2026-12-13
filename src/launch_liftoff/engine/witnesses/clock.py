@@ -1,0 +1,168 @@
+"""The clock witness (build unit U12; design D20, D21, P18, P21). No Django import.
+
+Each ``clock_read_every_s`` it reads one frame with the fast tier and pulses a state only:
+``moving``, ``stopped`` or ``no_clock``. **The pulse never carries the clock value** (Caleb:
+no decision relies on the clock; only whether it moves). The text stays inside the witness.
+
+* ``moving``: a clock shows and its text changed within ``clock_still_s`` of frame time. Pulsed
+  at each read.
+* ``stopped``: the same text for at least ``clock_still_s`` (P18). Pulsed once; the next change
+  of text gives ``moving`` again (D21).
+* ``no_clock``: the frame shows no clock text (P21). Pulsed at each read.
+
+Reading a clock with the fast model is a guess (G10) that no test has measured.
+The witness thread never touches the Django database and waits with ``stop.wait``.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from datetime import UTC, datetime
+
+from launch_liftoff.engine.feeds import FrameFeedLike
+from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.pulses import Pulse
+from launch_liftoff.engine.registry import WitnessFactory
+from launch_liftoff.engine.witness import Emit, Witness
+from launch_liftoff.errors import VisionError
+from launch_liftoff.parse import parse_frame
+from launch_liftoff.prompts import fast_frame_prompt
+from launch_liftoff.types import VisionBackend, VisionReply
+
+__all__ = [
+    "ERROR_KIND",
+    "MOVING",
+    "NAME",
+    "NO_CLOCK",
+    "STOPPED",
+    "ClockTracker",
+    "ClockWitness",
+    "clock_factory",
+]
+
+NAME = "clock"
+MOVING = "moving"
+STOPPED = "stopped"
+NO_CLOCK = "no_clock"
+ERROR_KIND = "clock_error"  # a failed read; the state is kept (not the group's "error")
+
+
+class ClockTracker:
+    """The state machine. Not thread-safe: one witness thread is the only caller.
+
+    ``observe(text, at)`` takes the clock text of one read (None for no clock) and the frame
+    time, and returns the state to pulse, or None when there is nothing new to say (a clock that
+    goes on standing still after its one ``stopped``).
+    """
+
+    def __init__(self, still_s: float) -> None:
+        if not still_s > 0:
+            raise ValueError(f"still_s must be positive, got {still_s!r}")
+        self._still_s = still_s
+        self._text: str | None = None
+        self._since: datetime | None = None
+        self._stopped = False
+
+    def observe(self, text: str | None, at: datetime) -> str | None:
+        if not text:
+            self._text = self._since = None
+            self._stopped = False
+            return NO_CLOCK
+        if text != self._text:
+            self._text, self._since, self._stopped = text, at, False
+            return MOVING
+        if self._stopped:
+            return None
+        if (at - self._since).total_seconds() >= self._still_s:
+            self._stopped = True
+            return STOPPED
+        return MOVING
+
+
+class ClockWitness(Witness):
+    """Reads the newest frame of ``feed`` each ``every_s`` and pulses the clock state.
+
+    ``on_reply`` gets each model reply that came back (parsed or not), so the runner's spend
+    meter counts the cost. ``now`` gives ``arrived_at``; it is injected so a test never sleeps.
+    """
+
+    name = NAME
+
+    def __init__(
+        self,
+        feed: FrameFeedLike,
+        vision: VisionBackend,
+        *,
+        every_s: float = EngineParams.clock_read_every_s,
+        still_s: float = EngineParams.clock_still_s,
+        on_reply: Callable[[VisionReply], object] | None = None,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.every_s = every_s
+        self.still_s = still_s
+        self._feed = feed
+        self._vision = vision
+        self._on_reply = on_reply
+        self._now = now or (lambda: datetime.now(UTC))
+        self._tracker = ClockTracker(still_s)
+        self._last_frame_at: datetime | None = None
+
+    def step(self) -> Pulse | None:
+        """One read. The pulse for it, or None: no new frame, or the clock still stands.
+
+        A frame that was read before is skipped: a stalled feed must not look like a stopped
+        clock. A model error or an unreadable reply gives a ``clock_error`` pulse and keeps the
+        state. Any other error is a bug and goes up to the group.
+        """
+        frames = self._feed.latest(1, 0.0)
+        if not frames or frames[-1].taken_at == self._last_frame_at:
+            return None
+        frame = frames[-1]
+        self._last_frame_at = frame.taken_at
+        try:
+            reply = self._vision.ask(frame.jpeg, fast_frame_prompt(), "fast")
+            if self._on_reply is not None:
+                self._on_reply(reply)
+            reading = parse_frame(reply.text, frame.taken_at)
+        except VisionError as exc:
+            return self._pulse(ERROR_KIND, {"error": type(exc).__name__}, frame.taken_at)
+        text = reading.clock.text if reading.clock is not None else None
+        state = self._tracker.observe(text, frame.taken_at)
+        return None if state is None else self._pulse(state, {}, frame.taken_at)
+
+    def run(self, emit: Emit, stop: threading.Event) -> None:
+        while not stop.is_set():
+            pulse = self.step()
+            if pulse is not None:
+                emit(pulse)
+            stop.wait(self.every_s)
+
+    def _pulse(self, kind: str, value: dict, frame_at: datetime) -> Pulse:
+        return Pulse(
+            witness=NAME, kind=kind, value=value, frame_at=frame_at, arrived_at=self._now()
+        )
+
+
+def clock_factory(
+    feed: FrameFeedLike,
+    vision: VisionBackend,
+    params: EngineParams | None = None,
+    *,
+    on_reply: Callable[[VisionReply], object] | None = None,
+    now: Callable[[], datetime] | None = None,
+) -> WitnessFactory:
+    """A zero-argument factory for ``WitnessRegistry.register(NAME, ...)``; the runner builds it."""
+    numbers = params or EngineParams()
+
+    def build() -> ClockWitness:
+        return ClockWitness(
+            feed,
+            vision,
+            every_s=numbers.clock_read_every_s,
+            still_s=numbers.clock_still_s,
+            on_reply=on_reply,
+            now=now,
+        )
+
+    return build
