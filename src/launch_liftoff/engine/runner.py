@@ -7,12 +7,16 @@
 * the record sampler and the ticker (U8), run by the loop thread;
 * the intake, the decider and the decision trees (U6, U10, U16, U17, U19 and the ``COUNTDOWN``
   tree);
-* the event file (U30), when the host gives a path.
+* the event file (U30), when the host gives a path;
+* the stored event log and the stored calls (U32): every event goes to a writer thread that fills
+  ``LiftoffWitnessEvent``, and each liftoff, hold and scrub call writes one ``LiftoffCall`` row.
 
 Each second the loop thread reads ``spec_for()``, puts the record pulses and the tick in the
-intake, takes every queued event, writes it to the event file, feeds it to the decider and acts
-on each action. The loop thread is the only thread that touches the database. Every way out of
-the loop (a result, a stop, an exception) stops all witnesses and closes the event writer.
+intake, takes every queued event, writes it to the event file and the stored log, feeds it to
+the decider and acts on each action. The loop thread is the only thread that touches the
+database, except the stored event writer (thread ``liftoff-eventstore``), which closes its
+connection when it ends. Every way out of the loop (a result, a stop, an exception) stops all
+witnesses and closes the event writers.
 
 What a call does here (unit U20). ``liftoff`` ends the row with outcome ``liftoff`` and sends the
 one notice, with the frame time of the call as the liftoff time. ``scrub`` does the same with
@@ -24,6 +28,8 @@ A call has no level of its own (U29, D35): each call the runner takes goes into
 ``progress["extra"]["engine"]["calls"]`` with its kind, its frame time and the state of the light
 and motion wires at that time (the newest pulse at or before it: ``true``, ``false``, or ``null``
 when the wire never pulsed). The row of a liftoff keeps no confidence; a scrub keeps its level.
+The same pair goes to the columns ``wire_light`` and ``wire_motion`` of the call row (U32); the
+``progress`` list stays.
 ``EndWatch`` ends the row with an outcome the module already has (see ``outcome_for_end``).
 
 The stream is searched for only while none is bound (see ``_ensure_stream``): the 30 s probe of
@@ -121,6 +127,8 @@ IN_FLIGHT_LIMIT_OUTCOME = "timeout"
 END_LIFTOFF = "liftoff"
 END_IN_FLIGHT_LIMIT = "in_flight_limit"
 LIGHT, MOTION = countdown.WIRE_NAMES
+STORE_CLOSE_S = 5.0  # how long the end of a watch waits for the stored log to drain
+DECIDER_NAME = "modes"  # the name of the decider whose calls go to the notifier (T2 ``decider``)
 _WIRE_KEEP = 120  # pulses kept for each wire: about two minutes at one pulse a second
 
 
@@ -341,6 +349,15 @@ def _last_seq_in(path: Path) -> int:
 
 
 @dataclass(frozen=True)
+class _Decided:
+    """A call, the ``seq`` of the event that decided it and the clock when the decider gave it."""
+
+    call: Call
+    seq: int
+    at: datetime
+
+
+@dataclass(frozen=True)
 class _Ending:
     outcome: str
     detail: str
@@ -403,8 +420,10 @@ class _Watch:
         self._table = parts.table
         self._decider = self._make_decider(parts, saved.get("mode"))
         path = event_path
-        self._intake = Intake(_sequencer_after(max(saved_seq, _last_seq_in(path) if path else 0)))
+        last_seq = max(saved_seq, _last_seq_in(path) if path else 0, row.last_stored_seq())
+        self._intake = Intake(_sequencer_after(last_seq))
         self._writer = EventWriter(path).start() if path is not None else None
+        self._stored = row.event_writer().start()
         self._registry = WitnessRegistry()
         self._group = WitnessGroup(self._intake, self._registry, now=clock)
         self._sampler = RecordSampler()
@@ -421,6 +440,7 @@ class _Watch:
         self._tree_messages: set[str] = set()
         self._done_logged = False
         self._is_shut = False
+        self._witnesses_stopped = False
 
     # -- set up and shut down -------------------------------------------------------------
 
@@ -455,15 +475,25 @@ class _Watch:
                 )
         return build(None)
 
-    def _shutdown(self) -> None:
-        if self._is_shut:
+    def _stop_witnesses(self) -> None:
+        if self._witnesses_stopped:
             return
-        self._is_shut = True
+        self._witnesses_stopped = True
         alive = self._group.stop_all()
         if alive:
             logger.warning("witnesses still alive after the stop: %s", ", ".join(alive))
+
+    def _shutdown(self) -> None:
+        """Stop the witnesses and close the event writers. The notice of a call goes out between
+        the two (see ``_end``), so a slow file or database never delays it."""
+        self._stop_witnesses()
+        if self._is_shut:
+            return
+        self._is_shut = True
         if self._writer is not None:
             self._writer.close()
+        # A database fault of the writer is logged by the writer and never raised here.
+        self._stored.close(STORE_CLOSE_S)
 
     # -- the loop -------------------------------------------------------------------------
 
@@ -508,7 +538,7 @@ class _Watch:
 
     def _end(self, ending: _Ending, steps: int) -> WatchResult:
         now = self._clock()
-        self._shutdown()  # the witnesses stop before the notice goes out
+        self._stop_witnesses()  # the witnesses stop before the notice goes out; the writers after
         self._row.finish(
             ending.outcome,
             now,
@@ -613,10 +643,11 @@ class _Watch:
         end: EndWatch | None = None
         changed = False
         failure: _Ending | None = None  # a limit or a tree failure; a liftoff call beats it
-        called: list[Call] = []  # every call of this batch; the wires are read once it is drained
+        called: list[_Decided] = []  # every call of this batch; the wires are read once drained
         for event in self._intake.drain():
             if self._writer is not None:
                 self._writer.put(event)
+            self._stored.put(event)
             self._wires.note(event.pulse)  # also after a call: a wire pulse of the same batch
             if final is not None or failure is not None:
                 continue  # the watch is ending: the event only goes to the file
@@ -631,7 +662,7 @@ class _Watch:
             self._tree_errors = 0
             for action in actions:
                 if isinstance(action, Call):
-                    called.append(action)
+                    called.append(_Decided(action, event.seq, self._clock()))
                     if action.kind in _FINAL_CALLS and final is None:
                         final = action
                     elif action.kind == CALL_HOLD:
@@ -653,8 +684,8 @@ class _Watch:
                     if action.mode != HOLD:
                         self._row.close_holds(self._clock())
                     changed = True
-        for call in called:
-            self._note_call(call)
+        for decided in called:
+            self._note_call(decided)
         if changed:
             self._apply_mode()
             self._checkpoint(self._clock())
@@ -673,10 +704,21 @@ class _Watch:
             )
         return None
 
-    def _note_call(self, call: Call) -> None:
-        """Keep the call with the state of the wires at its frame time (U29, D35)."""
-        self._calls.append(
-            {"kind": call.kind, "at": iso(call.at), "wires": self._wires.at(call.at)}
+    def _note_call(
+        self, decided: _Decided, *, decider: str = DECIDER_NAME, live: bool = True
+    ) -> None:
+        """Keep the call with the state of the wires at its frame time (U29, D35), and write its
+        row (U32). ``live`` is False for a decider whose calls go to no notifier."""
+        call = decided.call
+        wires = self._wires.at(call.at)
+        self._calls.append({"kind": call.kind, "at": iso(call.at), "wires": wires})
+        self._row.record_call(
+            call,
+            decider=decider,
+            live=live,
+            decided_seq=decided.seq,
+            decided_at=decided.at,
+            wires=wires,
         )
 
     def _account(self, event: Event) -> _Ending | None:

@@ -2,9 +2,12 @@
 
 This is the one engine file that imports the private helpers of ``store.py``, ``notify.py`` and
 ``services.py``. The runner (``runner.py``) talks only to ``WatchRow``. Everything here runs on
-the runner's loop thread, which is the only thread that touches the database.
+the runner's loop thread, which is the only thread that touches the database, with one named
+exception: the stored event writer (``EventStore``, thread ``liftoff-eventstore``, U32) writes
+batches of events from its own thread and closes its connection when it ends.
 
-It adds no table, no model field and no outcome value: a row is made, leased, saved and ended
+It adds no table, no model field and no outcome value (the two tables of the event log and the
+calls are in ``models.py``; this file fills them): a row is made, leased, saved and ended
 as ``watch_step`` does it, and ``finish_and_notify`` claims the one notice.
 """
 
@@ -17,12 +20,22 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, connections, transaction
+from django.db.models import Max
 
 from launch_liftoff import conf
 from launch_liftoff.engine.actions import Call
+from launch_liftoff.engine.eventlog import StoredEventWriter
 from launch_liftoff.engine.hook import MODES
-from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSwitch
+from launch_liftoff.engine.pulses import Event, Pulse
+from launch_liftoff.models import (
+    CallKind,
+    LiftoffCall,
+    LiftoffDetection,
+    LiftoffEvent,
+    LiftoffSwitch,
+    LiftoffWitnessEvent,
+)
 from launch_liftoff.notify import _notify_event, finish_and_notify
 from launch_liftoff.services import (
     LEASED,
@@ -47,7 +60,14 @@ from launch_liftoff.store import (
 from launch_liftoff.timeutil import iso, parse_iso
 from launch_liftoff.types import Deps, LaunchSpec, LiveStream, Progress, WatchResult
 
-__all__ = ["Acquired", "Refused", "WatchRow"]
+__all__ = [
+    "Acquired",
+    "EventStore",
+    "Refused",
+    "WatchRow",
+    "prune_event_log",
+    "stored_events",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +78,77 @@ ENGINE_NAME = MODES
 FROM_THE_RECORD = "from the record"
 # The levels of a scrub call (D18). The row keeps the level as its confidence.
 SCRUB_LEVELS = ("medium", "high")
+
+
+_CALL_KINDS = frozenset(CallKind.values)  # a call of another kind is a note, not a row
+
+
+class EventStore:
+    """Store the events of one watch, a batch at a time. Runs on the writer thread (U32).
+
+    A repeated ``seq`` is skipped, not stored twice: the unique key ``(detection, seq)`` refuses
+    it, and one repeat must not cost the rest of its batch (a restart can repeat a number when
+    its last save was old). Nothing here logs a pulse value.
+    """
+
+    def __init__(self, detection_id: int) -> None:
+        self._detection_id = detection_id
+
+    def __call__(self, batch: list[Event]) -> None:
+        rows = [
+            LiftoffWitnessEvent(
+                detection_id=self._detection_id,
+                seq=event.seq,
+                witness=event.pulse.witness,
+                kind=event.pulse.kind,
+                value=event.pulse.value,
+                frame_at=event.pulse.frame_at,
+                arrived_at=event.pulse.arrived_at,
+            )
+            for event in batch
+        ]
+        with transaction.atomic():
+            LiftoffWitnessEvent.objects.bulk_create(rows, ignore_conflicts=True)
+
+    @staticmethod
+    def close_connection() -> None:
+        """End this thread's database connections. The writer thread calls it as it ends."""
+        connections.close_all()
+
+
+def stored_events(detection_id: int) -> tuple[Event, ...]:
+    """The events of one watch from the table, in ``seq`` order (the order of the live run).
+
+    The result is what ``eventlog.read_events`` gives for the file of the same watch, so
+    ``replay_calls`` can read it.
+    """
+    rows = LiftoffWitnessEvent.objects.filter(detection_id=detection_id).order_by("seq")
+    return tuple(
+        Event(
+            pulse=Pulse(
+                witness=row.witness,
+                kind=row.kind,
+                value=row.value,
+                frame_at=row.frame_at,
+                arrived_at=row.arrived_at,
+            ),
+            seq=row.seq,
+        )
+        for row in rows.iterator()
+    )
+
+
+def prune_event_log(now: datetime) -> int:
+    """Delete the events older than ``EVENT_LOG_DAYS`` before ``now``. Return how many.
+
+    Only ``LiftoffWitnessEvent`` rows go: calls, truth and scores are kept. The module has no
+    scheduler; the host calls this.
+    """
+    days = int(conf.get("EVENT_LOG_DAYS"))
+    deleted, _ = LiftoffWitnessEvent.objects.filter(
+        frame_at__lt=now - timedelta(days=days)
+    ).delete()
+    return deleted
 
 
 @dataclass(frozen=True)
@@ -203,6 +294,79 @@ class WatchRow:
         self._ctx.now = now
         found = _acquire(self._ctx)
         return Acquired(found.stream, found.wait_s, found.outcome, found.detail)
+
+    @property
+    def detection_id(self) -> int:
+        assert self._row is not None
+        return self._row.pk
+
+    # -- the event log and the calls (U32) ----------------------------------------------------
+
+    def event_writer(self) -> StoredEventWriter:
+        """A stored event writer for this watch (not started). The runner starts and closes it."""
+        return StoredEventWriter(EventStore(self.detection_id), on_end=EventStore.close_connection)
+
+    def last_stored_seq(self) -> int:
+        """The newest ``seq`` of this watch in the table, or 0: a restart numbers after it."""
+        newest = LiftoffWitnessEvent.objects.filter(detection_id=self.detection_id).aggregate(
+            newest=Max("seq")
+        )["newest"]
+        return newest or 0
+
+    def record_call(
+        self,
+        call: Call,
+        *,
+        decider: str,
+        live: bool,
+        decided_seq: int,
+        decided_at: datetime,
+        wires: dict[str, bool | None],
+    ) -> LiftoffCall | None:
+        """Write the row of one call (T2); None for a note that is no call.
+
+        ``called_at`` is the frame time of the call, ``decided_seq`` the ``seq`` of the event
+        that decided it and ``decided_at`` the clock when the decider returned it. ``wires`` is
+        the state of the two wires at the call. ``live`` is False for a shadow decider. A hold
+        points at its ``LiftoffEvent`` (found by the frame time, as ``open_hold`` made it). The
+        same call written twice gives one row. A database fault is logged and returns None: the
+        notice matters more than the record.
+        """
+        if call.kind not in _CALL_KINDS:
+            return None
+        level = call.detail.get("level")
+        try:
+            with transaction.atomic():
+                hold = None
+                if call.kind == CallKind.HOLD:
+                    hold = LiftoffEvent.objects.filter(
+                        detection_id=self.detection_id,
+                        kind=LiftoffEvent.Kind.HOLD,
+                        first_seen_at=call.at,
+                    ).first()
+                stored, _ = LiftoffCall.objects.get_or_create(
+                    detection_id=self.detection_id,
+                    decider=decider,
+                    kind=call.kind,
+                    decided_seq=decided_seq,
+                    defaults={
+                        "called_at": call.at,
+                        "decided_at": decided_at,
+                        "from_record": call.from_record,
+                        "live": live,
+                        "wire_light": wires.get("light"),
+                        "wire_motion": wires.get("motion"),
+                        "level": level
+                        if call.kind == CallKind.SCRUB and level in SCRUB_LEVELS
+                        else "",
+                        "signals": list(call.signals),
+                        "event": hold,
+                    },
+                )
+        except DatabaseError as exc:
+            logger.error("call row not stored: %s", type(exc).__name__)
+            return None
+        return stored
 
     # -- holds --------------------------------------------------------------------------------
 

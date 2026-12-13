@@ -4,10 +4,12 @@ from django.contrib import admin
 from launch_liftoff.conf import SITES
 from launch_liftoff.models import (
     LiftoffAdminSettings,
+    LiftoffCall,
     LiftoffDetection,
     LiftoffEvent,
     LiftoffSiteBreaker,
     LiftoffSwitch,
+    LiftoffWitnessEvent,
 )
 
 
@@ -47,6 +49,48 @@ class LiftoffEventAdmin(admin.ModelAdmin):
         "notified_at",
     )
     list_filter = ("kind",)
+
+
+class ReadOnlyAdmin(admin.ModelAdmin):
+    """A list to look at, never to change: the rows come from the runner."""
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(LiftoffWitnessEvent)
+class LiftoffWitnessEventAdmin(ReadOnlyAdmin):
+    list_display = ("detection", "seq", "witness", "kind", "frame_at", "arrived_at")
+    list_filter = ("witness", "kind")
+    list_select_related = ("detection",)
+    show_full_result_count = False  # the table is large; a count would scan it
+    ordering = ("-frame_at", "-seq")
+
+
+@admin.register(LiftoffCall)
+class LiftoffCallAdmin(ReadOnlyAdmin):
+    list_display = (
+        "detection",
+        "decider",
+        "kind",
+        "live",
+        "called_at",
+        "decided_at",
+        "decided_seq",
+        "from_record",
+        "wire_light",
+        "wire_motion",
+        "level",
+    )
+    list_filter = ("kind", "live", "decider", "from_record")
+    list_select_related = ("detection",)
+    ordering = ("-called_at",)
 
 
 @admin.register(LiftoffSwitch)
