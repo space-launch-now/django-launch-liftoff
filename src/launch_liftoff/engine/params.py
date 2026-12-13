@@ -13,6 +13,9 @@ from typing import Any
 
 __all__ = ["EngineParams"]
 
+# Numbers that have no settings column: ``from_settings`` leaves them at their code default.
+_CODE_ONLY = frozenset({"max_model_calls"})
+
 
 @dataclass(frozen=True)
 class EngineParams:
@@ -53,13 +56,19 @@ class EngineParams:
     speech_chunk_s: float = 5.0
     # D34: the loop runs on this long after the record turns to In Flight with no liftoff call.
     in_flight_limit_s: float = 60.0
+    # Tasks#1919: a cap on the model calls of one watch, whatever they cost. The `claude`
+    # command backend reports no tokens, so ``MAX_COST_USD`` never ends a watch that uses it.
+    # The default is a guess: about 40 minutes of HOLD at its rates, or ten normal countdowns.
+    # It has no settings column (no migration); a host passes its own ``EngineParams``.
+    max_model_calls: int = 2000
 
     @classmethod
     def from_settings(cls, get: Callable[[str], Any]) -> EngineParams:
         """Build the numbers from the module settings, one read each: ``COUNTDOWN_OPENS_S`` fills
-        ``countdown_opens_s``. ``get`` is ``conf.get``; it is a parameter so that this file reads
+        ``countdown_opens_s``. A number in ``_CODE_ONLY`` has no setting and keeps its default.
+        ``get`` is ``conf.get``; it is a parameter so that this file reads
         no Django. The result is frozen: a later change of a setting does not reach it."""
-        return cls(**{f.name: get(f.name.upper()) for f in fields(cls)})
+        return cls(**{f.name: get(f.name.upper()) for f in fields(cls) if f.name not in _CODE_ONLY})
 
     def __post_init__(self) -> None:
         for f in fields(self):

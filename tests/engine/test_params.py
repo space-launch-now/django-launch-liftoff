@@ -52,6 +52,7 @@ def test_every_field_is_pinned_by_the_test_above():
         "prelaunch_live_check_every_s",
         "speech_chunk_s",
         "in_flight_limit_s",
+        "max_model_calls",
     }
 
 
@@ -63,7 +64,7 @@ def test_params_are_frozen_and_can_be_replaced():
     assert EngineParams() == p
 
 
-_COUNTS = ("look_frames", "max_looks_in_flight")
+_COUNTS = ("look_frames", "max_looks_in_flight", "max_model_calls")
 
 
 @pytest.mark.parametrize("name", [f.name for f in fields(EngineParams)])
