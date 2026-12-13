@@ -8,9 +8,10 @@ import time
 from datetime import timedelta
 
 import pytest
-from django.db import connection
+from django.db import connection, connections
 from django.db.backends import utils as db_utils
 
+from launch_liftoff.engine.eventlog import STORE_THREAD_NAME
 from launch_liftoff.engine.intake import Intake
 from launch_liftoff.engine.registry import REGISTRY, WitnessRegistry
 from launch_liftoff.engine.witness import ERROR_KIND, Witness, WitnessGroup
@@ -275,8 +276,10 @@ def query_guard(monkeypatch):
     real_execute = db_utils.CursorWrapper.execute
 
     def execute(self, sql, params=None):
-        if threading.current_thread() is not threading.main_thread():
-            attempts.append(threading.current_thread().name)
+        name = threading.current_thread().name
+        # The stored event writer (U32) is the one thread besides the loop thread that may query.
+        if threading.current_thread() is not threading.main_thread() and name != STORE_THREAD_NAME:
+            attempts.append(name)
             raise AssertionError("database query on a witness thread")
         return real_execute(self, sql, params)
 
@@ -313,3 +316,41 @@ def test_group_and_intake_run_no_query_on_any_witness_thread(query_guard, thread
     collect(intake, 21)
     group.stop_all()
     assert query_guard == []
+
+
+def _query_on_thread(name):
+    """Run ``SELECT 1`` on a thread of this name; return the exception it met, or None."""
+    met = []
+
+    def run():
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+        except AssertionError as exc:
+            met.append(exc)
+        finally:
+            connections.close_all()
+
+    thread = threading.Thread(target=run, name=name)
+    thread.start()
+    thread.join(5.0)
+    return met[0] if met else None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_query_guard_allows_the_stored_event_writer_by_name_and_no_other_thread(query_guard):
+    assert _query_on_thread(STORE_THREAD_NAME) is None
+    assert query_guard == []
+    assert _query_on_thread("liftoff-eventstore-2") is not None
+    assert _query_on_thread("liftoff-witness-look") is not None
+    assert query_guard == ["liftoff-eventstore-2", "liftoff-witness-look"]
+
+
+def test_the_stored_event_writer_thread_has_the_allowed_name():
+    from launch_liftoff.engine.eventlog import StoredEventWriter
+
+    writer = StoredEventWriter(lambda batch: None).start()
+    try:
+        assert writer._thread.name == STORE_THREAD_NAME
+    finally:
+        writer.close()

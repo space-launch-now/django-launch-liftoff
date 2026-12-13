@@ -14,13 +14,15 @@ from datetime import timedelta
 from decimal import Decimal
 
 import pytest
+from django.db import DatabaseError
 
 from launch_liftoff.engine import hook, runner
 from launch_liftoff.engine.actions import Call
 from launch_liftoff.engine.decider import Decider
-from launch_liftoff.engine.eventlog import EngineParts, read_events
+from launch_liftoff.engine.eventlog import EngineParts, read_events, replay_calls
 from launch_liftoff.engine.modes import DEFAULT_ROWS, ModeError
 from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.persist import EventStore, stored_events
 from launch_liftoff.engine.pulses import Pulse
 from launch_liftoff.engine.runner import (
     WitnessContext,
@@ -33,7 +35,14 @@ from launch_liftoff.engine.runner import (
 )
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
 from launch_liftoff.engine.witness import Witness
-from launch_liftoff.models import LiftoffDetection, LiftoffSwitch
+from launch_liftoff.models import (
+    CallKind,
+    LiftoffCall,
+    LiftoffDetection,
+    LiftoffEvent,
+    LiftoffSwitch,
+    LiftoffWitnessEvent,
+)
 from launch_liftoff.services import watch_launch
 from launch_liftoff.sources.file import FileFrameSource
 from launch_liftoff.testing import FakeFrameSource, FakeStream, stub_frame
@@ -962,3 +971,267 @@ def test_the_replay_command_default_engine_is_the_real_engine():
 
     assert set(parts.trees.names()) == {"pre_launch", "countdown", "hold"}
     assert parts.keep_latest == engine_parts().keep_latest
+
+
+# --- The stored event log and the stored calls (unit U32) ---------------------------------------
+#
+# The writer thread has a connection of its own, so these tests use ``transaction=True``: rows made
+# inside a test transaction would be invisible to it.
+
+stored = pytest.mark.django_db(transaction=True)
+
+
+def stored_seqs(detection):
+    return list(
+        LiftoffWitnessEvent.objects.filter(detection=detection)
+        .order_by("seq")
+        .values_list("seq", flat=True)
+    )
+
+
+@stored
+def test_every_event_of_a_watch_is_stored_with_seq_1_to_n_and_equals_the_file(live, tmp_path):
+    path = tmp_path / "events.jsonl"
+    harness = Harness(-60, rows=looks((-5, False), (1, True), (2, True)))
+
+    result = harness.run(event_path=path)
+
+    row = harness.row()
+    assert result.outcome == "liftoff"
+    from_file = read_events(path).events
+    assert stored_seqs(row) == list(range(1, len(from_file) + 1))
+    assert stored_events(row.pk) == from_file  # the same events, field for field
+    assert row.progress["extra"]["engine"]["seq"] == len(from_file)
+
+
+@stored
+def test_a_liftoff_call_writes_one_row_with_the_wires_live_true_and_no_level(live):
+    from tests.engine.test_call_level import LIFTOFF, WireHarness
+
+    harness = WireHarness(
+        -60,
+        rows=LIFTOFF,
+        wires={"light": [(-1, False), (1, True)], "motion": [(-1, False), (1, False)]},
+    )
+
+    harness.run()
+
+    (call,) = LiftoffCall.objects.all()
+    deciding = LiftoffWitnessEvent.objects.get(
+        detection=harness.row(), kind="look", frame_at=sec(2)
+    )
+    assert (call.detection, call.decider, call.kind) == (harness.row(), "modes", "liftoff")
+    assert call.called_at == sec(2)
+    assert call.decided_at >= call.called_at
+    assert call.decided_seq == deciding.seq
+    assert (call.wire_light, call.wire_motion) == (True, False)
+    assert (call.live, call.level, call.from_record, call.event) == (True, "", False, None)
+    assert call.signals == ["look"]
+    # the progress list stays, with the same pair
+    (entry,) = harness.row().progress["extra"]["engine"]["calls"]
+    assert entry["wires"] == {"light": True, "motion": False}
+
+
+@stored
+def test_a_liftoff_with_no_wire_witness_stores_null_wires(live):
+    harness = Harness(-60, rows=looks((1, True), (2, True)))
+
+    harness.run()
+
+    (call,) = LiftoffCall.objects.all()
+    assert (call.wire_light, call.wire_motion) == (None, None)
+
+
+@stored
+def test_a_replay_from_the_stored_rows_gives_the_calls_of_the_live_run(live):
+    rows = looks(*[(s, False) for s in range(-30, 1)]) + looks((1, True), (2, True))
+    harness = Harness(-60, rows=rows)
+
+    harness.run()
+
+    row = harness.row()
+    replayed = [
+        call
+        for _, call in replay_calls(stored_events(row.pk), engine_parts().decider())
+        if call.kind in CallKind.values
+    ]
+    stored_calls = list(LiftoffCall.objects.filter(detection=row))
+    assert [(c.kind, c.at) for c in replayed] == [(c.kind, c.called_at) for c in stored_calls]
+    assert [c.kind for c in replayed] == ["liftoff"]
+    assert [c.signals for c in stored_calls] == [list(c.signals) for c in replayed]
+
+
+@stored
+def test_a_hold_call_row_points_at_its_event_and_says_it_came_from_the_record(live):
+    def spec_over(spec, now):
+        return replace(spec, status="Hold") if now >= sec(-20) else spec
+
+    harness = Harness(-60, stop_after=60, spec_over=spec_over)
+
+    harness.run()
+
+    (call,) = LiftoffCall.objects.all()
+    event = LiftoffEvent.objects.get(detection=harness.row(), kind="hold")
+    assert call.kind == "hold" and call.event == event
+    assert call.from_record is True and call.live is True and call.level == ""
+    assert call.called_at == event.first_seen_at
+    assert call.decided_seq >= 1
+
+
+@stored
+def test_a_scrub_call_row_keeps_its_level_and_a_hold_before_it_has_its_own_row(live):
+    from tests.engine.test_end_to_end import Launch, called_off, stopped
+
+    launch = Launch(-60, {"clock": [stopped(-40)], "speech": [called_off(-20)]})
+
+    launch.run()
+
+    calls = list(LiftoffCall.objects.order_by("called_at"))
+    assert [c.kind for c in calls] == ["hold", "scrub"]
+    assert calls[0].event is not None and calls[0].level == ""
+    assert (calls[1].level, calls[1].event, calls[1].live) == ("medium", None, True)
+    assert calls[1].wire_light is None and calls[1].wire_motion is None
+
+
+@stored
+def test_a_note_that_is_no_call_writes_no_row(live):
+    harness = Harness(-60, stop_after=5)
+
+    harness.run(parts=parts_with(note_tree))
+
+    assert LiftoffCall.objects.count() == 0
+
+
+@stored
+def test_the_same_call_written_twice_gives_one_row_and_a_shadow_decider_writes_live_false(live):
+    from launch_liftoff.engine.persist import WatchRow
+
+    harness = Harness(-60, stop_after=2)
+    watching = {}
+    real_checkpoint = WatchRow.checkpoint
+
+    def spy(self, *args, **kw):
+        watching["row"] = self
+        return real_checkpoint(self, *args, **kw)
+
+    WatchRow.checkpoint = spy
+    try:
+        harness.run()
+    finally:
+        WatchRow.checkpoint = real_checkpoint
+    row = watching["row"]
+    call = Call("liftoff", sec(2), ("look",))
+    wires = {"light": None, "motion": None}
+    kw = {"decided_seq": 7, "decided_at": sec(3), "wires": wires}
+
+    first = row.record_call(call, decider="modes", live=True, **kw)
+    again = row.record_call(call, decider="modes", live=True, **kw)
+    shadow = row.record_call(call, decider="shadow", live=False, **kw)
+
+    assert first.pk == again.pk and shadow.pk != first.pk
+    assert shadow.live is False
+    assert LiftoffCall.objects.count() == 2
+    assert harness.sent == []  # a call row sends no notice
+
+
+@stored
+def test_a_database_fault_of_the_event_writer_never_stops_the_watch(live, monkeypatch, caplog):
+    def broken(self, batch):
+        raise DatabaseError("the database is gone")
+
+    monkeypatch.setattr(EventStore, "__call__", broken)
+    harness = Harness(-60, rows=looks((1, True), (2, True)))
+
+    with caplog.at_level(logging.ERROR):
+        result = harness.run()
+
+    assert result.outcome == "liftoff"
+    assert [n.kind for n in harness.sent] == ["liftoff"]
+    assert LiftoffWitnessEvent.objects.count() == 0
+    assert LiftoffCall.objects.count() == 1  # the loop thread writes its rows as before
+    assert "stored event log write failed" in caplog.text
+
+
+@stored
+def test_a_blocked_event_writer_does_not_delay_the_loop_or_the_notice(live, monkeypatch):
+    release = threading.Event()
+    entered = threading.Event()
+    notice_seen_blocked = []
+
+    def blocked(self, batch):
+        entered.set()
+        release.wait(5.0)
+
+    monkeypatch.setattr(EventStore, "__call__", blocked)
+    monkeypatch.setattr(runner, "STORE_CLOSE_S", 0.05)
+    harness = Harness(-60, rows=looks((1, True), (2, True)))
+
+    def notifier(notice):
+        notice_seen_blocked.append(not release.is_set())
+        harness.sent.append(notice)
+
+    harness.deps = replace(harness.deps, notifier=notifier)
+
+    try:
+        result = harness.run()
+    finally:
+        release.set()
+
+    assert result.outcome == "liftoff"
+    assert entered.is_set()
+    assert notice_seen_blocked == [True]  # the notice went out while the writer was still blocked
+    assert LiftoffCall.objects.count() == 1
+
+
+@stored
+def test_a_restart_numbers_after_the_stored_rows_when_there_is_no_file(live):
+    first = Harness(-60, stop_after=8)
+    first.run()
+    row = first.row()
+    first_last = row.progress["extra"]["engine"]["seq"]
+    assert stored_seqs(row) == list(range(1, first_last + 1))
+    row.progress["extra"]["engine"]["seq"] = 0  # the save lagged behind the table
+    row.lease_until = None  # the first process died
+    row.save()
+
+    second = Harness(-50, stop_after=6)
+    second.run()
+
+    last = second.row().progress["extra"]["engine"]["seq"]
+    assert last > first_last
+    assert stored_seqs(second.row()) == list(range(1, last + 1))  # no gap, no repeat lost
+
+
+@stored
+def test_no_writer_thread_is_left_after_a_watch(live):
+    before = liftoff_threads()
+
+    Harness(-60, rows=looks((1, True), (2, True))).run()
+
+    assert liftoff_threads() == before
+
+
+@stored
+def test_store_events_false_starts_no_writer_and_writes_no_row(live, monkeypatch):
+    from launch_liftoff.engine.persist import WatchRow
+
+    def refuse(self):
+        raise AssertionError("no stored writer is wanted")
+
+    monkeypatch.setattr(WatchRow, "event_writer", refuse)
+    harness = Harness(-60, rows=looks((1, True), (2, True)))
+
+    result = harness.run(store_events=False)
+
+    assert result.outcome == "liftoff"
+    assert [n.kind for n in harness.sent] == ["liftoff"]
+    assert LiftoffWitnessEvent.objects.count() == 0 and LiftoffCall.objects.count() == 0
+
+
+def test_make_runner_passes_store_events_on(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(runner, "run_modes_watch", lambda *a, **kw: seen.update(kw))
+
+    runner.make_runner(store_events=False)(lambda: None, None, clock=None, sleep=None, stop=None)
+
+    assert seen["store_events"] is False

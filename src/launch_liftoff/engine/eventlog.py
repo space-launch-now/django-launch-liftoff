@@ -17,6 +17,13 @@ The runner starts the writer with ``start()`` (or ``with``), calls ``put(event)`
 it takes off the intake, and calls ``close()`` when the watch ends. ``close`` writes what the
 queue still holds, within ``timeout`` seconds.
 
+The stored writer
+-----------------
+``StoredEventWriter`` has the same shape and puts the events in the database instead (U32). It
+takes the function that stores one batch from the host side (``persist.EventStore``), so this
+file still imports no Django. A batch holds up to 100 events or what arrived in 2 s. A database
+fault is logged by its class, counted in ``lost`` and never reaches the loop thread.
+
 The reader
 ----------
 ``read_events`` returns the events sorted by ``seq`` (the order of the live run: the intake takes
@@ -30,10 +37,12 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO
+from typing import IO, Self
 
 from launch_liftoff.engine.actions import Call
 from launch_liftoff.engine.decider import Decider
@@ -45,6 +54,8 @@ __all__ = [
     "EngineParts",
     "EventLogError",
     "EventWriter",
+    "STORE_THREAD_NAME",
+    "StoredEventWriter",
     "ReadResult",
     "no_calls",
     "read_events",
@@ -56,6 +67,8 @@ logger = logging.getLogger(__name__)
 # Log the first drop and then every this many, so a blocked file cannot flood the log.
 _LOG_EVERY = 1000
 _POLL_S = 0.05
+_RETRY_S = 0.05  # the wait between two tries of one batch
+STORE_THREAD_NAME = "liftoff-eventstore"  # the one database thread besides the loop thread
 
 
 @dataclass(frozen=True)
@@ -93,27 +106,31 @@ def _open_append(path: Path) -> IO[str]:
     return stream
 
 
-class EventWriter:
-    """Append events to ``path`` as JSON lines, from a thread of its own.
+class _BatchWriter(ABC):
+    """The shared part of the writers: a bounded queue and a thread of its own.
 
-    ``max_queue`` is how many events may wait; a full queue drops the new event. ``batch_max``
-    is how many events one write holds. ``opener`` gives the file (a text stream with ``write``,
-    ``flush`` and ``close``); tests replace it.
+    A subclass gives ``_deliver(batch)`` (raise when the batch is not stored), ``_reset()`` (drop
+    what a failed delivery left open) and ``_finish()`` (run on the writer thread when it ends).
+    ``linger_s`` is how long the thread waits to fill a batch after its first event; with 0 it
+    takes only what is queued now. ``attempts`` is how many times one batch is tried.
     """
+
+    _label = "event log"
+    _thread_name = "liftoff-eventlog"
 
     def __init__(
         self,
-        path: str | Path,
         *,
-        max_queue: int = 10_000,
-        batch_max: int = 256,
-        opener: Callable[[], IO[str]] | None = None,
+        max_queue: int,
+        batch_max: int,
+        linger_s: float = 0.0,
+        attempts: int = 1,
     ) -> None:
-        if max_queue < 1 or batch_max < 1:
-            raise ValueError("max_queue and batch_max must be 1 or more")
-        self._path = Path(path)
-        self._open = opener or (lambda: _open_append(self._path))
+        if max_queue < 1 or batch_max < 1 or attempts < 1:
+            raise ValueError("max_queue, batch_max and attempts must be 1 or more")
         self._batch_max = batch_max
+        self._linger_s = linger_s
+        self._attempts = attempts
         self._queue: queue.Queue[Event] = queue.Queue(maxsize=max_queue)
         self._stop = threading.Event()
         self._counts_lock = threading.Lock()
@@ -144,10 +161,10 @@ class EventWriter:
 
     # -- the loop thread's side -------------------------------------------------------------
 
-    def start(self) -> EventWriter:
+    def start(self) -> Self:
         if self._thread is not None:
             raise RuntimeError("the writer is already started")
-        self._thread = threading.Thread(target=self._run, name="liftoff-eventlog", daemon=True)
+        self._thread = threading.Thread(target=self._run, name=self._thread_name, daemon=True)
         self._thread.start()
         return self
 
@@ -166,7 +183,7 @@ class EventWriter:
     def close(self, timeout: float = 5.0) -> bool:
         """Stop the writer after it writes what is queued. True when it finished in time.
 
-        On False the file is blocked: the thread is a daemon and does not hold the process, and
+        On False the sink is blocked: the thread is a daemon and does not hold the process, and
         the events still queued are counted in ``lost``.
         """
         self._stop.set()
@@ -177,11 +194,11 @@ class EventWriter:
         if thread.is_alive():
             with self._counts_lock:
                 self._lost += self._queue.qsize()
-            logger.warning("event file writer did not finish in %.1fs: %s", timeout, self._path)
+            logger.warning("%s writer did not finish in %.1fs", self._label, timeout)
             return False
         return True
 
-    def __enter__(self) -> EventWriter:
+    def __enter__(self) -> Self:
         return self.start() if self._thread is None else self
 
     def __exit__(self, *exc_info: object) -> None:
@@ -196,8 +213,9 @@ class EventWriter:
         if total == 1 or total % _LOG_EVERY == 0:
             # Never log the value of a pulse.
             logger.warning(
-                "event dropped, the event file is slow or closed: seq=%s witness=%s kind=%s "
+                "event dropped, the %s writer is slow or closed: seq=%s witness=%s kind=%s "
                 "dropped=%d",
+                self._label,
                 event.seq,
                 event.pulse.witness,
                 event.pulse.kind,
@@ -205,16 +223,15 @@ class EventWriter:
             )
 
     def _run(self) -> None:
-        stream: IO[str] | None = None
         try:
             while True:
                 batch = self._next_batch()
                 if batch is None:
                     break
                 if batch:
-                    stream = self._write(stream, batch)
+                    self._write(batch)
         finally:
-            self._shut(stream)
+            self._finish()
 
     def _next_batch(self) -> list[Event] | None:
         """Up to ``batch_max`` events; [] after a quiet poll; None when stopped and drained."""
@@ -222,38 +239,147 @@ class EventWriter:
             batch = [self._queue.get(timeout=_POLL_S)]
         except queue.Empty:
             return None if self._stop.is_set() else []
+        deadline = time.monotonic() + self._linger_s
         while len(batch) < self._batch_max:
             try:
                 batch.append(self._queue.get_nowait())
+                continue
             except queue.Empty:
+                pass
+            wait = deadline - time.monotonic()
+            if wait <= 0 or self._stop.is_set():
                 break
+            try:
+                batch.append(self._queue.get(timeout=min(wait, _POLL_S)))
+            except queue.Empty:
+                pass
         return batch
 
-    def _write(self, stream: IO[str] | None, batch: list[Event]) -> IO[str] | None:
-        try:
-            if stream is None:
-                stream = self._open()
-            stream.write("".join(to_json(event) + "\n" for event in batch))
-            stream.flush()
-        except (OSError, ValueError) as exc:
+    def _write(self, batch: list[Event]) -> None:
+        for attempt in range(1, self._attempts + 1):
+            try:
+                self._deliver(batch)
+            except Exception as exc:  # the thread must outlive any sink fault
+                self._reset()
+                if attempt < self._attempts:
+                    self._stop.wait(_RETRY_S)
+                    continue
+                with self._counts_lock:
+                    self._lost += len(batch)
+                logger.error(
+                    "%s write failed, %d events lost: %s",
+                    self._label,
+                    len(batch),
+                    type(exc).__name__,
+                )
+                return
             with self._counts_lock:
-                self._lost += len(batch)
-            logger.error(
-                "event file write failed, %d events lost: %s", len(batch), type(exc).__name__
-            )
-            self._shut(stream)
-            return None  # the next batch opens the file again
-        with self._counts_lock:
-            self._written += len(batch)
-        return stream
+                self._written += len(batch)
+            return
 
-    @staticmethod
-    def _shut(stream: IO[str] | None) -> None:
+    @abstractmethod
+    def _deliver(self, batch: list[Event]) -> None:
+        """Store the batch or raise."""
+
+    @abstractmethod
+    def _reset(self) -> None:
+        """Called after a failed delivery; the next one starts clean."""
+
+    @abstractmethod
+    def _finish(self) -> None:
+        """Called on the writer thread when it ends."""
+
+
+class EventWriter(_BatchWriter):
+    """Append events to ``path`` as JSON lines, from a thread of its own.
+
+    ``max_queue`` is how many events may wait; a full queue drops the new event. ``batch_max``
+    is how many events one write holds. ``opener`` gives the file (a text stream with ``write``,
+    ``flush`` and ``close``); tests replace it.
+    """
+
+    _label = "event file"
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        max_queue: int = 10_000,
+        batch_max: int = 256,
+        opener: Callable[[], IO[str]] | None = None,
+    ) -> None:
+        super().__init__(max_queue=max_queue, batch_max=batch_max)
+        self._path = Path(path)
+        self._open = opener or (lambda: _open_append(self._path))
+        self._stream: IO[str] | None = None
+
+    def _deliver(self, batch: list[Event]) -> None:
+        if self._stream is None:
+            self._stream = self._open()
+        self._stream.write("".join(to_json(event) + "\n" for event in batch))
+        self._stream.flush()
+
+    def _reset(self) -> None:
+        self._shut()  # the next batch opens the file again
+
+    def _finish(self) -> None:
+        self._shut()
+
+    def _shut(self) -> None:
+        stream, self._stream = self._stream, None
         if stream is not None:
             try:
                 stream.close()
             except (OSError, ValueError):
                 pass
+
+
+class StoredEventWriter(_BatchWriter):
+    """Store events in the database, from a thread of its own (U32, guess G23).
+
+    ``store(batch)`` writes one batch (the host gives it: ``persist.EventStore``). ``on_end``
+    runs on the writer thread when it ends; it closes the thread's database connection. A batch
+    holds up to ``batch_max`` events, or what arrived in ``linger_s`` seconds. A failed batch is
+    tried ``attempts`` times, then counted in ``lost``; the thread goes on and the loop never
+    sees the fault. The thread is the only one besides the loop thread that uses the database.
+    """
+
+    _label = "stored event log"
+    _thread_name = STORE_THREAD_NAME
+
+    def __init__(
+        self,
+        store: Callable[[list[Event]], None],
+        *,
+        on_end: Callable[[], None] | None = None,
+        max_queue: int = 10_000,
+        batch_max: int = 100,
+        linger_s: float = 2.0,
+        attempts: int = 3,
+    ) -> None:
+        super().__init__(
+            max_queue=max_queue, batch_max=batch_max, linger_s=linger_s, attempts=attempts
+        )
+        self._store = store
+        self._on_end = on_end
+
+    def _deliver(self, batch: list[Event]) -> None:
+        self._store(batch)
+
+    def _reset(self) -> None:
+        self._end_connection()
+
+    def _finish(self) -> None:
+        self._end_connection()
+
+    def _end_connection(self) -> None:
+        if self._on_end is not None:
+            try:
+                self._on_end()
+            except Exception as exc:
+                logger.warning(
+                    "stored event log could not close its connection: %s", type(exc).__name__
+                )
 
 
 # -- the reader -----------------------------------------------------------------------------

@@ -621,6 +621,10 @@ class Command(BaseCommand):
                     sleep=clock.sleep,
                     witnesses=_replay_witnesses(settle, clock, backend),
                     event_path=events_path,
+                    # The detection row is not committed until the block ends, so the stored event
+                    # writer (another thread, another connection) could not see it, with or without
+                    # --keep. The event file is the record of a replay.
+                    store_events=False,
                 )
                 row = (
                     LiftoffDetection.objects.filter(launch_key=spec.key)
