@@ -1,0 +1,564 @@
+"""The COUNTDOWN decision tree (build unit U15), run through a real decider and the real table."""
+
+import ast
+import inspect
+from datetime import timedelta
+from itertools import permutations
+from pathlib import Path
+
+import pytest
+
+from launch_liftoff.engine.actions import Call, EnterMode
+from launch_liftoff.engine.decider import Decider, ModeState
+from launch_liftoff.engine.modes import (
+    COUNTDOWN,
+    DEFAULT_ROWS,
+    LIFTOFF_CONFIRMED,
+    PRE_LAUNCH,
+    ModeError,
+)
+from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.pulses import Pulse, Sequencer
+from launch_liftoff.engine.table import ModeTable, TreeRegistry
+from launch_liftoff.engine.trees import countdown, prelaunch
+from launch_liftoff.engine.trees.countdown import (
+    CALL_LIFTOFF,
+    CALL_OUT_OF_SPAN,
+    KEEP_LATEST_KINDS,
+    TREE_NAME,
+    countdown_tree,
+    register,
+)
+from tests.engine.builders import look, pulse
+from tests.helpers import NET, at
+
+OPEN = ("test", "open")  # a stand-in for the heard countdown (unit U21) that opens COUNTDOWN
+
+
+def baseline(sec=-300, net=NET) -> Pulse:
+    return pulse(
+        "record", "record.baseline", {"status": "Go", "net": net.isoformat(), "open": True}, at(sec)
+    )
+
+
+def net_move(sec, delta_s, old=NET) -> Pulse:
+    new = old + timedelta(seconds=delta_s)
+    value = {"old": old.isoformat(), "new": new.isoformat(), "delta_s": float(delta_s)}
+    return pulse("record", "record.net", value, at(sec))
+
+
+def tick(sec) -> Pulse:
+    return pulse("tick", "tick", {"second": int(sec)}, at(sec))
+
+
+def open_countdown(sec) -> Pulse:
+    return pulse(*OPEN, {}, at(sec))
+
+
+def speech_lifted_off(sec) -> Pulse:
+    return pulse("speech", "read", {"lifted_off": True, "quote": "and liftoff"}, at(sec))
+
+
+def pre_launch_stub(window, mode, params):
+    """Opens COUNTDOWN when the newest event is the heard countdown; nothing else."""
+    if window and (window[-1].pulse.witness, window[-1].pulse.kind) == OPEN:
+        return [EnterMode(COUNTDOWN)]
+    return []
+
+
+def make_decider(start=COUNTDOWN, params=None, pre_launch=pre_launch_stub) -> Decider:
+    trees = TreeRegistry()
+    register(trees)
+    trees.register("pre_launch", pre_launch)
+    trees.register("hold", lambda window, mode, params: [])
+    table = ModeTable(DEFAULT_ROWS, trees, start=start)
+    return Decider(table, trees, params or EngineParams(), keep_latest=KEEP_LATEST_KINDS)
+
+
+def feed_all(decider, pulses, first_seq=1):
+    """Feed the pulses in the given order; return every action returned."""
+    sequencer = Sequencer()
+    for _ in range(first_seq - 1):
+        sequencer.next()
+    out = []
+    for p in pulses:
+        out.extend(decider.feed(sequencer.stamp(p)))
+    return out
+
+
+def liftoff_calls(decider):
+    return [c for c in decider.calls if c.kind == CALL_LIFTOFF]
+
+
+def notes(decider):
+    return [c for c in decider.calls if c.kind == CALL_OUT_OF_SPAN]
+
+
+# --- the liftoff rule (P4, P6) ------------------------------------------------------------
+
+
+def test_yes_yes_gives_one_call_at_the_second_frame_time():
+    decider = make_decider()
+    out = feed_all(decider, [baseline(), look(10, True), look(11, True)])
+    assert [type(a) for a in out] == [Call, EnterMode]
+    call, move = out
+    assert call.kind == CALL_LIFTOFF
+    assert call.at == at(11)
+    assert call.signals == ("look",)
+    assert call.from_record is False
+    assert move == EnterMode(LIFTOFF_CONFIRMED)
+    assert decider.mode == LIFTOFF_CONFIRMED
+    assert decider.calls == (call,)
+
+
+def test_the_call_has_no_level():
+    decider = make_decider()
+    feed_all(decider, [baseline(), look(10, True), look(11, True)])
+    (call,) = decider.calls
+    assert "level" not in call.detail
+    assert "confidence" not in call.detail
+
+
+def test_a_single_yes_never_decides():
+    decider = make_decider()
+    out = feed_all(decider, [baseline(), look(10, True), tick(11), tick(12)])
+    assert out == []
+    assert decider.mode == COUNTDOWN
+    assert decider.calls == ()
+
+
+def test_yes_no_yes_gives_none():
+    decider = make_decider()
+    feed_all(decider, [baseline(), look(10, True), look(11, False), look(12, True)])
+    assert decider.calls == ()
+    assert decider.mode == COUNTDOWN
+
+
+def test_an_unreadable_look_between_two_yes_breaks_the_pair():
+    decider = make_decider()
+    feed_all(decider, [baseline(), look(10, True), look(11, None), look(12, True)])
+    assert decider.calls == ()
+
+
+def test_a_run_of_no_then_two_yes_gives_a_call():
+    decider = make_decider()
+    feed_all(decider, [baseline(), look(8, False), look(9, False), look(10, True), look(11, True)])
+    (call,) = decider.calls
+    assert call.at == at(11)
+
+
+def test_a_swapped_arrival_gives_the_same_call():
+    expected = None
+    for order in permutations([look(10, True), look(11, True)]):
+        decider = make_decider()
+        feed_all(decider, [baseline(), *order])
+        assert decider.mode == LIFTOFF_CONFIRMED
+        (call,) = decider.calls
+        expected = expected or call
+        assert call == expected
+    assert expected.at == at(11)
+
+
+def test_a_swapped_arrival_with_a_no_between_gives_none_in_every_order():
+    for order in permutations([look(10, True), look(11, False), look(12, True)]):
+        decider = make_decider()
+        feed_all(decider, [baseline(), *order])
+        assert decider.calls == ()
+
+
+def test_the_gap_limit_is_one_and_a_half_look_steps():
+    inside = make_decider()
+    feed_all(inside, [baseline(), look(10, True), look(11.5, True)])
+    assert [c.at for c in inside.calls] == [at(11.5)]
+    outside = make_decider()
+    feed_all(outside, [baseline(), look(10, True), look(11.6, True)])
+    assert outside.calls == ()
+
+
+def test_the_gap_limit_follows_the_look_step_in_the_params():
+    decider = make_decider(params=EngineParams(look_every_s=2.0))
+    feed_all(decider, [baseline(), look(10, True), look(12.9, True)])
+    assert [c.at for c in decider.calls] == [at(12.9)]
+
+
+def test_two_looks_at_the_same_frame_time_are_not_a_pair():
+    decider = make_decider()
+    feed_all(decider, [baseline(), look(10, True), look(10, True)])
+    assert decider.calls == ()
+
+
+def test_the_call_comes_once_when_more_yes_follow_in_other_orders():
+    decider = make_decider()
+    feed_all(decider, [baseline(), look(10, True), look(11, True), look(12, True), tick(13)])
+    assert len(liftoff_calls(decider)) == 1
+
+
+def test_a_late_event_cannot_bring_a_second_call():
+    # The first pair is 11 s; a late yes at 9 s then gives the pair (9, 10): another time. The
+    # mode change in the same return stops the decider, so no second call comes.
+    decider = make_decider()
+    feed_all(decider, [baseline(), look(10, True), look(11, True), look(9, True)])
+    assert [c.at for c in decider.calls] == [at(11)]
+
+
+def test_look_error_pulses_are_not_looks():
+    decider = make_decider()
+    err = pulse("look", "look_error", {"error": "VisionError", "message": "x"}, at(10.5))
+    feed_all(decider, [baseline(), look(10, True), err, look(11, True)])
+    assert [c.at for c in decider.calls] == [at(11)]
+
+
+# --- the span (D28) -------------------------------------------------------------------------
+
+
+def test_two_yes_before_the_span_give_no_call_and_one_note():
+    decider = make_decider()
+    out = feed_all(decider, [baseline(-400), look(-200, True), look(-199, True)])
+    assert decider.mode == COUNTDOWN
+    assert liftoff_calls(decider) == []
+    (note,) = notes(decider)
+    assert [a for a in out if isinstance(a, EnterMode)] == []
+    assert note.at == at(-199)
+    assert note.detail["seconds_from_net"] == -199.0
+    assert note.signals == ("look",)
+
+
+def test_the_note_comes_once_when_more_events_follow():
+    decider = make_decider()
+    feed_all(
+        decider,
+        [
+            baseline(-400),
+            look(-200, True),
+            look(-199, True),
+            tick(-198),
+            tick(-197),
+            look(-196, False),
+        ],
+    )
+    assert len(notes(decider)) == 1
+
+
+def test_one_yes_sixty_seconds_before_the_net_gives_none():
+    decider = make_decider()
+    feed_all(decider, [baseline(), look(-60, True), tick(-59), look(-59, False)])
+    assert decider.calls == ()
+    assert decider.mode == COUNTDOWN
+
+
+def test_two_yes_sixty_seconds_before_the_net_are_inside_the_span():
+    decider = make_decider()
+    feed_all(decider, [baseline(), look(-60, True), look(-59, True)])
+    assert [c.at for c in liftoff_calls(decider)] == [at(-59)]
+
+
+@pytest.mark.parametrize(
+    ("second_yes", "is_call"),
+    [(-121.0, False), (-120.5, False), (-120.0, True), (0.0, True), (119.0, True), (120.0, True)],
+)
+def test_the_span_edges_are_inclusive(second_yes, is_call):
+    decider = make_decider()
+    feed_all(decider, [baseline(-400), look(second_yes - 1, True), look(second_yes, True)])
+    assert bool(liftoff_calls(decider)) is is_call
+    assert bool(notes(decider)) is (not is_call)
+
+
+def test_a_pair_after_the_span_gives_a_note_and_then_the_two_minute_exit():
+    decider = make_decider()
+    feed_all(decider, [baseline(), look(131, True), look(132, True)])
+    assert decider.mode == COUNTDOWN  # no tick yet: the tree has no clock of its own
+    assert liftoff_calls(decider) == []
+    assert [n.at for n in notes(decider)] == [at(132)]
+    out = feed_all(decider, [tick(133)], first_seq=4)
+    assert out == [EnterMode(PRE_LAUNCH)]
+
+
+def test_the_span_follows_a_moved_net():
+    # The NET moves +20 s; the span then ends at 140 s, so a pair at 139/140 counts.
+    decider = make_decider()
+    feed_all(decider, [baseline(), net_move(0, 20), look(139, True), look(140, True)])
+    assert [c.at for c in liftoff_calls(decider)] == [at(140)]
+
+
+def test_the_span_moved_net_is_the_latest_record_pulse_in_frame_order():
+    # The late arrival of an older record pulse does not change the latest NET.
+    decider = make_decider()
+    feed_all(
+        decider,
+        [baseline(-300), net_move(-100, 20), net_move(-110, -20), look(139, True), look(140, True)],
+    )
+    assert [c.at for c in liftoff_calls(decider)] == [at(140)]
+
+
+def test_without_a_record_pulse_no_pair_is_judged():
+    decider = make_decider()
+    out = feed_all(decider, [look(10, True), look(11, True)])
+    assert out == []
+    assert decider.mode == COUNTDOWN
+
+
+# --- exits to PRE_LAUNCH (P15, D17, P16, P17) -----------------------------------------------
+
+
+# "Now" in the next tests is NET (a tick at 0), so the size of the move and the distance of the
+# new NET from now are the same number: +45 s gives PRE_LAUNCH, +20 s keeps COUNTDOWN.
+
+
+def test_a_net_move_of_plus_45_seconds_gives_pre_launch():
+    decider = make_decider()
+    out = feed_all(decider, [baseline(), net_move(-1, 45), tick(0)])
+    assert out == [EnterMode(PRE_LAUNCH)]
+    assert decider.mode == PRE_LAUNCH
+
+
+def test_a_net_move_of_plus_20_seconds_keeps_countdown():
+    decider = make_decider()
+    out = feed_all(decider, [baseline(), net_move(-1, 20), tick(0)])
+    assert out == []
+    assert decider.mode == COUNTDOWN
+
+
+def test_a_net_move_of_exactly_30_seconds_ahead_keeps_countdown():
+    decider = make_decider()
+    feed_all(decider, [baseline(), net_move(-1, 30), tick(0)])
+    assert decider.mode == COUNTDOWN
+
+
+def test_a_net_move_with_no_tick_gives_no_exit():
+    decider = make_decider()
+    feed_all(decider, [baseline(), net_move(-1, 45)])
+    assert decider.mode == COUNTDOWN
+
+
+def test_a_net_moved_into_the_past_is_left_to_the_two_minute_rule():
+    decider = make_decider()
+    feed_all(decider, [baseline(), net_move(-1, -45), tick(0)])
+    assert decider.mode == COUNTDOWN
+    feed_all(decider, [tick(74)], first_seq=10)
+    assert decider.mode == COUNTDOWN
+    feed_all(decider, [tick(75)], first_seq=11)  # NET - 45 s + 120 s
+    assert decider.mode == PRE_LAUNCH
+
+
+def test_an_unreadable_record_value_gives_no_net_and_no_error():
+    decider = make_decider()
+    bad = pulse("record", "record.net", {"new": "not a time", "delta_s": 99.0}, at(-1))
+    out = feed_all(decider, [baseline(), bad, tick(0), look(1, True), look(2, True)])
+    assert out == []
+    assert decider.mode == COUNTDOWN
+
+
+def test_a_net_move_before_the_entry_does_not_close_countdown():
+    # P15: a NET that was already far away when a heard countdown opened COUNTDOWN.
+    decider = make_decider(start=PRE_LAUNCH)
+    feed_all(decider, [baseline(-300), net_move(-200, 600), open_countdown(-100), tick(-99)])
+    assert decider.mode == COUNTDOWN
+
+
+def test_a_net_move_in_the_entry_instant_does_not_close_countdown():
+    decider = make_decider(start=PRE_LAUNCH)
+    feed_all(decider, [baseline(-300), net_move(-100, 45), open_countdown(-100), tick(-99)])
+    assert decider.mode == COUNTDOWN
+
+
+def test_a_net_move_after_the_entry_closes_a_heard_countdown():
+    decider = make_decider(start=PRE_LAUNCH)
+    feed_all(decider, [baseline(-300), open_countdown(-100), net_move(-90, 45), tick(-90)])
+    assert decider.mode == PRE_LAUNCH
+
+
+def test_two_minutes_after_the_net_with_no_wire_closes_countdown():
+    decider = make_decider()
+    out = feed_all(decider, [baseline(), tick(119), tick(120)])
+    assert out == [EnterMode(PRE_LAUNCH)]
+    assert decider.mode == PRE_LAUNCH
+
+
+def test_one_second_before_the_two_minutes_countdown_stays():
+    decider = make_decider()
+    feed_all(decider, [baseline(), tick(119)])
+    assert decider.mode == COUNTDOWN
+
+
+def test_the_two_minutes_follow_a_moved_net():
+    decider = make_decider()
+    feed_all(decider, [baseline(), net_move(0, 20), tick(139)])
+    assert decider.mode == COUNTDOWN
+    feed_all(decider, [tick(140)], first_seq=10)
+    assert decider.mode == PRE_LAUNCH
+
+
+def test_a_countdown_opened_at_net_plus_3_minutes_stays_two_minutes_from_its_entry():
+    decider = make_decider(start=PRE_LAUNCH)
+    feed_all(decider, [baseline(-300), open_countdown(180)])
+    assert decider.mode == COUNTDOWN
+    feed_all(decider, [tick(200), tick(299)], first_seq=3)
+    assert decider.mode == COUNTDOWN
+    out = feed_all(decider, [tick(300)], first_seq=5)
+    assert out == [EnterMode(PRE_LAUNCH)]
+
+
+def test_a_countdown_opened_before_two_minutes_after_the_net_counts_from_the_net():
+    decider = make_decider(start=PRE_LAUNCH)
+    feed_all(decider, [baseline(-300), open_countdown(60), tick(119)])
+    assert decider.mode == COUNTDOWN
+    feed_all(decider, [tick(120)], first_seq=4)
+    assert decider.mode == PRE_LAUNCH
+
+
+def test_a_pair_after_the_span_in_a_late_countdown_gives_a_note_and_stays():
+    decider = make_decider(start=PRE_LAUNCH)
+    feed_all(decider, [baseline(-300), open_countdown(180), look(200, True), look(201, True)])
+    assert decider.mode == COUNTDOWN
+    (note,) = notes(decider)
+    assert note.at == at(201)
+    assert note.detail["seconds_from_net"] == 201.0
+    assert liftoff_calls(decider) == []
+
+
+# --- speech takes no part (P5) --------------------------------------------------------------
+
+
+def test_a_speech_pulse_that_says_lifted_off_changes_nothing():
+    decider = make_decider()
+    out = feed_all(decider, [baseline(), speech_lifted_off(5), tick(6)])
+    assert out == []
+    assert decider.mode == COUNTDOWN
+    assert decider.calls == ()
+
+
+def test_speech_does_not_complete_a_single_yes():
+    decider = make_decider()
+    feed_all(decider, [baseline(), look(10, True), speech_lifted_off(11)])
+    assert decider.calls == ()
+
+
+def test_speech_inside_a_pair_changes_nothing():
+    plain = make_decider()
+    feed_all(plain, [baseline(), look(10, True), look(11, True)])
+    noisy = make_decider()
+    feed_all(noisy, [baseline(), look(10, True), speech_lifted_off(10.5), look(11, True)])
+    assert noisy.calls == plain.calls
+
+
+# --- the function itself --------------------------------------------------------------------
+
+
+def test_an_empty_window_gives_nothing():
+    assert list(countdown_tree((), ModeState(COUNTDOWN), EngineParams())) == []
+
+
+def test_the_same_window_gives_the_same_actions():
+    decider = make_decider()
+    feed_all(decider, [baseline(-400), look(-200, True), look(-199, True)])
+    window = decider.window
+    first = list(countdown_tree(window, ModeState(COUNTDOWN), EngineParams()))
+    second = list(countdown_tree(window, ModeState(COUNTDOWN), EngineParams()))
+    assert first == second
+    assert decider.window == window
+
+
+# --- registration and purity ----------------------------------------------------------------
+
+
+def test_the_tree_registers_under_the_name_of_the_mode_table():
+    row = next(r for r in DEFAULT_ROWS if r.name == COUNTDOWN)
+    assert TREE_NAME == row.tree == "countdown"
+    trees = TreeRegistry()
+    register(trees)
+    assert TREE_NAME in trees
+    assert trees.get(TREE_NAME) is countdown_tree
+
+
+def test_registering_twice_is_an_error():
+    trees = TreeRegistry()
+    register(trees)
+    with pytest.raises(ModeError):
+        register(trees)
+
+
+def test_the_kinds_to_keep_are_the_record_kinds_that_carry_a_net():
+    assert set(KEEP_LATEST_KINDS) == {"record.baseline", "record.net"}
+
+
+def test_the_module_imports_no_django_thread_or_clock():
+    tree = ast.parse(inspect.getsource(countdown))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert not imported & {"django", "threading", "time", "sqlite3", "logging", "random"}
+
+
+def test_the_tree_package_init_is_empty():
+    from launch_liftoff.engine import trees  # noqa: PLC0415
+
+    assert Path(trees.__file__).stat().st_size == 0
+
+
+# --- with the real PRE_LAUNCH tree (unit U16) ------------------------------------------------
+
+
+def make_real_decider() -> Decider:
+    trees = TreeRegistry()
+    register(trees)
+    prelaunch.register(trees)
+    trees.register("hold", lambda window, mode, params: [])
+    table = ModeTable(DEFAULT_ROWS, trees)
+    return Decider(table, trees, EngineParams(), keep_latest=KEEP_LATEST_KINDS)
+
+
+def run(decider, pulses):
+    """Feed the pulses; return the mode after each one."""
+    sequencer = Sequencer()
+    modes = []
+    for p in pulses:
+        decider.feed(sequencer.stamp(p))
+        modes.append(decider.mode)
+    return modes
+
+
+def ticks(first, last):
+    return [tick(sec) for sec in range(first, last + 1)]
+
+
+def test_a_move_that_leaves_the_new_net_10_s_ahead_stays_in_countdown_and_calls_liftoff():
+    decider = make_real_decider()
+    modes = run(decider, [baseline(-300), *ticks(-31, 60), net_move(60, 70), tick(61)])
+    assert modes[-1] == COUNTDOWN  # no TreeError, no loop
+    run_more = feed_all(decider, [tick(79), look(80, True), look(81, True)], first_seq=1000)
+    assert [type(a) for a in run_more] == [Call, EnterMode]
+    (call,) = decider.calls
+    assert call.at == at(81)
+    assert call.detail["seconds_from_net"] == 11.0  # against the new NET, at 70 s
+
+
+def test_a_move_that_leaves_the_new_net_45_s_ahead_gives_pre_launch_and_reopens_at_minus_30():
+    decider = make_real_decider()
+    pulses = [baseline(-300), *ticks(-31, 60), net_move(60, 105), *ticks(61, 80)]
+    modes = run(decider, pulses)
+    moved = 1 + len(range(-31, 61))  # index of the move pulse: now 60 s, new NET 105 s
+    after = {sec: modes[moved + 1 + sec - 61] for sec in range(61, 81)}
+    assert modes[moved - 1] == COUNTDOWN
+    assert modes[moved] == PRE_LAUNCH  # 45 s ahead
+    assert after[74] == PRE_LAUNCH  # 31 s ahead
+    assert after[75] == COUNTDOWN  # 30 s ahead: new NET - 30 s
+    assert modes[-1] == COUNTDOWN
+
+
+def test_a_move_that_leaves_the_new_net_20_s_ahead_keeps_countdown():
+    decider = make_real_decider()
+    modes = run(decider, [baseline(-300), *ticks(-31, 60), net_move(60, 80), tick(61)])
+    assert modes[-1] == COUNTDOWN
+
+
+def test_ticks_from_31_s_before_to_180_s_after_the_net_never_loop_and_end_in_pre_launch():
+    decider = make_real_decider()
+    modes = run(decider, [baseline(-300), *ticks(-31, 180)])
+    assert modes[1] == PRE_LAUNCH  # NET - 31 s
+    assert modes[2] == COUNTDOWN  # NET - 30 s
+    assert modes.count(COUNTDOWN) == 150  # NET - 30 s to NET + 119 s
+    assert modes[-1] == PRE_LAUNCH
+    assert decider.calls == ()
