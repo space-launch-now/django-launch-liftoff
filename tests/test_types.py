@@ -123,6 +123,12 @@ def test_frames_and_notification_are_plain_data():
     assert note.detail == "T-00:03:12"
 
 
+def test_launch_spec_status_is_optional():
+    args = {"key": "k", "name": "n", "net": T0, "window_start": T0, "window_end": T0, "open": True}
+    assert types.LaunchSpec(**args).status is None  # old callers build without it
+    assert types.LaunchSpec(**args, status="Go for Launch").status == "Go for Launch"
+
+
 def test_live_check_defaults_to_live():
     assert LiveCheck(live=True).status == "live"
     with pytest.raises(AttributeError):

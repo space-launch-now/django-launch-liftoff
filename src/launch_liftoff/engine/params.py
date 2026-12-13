@@ -1,0 +1,50 @@
+"""The numbers of the liftoff detector design.
+
+Every default carries its design tag (decisions D, proposals P of "Liftoff detector: modes,
+pulses and deciders"). Nothing here reads Django or a clock.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, fields
+from numbers import Real
+
+__all__ = ["EngineParams"]
+
+
+@dataclass(frozen=True)
+class EngineParams:
+    """Each number of the design. Seconds unless the name says otherwise."""
+
+    # D13: PRE_LAUNCH to COUNTDOWN when the NET is this far away or less.
+    countdown_opens_s: float = 30.0
+    # D17: COUNTDOWN to PRE_LAUNCH when Launch Library moves the NET more than this far away.
+    net_move_exit_s: float = 30.0
+    # D28: a climb counts from 2 minutes before the NET to 2 minutes after it.
+    climb_before_s: float = 120.0
+    climb_after_s: float = 120.0
+    # D23: a watch starts when the NET is less than 5 minutes away.
+    watch_start_before_s: float = 300.0
+    # P18: a clock must stand still this long before the clock witness pulses "stopped".
+    clock_still_s: float = 3.0
+    # P2: one look each second, over four frames that are 1 s apart.
+    look_every_s: float = 1.0
+    look_frames: int = 4
+    look_frame_step_s: float = 1.0
+    # D18: the speech read covers the last minute.
+    speech_window_s: float = 60.0
+    # The next three are guess G5 of the build plan,
+    # `ops/plans/2026-12-12-liftoff-detector-build.md` in SpaceLaunchNow-Contracts, section 9;
+    # not a decision of the design.
+    clock_read_every_s: float = 2.0
+    text_read_every_s: float = 5.0
+    max_looks_in_flight: int = 4
+
+    def __post_init__(self) -> None:
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if f.type in ("int", int):
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    raise ValueError(f"{f.name} must be a positive int, got {value!r}")
+            elif isinstance(value, bool) or not isinstance(value, Real) or not value > 0:
+                raise ValueError(f"{f.name} must be a positive number, got {value!r}")
