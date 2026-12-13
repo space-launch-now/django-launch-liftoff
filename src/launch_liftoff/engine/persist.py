@@ -56,7 +56,8 @@ ENGINE_NAME = MODES
 # The signal a hold carries when only the launch record gave it (P28). The tree names it
 # ``record``; the notice says what it means.
 FROM_THE_RECORD = "from the record"
-SCRUB_LEVELS = ("medium", "high")  # the levels of a scrub call (D18); the row keeps it as confidence
+# The levels of a scrub call (D18). The row keeps the level as its confidence.
+SCRUB_LEVELS = ("medium", "high")
 
 
 @dataclass(frozen=True)

@@ -430,10 +430,11 @@ def test_a_hold_status_moves_to_hold_and_a_moved_net_ends_the_watch(live, caplog
     row = harness.row()
     assert result.outcome == "net_moved"
     assert (row.state, row.outcome) == ("done", "net_moved")
-    assert harness.sent == []  # net_moved sends no notice
+    # net_moved sends no notice; the hold itself sent one (unit U20), from the record
+    assert [(n.kind, tuple(n.signals)) for n in harness.sent] == [("hold", ("from the record",))]
     assert "call hold" in caplog.text
     assert "mode HOLD" in caplog.text
-    assert harness.instances[0].stopped  # the look witness stopped when the hold began
+    assert harness.instances[0].stopped  # the fast look stopped when the hold began
     assert row.progress["extra"]["engine"]["mode"] == "ENDED"
 
 
@@ -442,11 +443,7 @@ def test_a_hold_status_moves_to_hold_and_a_moved_net_ends_the_watch(live, caplog
 
 def note_tree(window, mode, params):
     at = window[-1].pulse.frame_at
-    return [
-        Call("hold", at, ("clock",)),
-        Call("scrub", at, ("speech",)),
-        Call("climb_out_of_span", at, ("look",)),
-    ]
+    return [Call("climb_out_of_span", at, ("look",))]
 
 
 def parts_with(tree):
@@ -457,7 +454,9 @@ def parts_with(tree):
     return EngineParts(ModeTable(DEFAULT_ROWS, trees), trees, EngineParams())
 
 
-def test_hold_scrub_and_climb_note_calls_are_logged_and_send_no_notice(live, caplog):
+def test_a_climb_out_of_span_call_is_logged_and_sends_no_notice(live, caplog):
+    # Changed in U20: this test also pinned "hold and scrub send no notice"; they now send
+    # (see test_end_to_end.py), so only the climb note is left here.
     harness = Harness(-60, stop_after=5)
 
     with caplog.at_level(logging.INFO):
@@ -468,8 +467,7 @@ def test_hold_scrub_and_climb_note_calls_are_logged_and_send_no_notice(live, cap
     assert (row.state, row.outcome) == ("watching", None)
     assert harness.sent == []
     assert row.evidence == []
-    for kind in ("hold", "scrub", "climb_out_of_span"):
-        assert f"call {kind}" in caplog.text
+    assert "call climb_out_of_span" in caplog.text
 
 
 # --- A tree that breaks its contract -----------------------------------------------------------
@@ -753,9 +751,44 @@ def test_default_witnesses_builds_the_look_over_a_file_feed():
 
     built = default_witnesses(ctx)
 
-    assert set(built.factories) == {"look"}
+    # The look, the slow look, the clock and the text witness; no speech (no transcriber).
+    assert set(built.factories) == {"look", "look_slow", "clock", "text"}
     assert built.feed is not None
     assert built.factories["look"]().name == "look"
+    assert built.factories["look_slow"]()._slow is True
+    assert built.factories["clock"]().name == "clock"
+    assert built.factories["text"]().name == "text"
+
+
+def test_default_witnesses_adds_speech_when_the_host_has_a_transcriber():
+    from launch_liftoff.engine.spend import SpendMeter
+    from launch_liftoff.testing import FakeTranscriber
+
+    deps = Deps([], object(), lambda: NET, transcriber=FakeTranscriber())
+    ctx = WitnessContext(FakeStream(), deps, EngineParams(), SpendMeter({}, 1), lambda: NET)
+
+    built = default_witnesses(ctx)
+
+    assert set(built.factories) == {"speech"}  # FakeStream has audio but no frame feed
+    assert built.factories["speech"]().name == "speech"
+
+
+def test_default_witnesses_skips_speech_with_one_warning_when_there_is_no_transcriber(caplog):
+    from launch_liftoff.engine.spend import SpendMeter
+
+    ctx = WitnessContext(
+        FakeStream(),
+        Deps([], object(), lambda: NET),
+        EngineParams(),
+        SpendMeter({}, 1),
+        lambda: NET,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        built = default_witnesses(ctx)
+
+    assert "speech" not in built.factories
+    assert caplog.text.count("no transcriber") == 1
 
 
 def test_default_witnesses_with_no_frame_feed_gives_none_and_says_so(caplog):
