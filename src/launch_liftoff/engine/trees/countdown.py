@@ -9,7 +9,9 @@ Light, motion and speech take no part (P4, P5).
 
 Exits to ``PRE_LAUNCH``: a record NET pulse after the entry that leaves the NET more than
 ``net_move_exit_s`` ahead of the newest tick (P15), and ``climb_after_s`` after the NET with no
-wire on (D17, P17), counted from the entry when the mode was entered later than that (P16).
+wire on (D17, P17), counted from the entry when the mode was entered later than that (P16). A wire
+is on when its newest ``light`` or ``motion`` pulse in the window says ``on``; with no pulse it is
+off. A wire that is on keeps the mode open until it goes off.
 
 The tree runs again on every event with the whole window, so it returns the mode change together
 with the call: the decider then stops at the final mode and the call comes once.
@@ -24,7 +26,7 @@ from launch_liftoff.engine.actions import Action, Call, EnterMode
 from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import LIFTOFF_CONFIRMED, PRE_LAUNCH
 from launch_liftoff.engine.params import EngineParams
-from launch_liftoff.engine.pulses import Event
+from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.engine.table import TreeRegistry
 from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, latest_net, now_of
 
@@ -38,6 +40,8 @@ __all__ = [
     "LOOK_WITNESS",
     "NET_KIND",
     "RECORD_WITNESS",
+    "WIRE_NAMES",
+    "WIRE_ON_KEY",
     "TREE_NAME",
     "YES_KEY",
     "countdown_tree",
@@ -56,6 +60,9 @@ YES_KEY = "yes"
 RECORD_WITNESS = "record"
 BASELINE_KIND = "record.baseline"
 NET_KIND = "record.net"
+# The wire witnesses (U22) pulse ``light`` / ``light`` and ``motion`` / ``motion`` with ``on``.
+WIRE_NAMES = ("light", "motion")
+WIRE_ON_KEY = "on"
 
 # The runner passes these to ``Decider(keep_latest=...)``: the record speaks only on a change, so
 # without it the 30 s window would forget the NET.
@@ -94,7 +101,7 @@ def countdown_tree(
         if pairs:
             yield _call(CALL_OUT_OF_SPAN, pairs[0], net)
     if _net_moved(window, net, now, mode, params) or _no_wire_deadline_passed(
-        net, now, mode, params
+        window, net, now, mode, params
     ):
         yield EnterMode(PRE_LAUNCH)
 
@@ -154,15 +161,33 @@ def _net_moved(
     )
 
 
+def _wire_on(window: tuple[Event, ...], name: str) -> bool:
+    """True when the newest pulse of wire ``name`` in the window says ``on``; no pulse is off."""
+    newest: Pulse | None = None
+    for e in window:
+        p = e.pulse
+        if (
+            p.witness == name
+            and p.kind == name
+            and (newest is None or p.frame_at >= newest.frame_at)
+        ):
+            newest = p
+    return newest is not None and newest.value.get(WIRE_ON_KEY) is True
+
+
 def _no_wire_deadline_passed(
-    net: datetime | None, now: datetime | None, mode: ModeState, params: EngineParams
+    window: tuple[Event, ...],
+    net: datetime | None,
+    now: datetime | None,
+    mode: ModeState,
+    params: EngineParams,
 ) -> bool:
     """D17, P17, P16: ``climb_after_s`` after the NET (or after the entry, when the mode opened
-    later than that) and no wire on. Until the wire witnesses exist (U22) no wire is on (guess
-    G12 of the build plan); this is the one place to read them."""
+    later than that) and no wire on. The wires are read from the window each time (the tree has no
+    state): a wire that is on keeps the mode open, and the first run after it goes off closes it."""
     if net is None or now is None:
         return False
     deadline = net + timedelta(seconds=params.climb_after_s)
     if mode.entered_at is not None and mode.entered_at > deadline:
         deadline = mode.entered_at + timedelta(seconds=params.climb_after_s)
-    return now >= deadline
+    return now >= deadline and not any(_wire_on(window, name) for name in WIRE_NAMES)
