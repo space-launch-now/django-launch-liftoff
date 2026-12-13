@@ -1,0 +1,472 @@
+"""The speech witness (build unit U13). Every word below is hand-written; no model is called."""
+
+import ast
+import inspect
+import json
+import threading
+from datetime import timedelta
+
+import pytest
+
+from launch_liftoff.engine.intake import Intake
+from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.registry import WitnessRegistry
+from launch_liftoff.engine.speech_read import (
+    READ_ERROR_KIND,
+    HeardWord,
+    SpeechReader,
+    find_quote,
+    transcript_lines,
+)
+from launch_liftoff.engine.witness import WitnessGroup
+from launch_liftoff.engine.witnesses import speech
+from launch_liftoff.engine.witnesses.speech import (
+    AUDIO_ERROR_KIND,
+    COUNTDOWN_KIND,
+    SPEECH,
+    SpeechWitness,
+    find_countdowns,
+    speech_factory,
+    words_from_segments,
+)
+from launch_liftoff.errors import StreamEnded, VisionError
+from launch_liftoff.prompts import transcript_prompt
+from launch_liftoff.testing import RecordedVision
+from launch_liftoff.types import AudioClip, Segment, Word
+from tests.helpers import NET, at
+
+NOW = at(0)
+
+
+def say(text: str, start: float, gap: float = 0.6, length: float = 0.4) -> list[HeardWord]:
+    """Hand-written words, one every ``gap`` seconds from ``start`` seconds after NET."""
+    return [
+        HeardWord(at(start + i * gap), at(start + i * gap + length), word)
+        for i, word in enumerate(text.split())
+    ]
+
+
+def json_reply(**fields) -> str:
+    """A hand-written model reply: every flag false unless set."""
+    base = {"lifted_off": False, "called_off": False, "hold": False, "resumed": False}
+    base.update(fields)
+    return json.dumps(base)
+
+
+# --- the count of single seconds (D19) ---------------------------------------------------
+
+
+def count_of(text: str, start: float = 0.0, gap: float = 1.0):
+    return [[n for n, _ in run] for run in find_countdowns(say(text, start, gap))]
+
+
+def test_ten_nine_eight_is_a_count():
+    assert count_of("ten, nine, eight,") == [[10, 9, 8]]
+
+
+def test_digits_count_too_and_the_count_may_run_to_zero():
+    assert count_of("5 4 3 2 1 zero") == [[5, 4, 3, 2, 1, 0]]
+
+
+def test_a_t_minus_phrase_is_never_a_count():
+    assert count_of("T minus nine minutes") == []
+    assert count_of("T-minus 9 minutes and counting") == []
+    assert count_of("t minus nine, eight, seven minutes") == []  # "nine" follows "minus"
+
+
+def test_a_number_before_a_unit_of_time_does_not_count():
+    assert count_of("ten seconds nine seconds eight seconds") == []
+
+
+def test_numbers_must_fall_by_one_and_start_at_ten_or_less():
+    assert count_of("ten nine seven") == []
+    assert count_of("eight nine ten") == []
+    assert count_of("12 11 10 9") == []  # a run needs three from ten or less: only 10, 9 here
+
+
+def test_a_word_between_the_numbers_ends_the_run():
+    assert count_of("ten nine and eight") == []
+
+
+def test_each_number_must_be_within_four_seconds_of_the_one_before():
+    assert count_of("ten nine eight", gap=4.0) == [[10, 9, 8]]
+    assert count_of("ten nine eight", gap=4.5) == []
+
+
+def test_two_counts_are_two_runs():
+    words = say("three two one", 0, 1.0) + say("three two one", 30, 1.0)
+    assert len(find_countdowns(words)) == 2
+
+
+def test_t_minus_then_a_real_count_keeps_only_the_real_count():
+    runs = count_of("T minus 10 nine eight seven")
+    assert runs == [[9, 8, 7]]  # "10" follows "minus"; the rest is a count of seconds heard
+
+
+# --- the words of a transcript ------------------------------------------------------------
+
+
+def clip(started: float = 0.0, seconds: float = 30.0) -> AudioClip:
+    return AudioClip(data=b"", started_at=at(started), duration_s=seconds)
+
+
+def test_words_get_the_clip_start_plus_their_offset():
+    seg = Segment(0, 2, "ten nine", words=(Word(0.5, 0.9, " ten"), Word(1.2, 1.6, "nine")))
+    words = words_from_segments(clip(10), [seg])
+    assert [(w.text, w.start, w.end) for w in words] == [
+        ("ten", at(10.5), at(10.9)),
+        ("nine", at(11.2), at(11.6)),
+    ]
+
+
+def test_a_segment_with_no_word_times_spreads_its_words_over_the_segment():
+    words = words_from_segments(clip(0), [Segment(4, 8, "hold hold hold hold")])
+    assert [w.start for w in words] == [at(4), at(5), at(6), at(7)]
+    assert words[-1].end == at(8)
+
+
+# --- the witness --------------------------------------------------------------------------
+
+
+class Script:
+    """An audio source and a transcriber in one: each call hands out the next list of words."""
+
+    def __init__(self, *chunks: list[HeardWord]):
+        self.chunks = list(chunks)
+        self.asked: list[float] = []
+
+    def audio(self, seconds: float):
+        self.asked.append(seconds)
+        return clip(0)
+
+    def transcribe(self, _clip: AudioClip) -> list[Segment]:
+        chunk = self.chunks.pop(0) if self.chunks else []
+        return [
+            Segment(
+                (w.start - NET).total_seconds(),
+                (w.end - NET).total_seconds(),
+                w.text,
+                words=(
+                    Word((w.start - NET).total_seconds(), (w.end - NET).total_seconds(), w.text),
+                ),
+            )
+            for w in chunk
+        ]
+
+
+class Clock:
+    def __init__(self, seconds: float = 100.0):
+        self.seconds = seconds
+
+    def __call__(self):
+        return at(self.seconds)
+
+
+def make(script: Script, vision=None, clock=None, **kw):
+    out: list = []
+    clock = clock or Clock()
+    kw.setdefault("spawn", lambda task: task())
+    witness = SpeechWitness(script.audio, script, vision or RecordedVision([]), now=clock, **kw)
+    return witness, out, clock
+
+
+def step(witness, out, clock=None, advance: float = 0.0):
+    if clock is not None:
+        clock.seconds += advance
+    witness.step(out.append)
+
+
+def kinds(out):
+    return [p.kind for p in out]
+
+
+def test_ten_nine_eight_gives_a_countdown_pulse_timed_at_the_third_number():
+    script = Script(say("ten, nine, eight,", 90, 1.0))
+    witness, out, _ = make(script)
+    step(witness, out)
+    assert kinds(out) == [COUNTDOWN_KIND]
+    pulse = out[0]
+    assert pulse.witness == SPEECH
+    assert pulse.value == {"numbers": [10, 9, 8], "quote": "ten, nine, eight,"}
+    assert pulse.frame_at == at(92)
+    assert pulse.arrived_at == at(100)
+
+
+def test_t_minus_nine_minutes_gives_no_countdown_pulse():
+    witness, out, _ = make(Script(say("T minus nine minutes", 90, 1.0)))
+    step(witness, out)
+    assert out == []
+
+
+def test_a_count_split_over_two_clips_is_heard_once_and_the_overlap_gives_no_second_pulse():
+    first = say("ten nine", 90, 1.0)
+    # the next clip overlaps: it gives "nine" again, with a time that is a little off
+    second = [HeardWord(at(91.1), at(91.5), "nine")] + say("eight seven six", 92, 1.0)
+    witness, out, clock = make(Script(first, second, say("five", 95, 1.0)))
+    step(witness, out)
+    assert out == []
+    step(witness, out, clock, 5)
+    assert kinds(out) == [COUNTDOWN_KIND]
+    assert out[0].value["numbers"] == [10, 9, 8]
+    step(witness, out, clock, 5)  # the same run grows: no second pulse
+    assert kinds(out) == [COUNTDOWN_KIND]
+
+
+def test_a_second_count_later_gives_a_second_pulse():
+    witness, out, clock = make(Script(say("three two one", 90, 1.0), say("three two one", 96, 1.0)))
+    step(witness, out)
+    step(witness, out, clock, 6)
+    assert kinds(out) == [COUNTDOWN_KIND, COUNTDOWN_KIND]
+    assert out[1].frame_at > out[0].frame_at
+
+
+def test_a_hedge_with_a_model_that_says_called_off_false_gives_no_scrub_pulse():
+    words = say("if the launch is called off a backup window is tomorrow", 90, 0.5)
+    vision = RecordedVision([json_reply(called_off=False)])
+    witness, out, _ = make(Script(words), vision)
+    step(witness, out)
+    assert len(vision.calls) == 1  # "called off" started a read
+    assert "backup window is tomorrow" in vision.calls[0]["prompt"]
+    assert vision.calls[0]["tier"] == "strong"
+    assert out == []
+
+
+def test_hold_hold_hold_with_a_model_that_says_hold_gives_a_hold_pulse_at_those_words():
+    words = say("we are on the pad", 80, 0.5) + say("Hold, hold, hold", 95, 0.7)
+    vision = RecordedVision([json_reply(hold=True, hold_quote="Hold, hold, hold")])
+    witness, out, _ = make(Script(words), vision)
+    step(witness, out)
+    assert kinds(out) == ["read"]
+    pulse = out[0]
+    assert pulse.witness == SPEECH
+    assert pulse.frame_at == at(95)  # the time of those words, not of the read
+    assert pulse.arrived_at == at(100)
+    assert pulse.value == {
+        "hold": True,
+        "resumed": False,
+        "called_off": False,
+        "quote": "Hold, hold, hold",
+        "read_at": at(100).isoformat(),
+        "placed": True,
+    }
+
+
+def test_a_model_error_gives_a_read_error_pulse():
+    vision = RecordedVision([VisionError("the model is down")])
+    witness, out, _ = make(Script(say("hold hold hold", 95, 0.7)), vision)
+    step(witness, out)
+    assert kinds(out) == [READ_ERROR_KIND]
+    assert out[0].value == {"error": "VisionError", "message": "the model is down"}
+    assert out[0].frame_at == out[0].arrived_at == at(100)
+
+
+def test_a_reply_that_is_not_a_read_gives_a_read_error_pulse():
+    vision = RecordedVision(["I cannot say."])
+    witness, out, _ = make(Script(say("hold hold hold", 95, 0.7)), vision)
+    step(witness, out)
+    assert kinds(out) == [READ_ERROR_KIND]
+
+
+def test_lifted_off_never_becomes_a_pulse():
+    both = json_reply(lifted_off=True, lifted_quote="and liftoff", hold=True, hold_quote="hold")
+    reader = SpeechReader(
+        RecordedVision([both, json_reply(lifted_off=True, lifted_quote="liftoff")])
+    )
+    words = say("and liftoff", 95, 0.5) + say("hold", 97, 0.5)
+    pulses = reader.read(words, NOW + timedelta(seconds=100))
+    assert [p.value["hold"] for p in pulses] == [True]  # only the hold; no liftoff key anywhere
+    assert all("lifted_off" not in p.value for p in pulses)
+    assert reader.read(words, NOW + timedelta(seconds=101)) == []
+    assert not any("lift" in p.kind for p in pulses)
+
+
+def test_a_liftoff_phrase_alone_starts_no_read():
+    vision = RecordedVision([])
+    witness, out, _ = make(Script(say("and liftoff we have liftoff", 95, 0.5)), vision)
+    step(witness, out)
+    assert vision.calls == [] and out == []
+
+
+def test_a_read_starts_at_most_once_each_ten_seconds_and_the_trigger_waits():
+    vision = RecordedVision(
+        [
+            json_reply(hold=True, hold_quote="on hold"),
+            json_reply(resumed=True, resumed_quote="resuming"),
+        ]
+    )
+    script = Script(say("we are on hold", 95, 0.5), say("resuming", 98, 0.5))
+    witness, out, clock = make(script, vision)
+    step(witness, out)  # read 1 at t=100
+    assert len(vision.calls) == 1
+    step(witness, out, clock, 5)  # a trigger at t=105: inside the gap, it waits
+    assert len(vision.calls) == 1
+    step(witness, out, clock, 5)  # t=110: the waiting trigger starts read 2
+    assert len(vision.calls) == 2
+    assert [p.value["resumed"] for p in out] == [False, True]
+
+
+def test_only_one_read_is_in_flight():
+    vision = RecordedVision([json_reply(hold=True, hold_quote="on hold")])
+    queued = []
+    script = Script(say("on hold", 95, 0.5), say("resuming", 130, 0.5))
+    witness, out, clock = make(script, vision, spawn=queued.append)
+    step(witness, out)
+    assert len(queued) == 1
+    step(witness, out, clock, 30)  # a trigger and the gap is over, but the read has not ended
+    assert len(queued) == 1
+    queued.pop()()  # the read ends
+    assert kinds(out) == ["read"]
+    step(witness, out, clock, 1)  # the waiting trigger can run now
+    assert len(queued) == 1
+
+
+def test_the_same_hold_in_the_next_read_gives_no_second_pulse():
+    quote = json_reply(hold=True, hold_quote="on hold")
+    vision = RecordedVision([quote, quote])
+    script = Script(say("we are on hold", 95, 0.5), say("the count is holding", 101, 0.5))
+    witness, out, clock = make(script, vision)
+    step(witness, out)
+    step(witness, out, clock, 11)
+    assert len(vision.calls) == 2
+    assert [p.frame_at for p in out] == [
+        at(96.0)
+    ]  # the first "on hold"; the second read repeats it
+
+
+def test_an_audio_failure_gives_an_audio_error_pulse_and_the_witness_goes_on():
+    script = Script(say("three two one", 98, 0.5))
+    calls = []
+
+    def audio(seconds):
+        calls.append(seconds)
+        if len(calls) == 1:
+            raise OSError("no audio")
+        return clip(0)
+
+    out: list = []
+    witness = SpeechWitness(audio, script, RecordedVision([]), now=Clock(), spawn=lambda t: t())
+    witness.step(out.append)
+    witness.step(out.append)
+    assert kinds(out) == [AUDIO_ERROR_KIND, COUNTDOWN_KIND]
+    assert out[0].value["error"] == "OSError"
+
+
+def test_no_audio_gives_no_pulse():
+    out: list = []
+    witness = SpeechWitness(lambda s: None, Script(), RecordedVision([]), now=Clock())
+    witness.step(out.append)
+    assert out == []
+
+
+def test_old_words_leave_the_buffer_after_the_window():
+    script = Script(say("on hold", 10, 0.5), say("one", 95, 0.5))
+    witness, out, clock = make(
+        script, RecordedVision([json_reply()]), params=EngineParams(speech_window_s=30)
+    )
+    step(witness, out)
+    step(witness, out, clock, 5)
+    assert [w.text for w in witness._words] == ["one"]
+
+
+def test_the_witness_runs_on_a_group_and_stops():
+    chunks = [say("three two one", 98, 0.5)]
+    script = Script(*chunks)
+    registry = WitnessRegistry()
+    registry.register(
+        SPEECH,
+        speech_factory(script.audio, script, RecordedVision([]), now=Clock(), listen_every_s=0.01),
+    )
+    intake = Intake()
+    group = WitnessGroup(intake, registry)
+    assert group.start(SPEECH) == [SPEECH]
+    event = intake.get(timeout=5)
+    assert group.stop_all() == []
+    assert event is not None and event.pulse.kind == COUNTDOWN_KIND
+    assert not [t for t in threading.enumerate() if t.name == "liftoff-witness-speech"]
+
+
+def test_the_witness_ends_quietly_when_the_stream_ends():
+    def audio(seconds):
+        raise StreamEnded("over")
+
+    out: list = []
+    witness = SpeechWitness(audio, Script(), RecordedVision([]), now=Clock())
+    witness.run(out.append, threading.Event())  # returns, does not loop
+    assert out == []
+
+
+# --- the reader ---------------------------------------------------------------------------
+
+
+def test_the_transcript_lines_say_how_long_ago_each_stretch_ended():
+    words = say("we are go", 80, 0.5) + say("hold hold", 90, 0.5)
+    text = transcript_lines(words, at(100))
+    assert text == "[19 s ago] we are go\n[9 s ago] hold hold"
+
+
+def test_the_prompt_is_the_existing_transcript_prompt():
+    vision = RecordedVision([json_reply()])
+    SpeechReader(vision).read(say("on hold", 95, 0.5), at(100))
+    assert vision.calls[0]["prompt"] == transcript_prompt("[4 s ago] on hold")
+
+
+def test_the_read_covers_only_the_last_window_and_an_empty_window_asks_nothing():
+    vision = RecordedVision([json_reply()])
+    reader = SpeechReader(vision, window_s=60)
+    assert reader.read(say("long ago", 10, 0.5), at(100)) == []
+    assert vision.calls == []
+    reader.read(say("long ago", 10, 0.5) + say("just now", 98, 0.5), at(100))
+    assert "long ago" not in vision.calls[0]["prompt"]
+
+
+def test_find_quote_ignores_case_and_punctuation_and_takes_the_newest_match():
+    words = say("hold hold hold", 10, 1.0) + say("then Hold, hold, hold again", 50, 1.0)
+    assert find_quote(words, "HOLD hold hold") == at(51)
+    assert find_quote(words, "nothing like it") is None
+    assert find_quote(words, "") is None
+
+
+def test_find_quote_falls_back_to_the_first_four_words():
+    words = say("we are in a hold now folks", 60, 1.0)
+    assert find_quote(words, "we are in a hold right now") == at(60)
+
+
+def test_a_quote_that_is_not_in_the_words_is_timed_at_the_read_and_marked():
+    vision = RecordedVision([json_reply(called_off=True, quote="we are standing down")])
+    pulses = SpeechReader(vision).read(say("something else entirely", 95, 0.5), at(100))
+    assert pulses[0].value["called_off"] is True
+    assert pulses[0].value["placed"] is False
+    assert pulses[0].frame_at == at(100)
+
+
+def test_a_call_with_no_quote_is_not_a_call():
+    vision = RecordedVision([json_reply(hold=True)])
+    assert SpeechReader(vision).read(say("on hold", 95, 0.5), at(100)) == []
+
+
+def test_each_call_of_a_read_is_its_own_pulse_timed_at_its_words():
+    reply_text = json_reply(
+        hold=True, hold_quote="hold hold", resumed=True, resumed_quote="we are resuming"
+    )
+    words = say("hold hold", 80, 0.5) + say("we are resuming", 95, 0.5)
+    pulses = SpeechReader(RecordedVision([reply_text])).read(words, at(100))
+    assert [(p.value["hold"], p.value["resumed"], p.frame_at) for p in pulses] == [
+        (True, False, at(80)),
+        (False, True, at(95)),
+    ]
+
+
+# --- structure ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("module", [speech, inspect.getmodule(SpeechReader)])
+def test_the_modules_import_no_django_and_read_no_wall_clock_outside_the_default(module):
+    source = inspect.getsource(module)
+    roots = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            roots.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            roots.add(node.module.split(".")[0])
+    assert "django" not in roots
+    assert "time" not in roots  # a wait is stop.wait, never time.sleep
