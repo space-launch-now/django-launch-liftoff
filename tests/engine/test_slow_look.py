@@ -32,7 +32,7 @@ from launch_liftoff.engine.witnesses.look import SLOW_KEY, LookWitness
 from launch_liftoff.testing import stub_jpeg
 from launch_liftoff.types import Frame, VisionReply
 from tests.engine.builders import BASE, pulse
-from tests.engine.test_look import PRICES, Running
+from tests.engine.test_look import Running
 from tests.helpers import at
 
 # -- the rate of the look witness -------------------------------------------------------------
@@ -132,7 +132,6 @@ def test_the_cost_of_each_slow_look_reaches_the_spend_meter():
         pulse_times(run, 4)
         # 1000 tokens in at 2.00 and 100 out at 10.00 per million = $0.003 a look.
         assert run.meter.cost == Decimal("0.012") == 4 * Decimal("0.003")
-    assert PRICES  # the table of the look tests is the one used
 
 
 # -- the exit of HOLD -------------------------------------------------------------------------
@@ -280,6 +279,8 @@ def test_a_clock_moving_exit_and_a_slow_look_in_one_second_give_one_move():
 def test_a_hold_then_a_slow_yes_then_fast_yes_looks_give_one_liftoff_call_and_no_error():
     decider = in_hold()
     # The old `stopped` clock of -20 is still in the window; COUNTDOWN must not read it again.
+    # The COUNTDOWN tree (U15, unchanged) pairs yes looks at most 1.5 look steps apart, so the
+    # slow yes pairs with the first fast yes after it: the call comes at -9, not -8.
     assert feed(decider, slow(-10, True), first_seq=100) == [EnterMode(COUNTDOWN)]
     assert stopped(-20).frame_at in {e.pulse.frame_at for e in decider.window}
     first = feed(decider, look(-9, True), first_seq=200)
@@ -289,16 +290,6 @@ def test_a_hold_then_a_slow_yes_then_fast_yes_looks_give_one_liftoff_call_and_no
     assert decider.mode == LIFTOFF_CONFIRMED
     assert len(liftoff_calls(decider)) == 1
     assert [c.kind for c in decider.calls] == ["hold", "liftoff"]
-
-
-def test_one_yes_in_countdown_after_the_slow_yes_pairs_with_it_at_the_existing_gap_rule():
-    # The COUNTDOWN tree (U15, not changed here) pairs two yes looks that are at most 1.5 look
-    # steps apart. The slow yes is a look in the window, so the first fast yes after it makes
-    # the pair. A slow yes alone (the test above) makes no call. Reported as a doubt.
-    decider = in_hold()
-    feed(decider, slow(-10, True), first_seq=100)
-    actions = feed(decider, look(-9, True), first_seq=200)
-    assert [a.kind for a in actions if isinstance(a, Call)] == [countdown.CALL_LIFTOFF]
 
 
 def test_a_slow_yes_then_a_no_gives_no_call():
