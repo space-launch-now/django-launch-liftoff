@@ -70,6 +70,60 @@ def default_model_factory(size: str = DEFAULT_SIZE, compute_type: str = "int8") 
     return WhisperModel(size, device="cpu", compute_type=compute_type)
 
 
+class _RunMemory:
+    """What earlier calls did, in seconds from ``anchor`` (the start of the first clip)."""
+
+    def __init__(self) -> None:
+        self.anchor: datetime | None = None
+        self.last_offset = 0.0  # where the newest clip started
+        self.next_window = 0  # index of the first window not done: it starts at index * step
+        self.covered_to = 0.0  # the end of the newest whole window
+        self.done: list[Segment] = []  # the segments of the finished windows
+        self._prev = b""  # the PCM of the newest clip, to check that the next one continues it
+
+    def start_clip(self, started_at: datetime, pcm: bytes) -> float:
+        """Seconds from the anchor to the clip start.
+
+        A new run starts when time goes back, and when the clip overlaps the last one but its
+        first second is not in it: the audio then comes from another stream.
+        """
+        offset = 0.0 if self.anchor is None else (started_at - self.anchor).total_seconds()
+        if (
+            self.anchor is None
+            or offset < self.last_offset - _EPS
+            or not self._continues(offset, pcm)
+        ):
+            self.anchor, offset = started_at, 0.0
+            self.last_offset, self.next_window, self.covered_to, self.done = 0.0, 0, 0.0, []
+        self.done = [s for s in self.done if s.end_s >= offset - _KEEP_BEFORE_S]
+        return offset
+
+    def finish_window(self, index: int, end_s: float, segments: list[Segment]) -> None:
+        self.done.extend(segments)
+        self.next_window = index + 1
+        self.covered_to = end_s
+
+    def end_clip(self, offset: float, pcm: bytes) -> None:
+        self.last_offset = offset
+        self._prev = pcm
+
+    def _continues(self, offset: float, pcm: bytes) -> bool:
+        """False when the clip overlaps the last one in time but does not hold its audio.
+
+        One transcriber may serve several streams (``Deps.transcriber`` is shared). Wall time
+        alone cannot tell them apart, so the first second of the clip must be found in the last
+        clip's samples. A clip with less than a second of overlap has nothing to check.
+        """
+        previous_s = len(self._prev) / 2 / MODEL_RATE
+        if offset + _PROBE_S > self.last_offset + previous_s:
+            return True
+        probe = pcm[: int(_PROBE_S * MODEL_RATE) * 2]
+        at = self._prev.find(probe)
+        while at >= 0 and at % 2:  # a match must start on a sample
+            at = self._prev.find(probe, at + 1)
+        return at >= 0
+
+
 class FasterWhisperTranscriber:
     """Turn a WAV clip into timed segments, with the word times in ``Segment.words``."""
 
@@ -93,14 +147,8 @@ class FasterWhisperTranscriber:
         self._dedupe_s = dedupe_s
         self._model: Any = None
         self._lock = threading.Lock()
-        # What earlier calls did, in seconds from ``_anchor`` (the start of the first clip).
         self._state_lock = threading.Lock()
-        self._anchor: datetime | None = None
-        self._last_offset = 0.0  # where the newest clip started
-        self._next_window = 0  # index of the first window not done yet: it starts at index * step
-        self._covered_to = 0.0  # the end of the newest whole window
-        self._done: list[Segment] = []  # the segments of the finished windows
-        self._prev = b""  # the PCM of the newest clip, to check that the next one continues it
+        self._run_memory = _RunMemory()
 
     def transcribe(self, clip: AudioClip) -> list[Segment]:
         """The segments of ``clip``, timed from the start of the clip.
@@ -117,8 +165,9 @@ class FasterWhisperTranscriber:
             raise LiftoffError(f"the transcriber needs {MODEL_RATE} Hz audio, not {rate} Hz")
         model = self._load()
         with self._state_lock:
-            offset = self._offset(clip.started_at, pcm)
-            kept = [w for seg in self._done for w in seg.words or ()]  # for the repeat check
+            memory = self._run_memory
+            offset = memory.start_clip(clip.started_at, pcm)
+            kept = [w for seg in memory.done for w in seg.words or ()]  # for the repeat check
             fresh: list[Segment] = []  # segments of the windows of this call
             for index, start_s, chunk, whole in _windows(
                 pcm,
@@ -126,8 +175,8 @@ class FasterWhisperTranscriber:
                 self._window_s,
                 self._step_s,
                 offset=offset,
-                first=self._next_window,
-                covered=self._covered_to,
+                first=memory.next_window,
+                covered=memory.covered_to,
             ):
                 earlier = list(kept)  # a word repeats only a word of an earlier window
                 for seg in self._run(model, chunk, rate):
@@ -136,47 +185,10 @@ class FasterWhisperTranscriber:
                         kept.extend(words)
                         fresh.append(_segment(words))
                 if whole:  # a whole window is final; the others are tentative
-                    self._done.extend(fresh)
+                    memory.finish_window(index, start_s + self._window_s, fresh)
                     fresh = []
-                    self._next_window = index + 1
-                    self._covered_to = start_s + self._window_s
-            tentative = fresh
-            self._last_offset = offset
-            self._prev = pcm
-            return _from_clip([*self._done, *tentative], offset)
-
-    def _offset(self, started_at: datetime, pcm: bytes) -> float:
-        """Seconds from the anchor to the clip start.
-
-        A new run starts when time goes back, and when the clip overlaps the last one but its
-        first second is not in it: the audio then comes from another stream.
-        """
-        offset = 0.0 if self._anchor is None else (started_at - self._anchor).total_seconds()
-        if (
-            self._anchor is None
-            or offset < self._last_offset - _EPS
-            or not self._continues(offset, pcm)
-        ):
-            self._anchor, offset = started_at, 0.0
-            self._last_offset, self._next_window, self._covered_to, self._done = 0.0, 0, 0.0, []
-        self._done = [s for s in self._done if s.end_s >= offset - _KEEP_BEFORE_S]
-        return offset
-
-    def _continues(self, offset: float, pcm: bytes) -> bool:
-        """False when the clip overlaps the last one in time but does not hold its audio.
-
-        One transcriber may serve several streams (``Deps.transcriber`` is shared). Wall time
-        alone cannot tell them apart, so the first second of the clip must be found in the last
-        clip's samples. A clip with less than a second of overlap has nothing to check.
-        """
-        previous_s = len(self._prev) / 2 / MODEL_RATE
-        if offset + _PROBE_S > self._last_offset + previous_s:
-            return True
-        probe = pcm[: int(_PROBE_S * MODEL_RATE) * 2]
-        at = self._prev.find(probe)
-        while at >= 0 and at % 2:  # a match must start on a sample
-            at = self._prev.find(probe, at + 1)
-        return at >= 0
+            memory.end_clip(offset, pcm)
+            return _from_clip([*memory.done, *fresh], offset)
 
     def _load(self) -> Any:
         with self._lock:

@@ -14,6 +14,7 @@ from launch_liftoff.engine.witnesses.speech import COUNTDOWN_KIND, SpeechWitness
 from launch_liftoff.errors import LiftoffError
 from launch_liftoff.testing import RecordedVision
 from launch_liftoff.transcribers import FasterWhisperTranscriber
+from launch_liftoff.transcribers.faster_whisper import _float_audio
 from launch_liftoff.types import AudioClip
 from tests.test_transcribers import (
     RATE,
@@ -35,6 +36,22 @@ def clip_at(seconds: float, start_s: float = 0.0) -> AudioClip:
         duration_s=seconds,
         sample_rate=RATE,
         encoding="wav",
+    )
+
+
+def pcm_clip(samples, start_s: float = 0.0, rate: int = RATE) -> AudioClip:
+    """A clip of 16-bit samples that starts ``start_s`` after the first test clip."""
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(np.asarray(samples).astype("<i2").tobytes())
+    return AudioClip(
+        data=out.getvalue(),
+        started_at=START + timedelta(seconds=start_s),
+        duration_s=len(samples) / rate,
+        sample_rate=rate,
     )
 
 
@@ -98,22 +115,10 @@ def test_the_module_imports_without_numpy_and_a_call_without_it_names_the_extra(
 
 def test_audio_that_is_not_16_khz_is_refused_and_not_sent_to_the_model():
     model = FakeModel([])
-    out = io.BytesIO()
-    with wave.open(out, "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(8000)
-        wav.writeframes(b"\x00\x00" * 8000)
-    clip = AudioClip(data=out.getvalue(), started_at=START, duration_s=1.0, sample_rate=8000)
+    clip = pcm_clip(np.zeros(8000), rate=8000)
     with pytest.raises(LiftoffError, match="16000 Hz"):
         transcriber_for(model).transcribe(clip)
     assert model.calls == []
-
-
-def _float_audio(pcm):
-    from launch_liftoff.transcribers.faster_whisper import _float_audio as convert
-
-    return convert(pcm)
 
 
 # --- 2. a later call transcribes only the new audio -------------------------------------
@@ -195,18 +200,7 @@ def test_the_model_sees_the_audio_it_has_not_seen_and_nothing_else():
     def ramp_clip(first_s: float, seconds: float) -> AudioClip:
         # one sample value for each whole second: second n holds the value n + 1
         samples = np.repeat(np.arange(int(first_s), int(first_s + seconds)) + 1, RATE)
-        out = io.BytesIO()
-        with wave.open(out, "wb") as wav:
-            wav.setnchannels(1)
-            wav.setsampwidth(2)
-            wav.setframerate(RATE)
-            wav.writeframes(samples.astype("<i2").tobytes())
-        return AudioClip(
-            data=out.getvalue(),
-            started_at=START + timedelta(seconds=first_s),
-            duration_s=seconds,
-            sample_rate=RATE,
-        )
+        return pcm_clip(samples, start_s=first_s)
 
     heard = []
 
@@ -248,9 +242,8 @@ def test_the_witness_hears_a_count_once_and_each_step_gives_the_model_one_new_wi
     transcriber = transcriber_for(model)
     steps = {"n": 0}
 
-    def audio(seconds):
-        n = steps["n"]
-        return clip_at(30, start_s=5 * n)
+    def audio(_seconds):
+        return clip_at(30, start_s=5 * steps["n"])
 
     pulses = []
     witness = SpeechWitness(
@@ -300,18 +293,7 @@ def test_the_default_class_signature_has_language_en():
 def noise_clip(samples, start_s: float, first_s: float, seconds: float) -> AudioClip:
     """The seconds ``first_s`` to ``first_s + seconds`` of a stream, as one clip."""
     chunk = samples[int(first_s * RATE) : int((first_s + seconds) * RATE)]
-    out = io.BytesIO()
-    with wave.open(out, "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(RATE)
-        wav.writeframes(chunk.astype("<i2").tobytes())
-    return AudioClip(
-        data=out.getvalue(),
-        started_at=START + timedelta(seconds=start_s),
-        duration_s=seconds,
-        sample_rate=RATE,
-    )
+    return pcm_clip(chunk, start_s=start_s)
 
 
 def test_the_same_stream_continues_and_another_stream_at_the_same_time_starts_over():
