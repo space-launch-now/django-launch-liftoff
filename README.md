@@ -52,11 +52,39 @@ python manage.py migrate launch_liftoff
 |---|---|
 | `types`, `rules`, `sheet`, `prompts`, `parse`, `phrases` | Pure code: the rules, the contact sheet and the model prompts. |
 | `backends.anthropic.AnthropicVision` | Vision backend (extra `[anthropic]`). |
+| `backends.claude_cli.ClaudeCliVision` | Development backend on the `claude` command: one process for each call, about 7.5 s a look. |
+| `backends.claude_cli.ClaudeCliPool` | Backend on the `claude` command with long-lived processes: about 1 s a look (see below). |
 | `sources.ytdlp.YtDlpFrameSource` | Reads a YouTube or X live stream with `yt-dlp` and `ffmpeg` (extra `[ytdlp]`). No cookie, proxy, login, header or user-agent option exists. |
 | `sources.file.FileFrameSource` | For tests and replays: a directory of JPEGs named by wall time, on a simulated clock. |
 | `live_check` | The live test of plan 8.3: the source says live, time moves, the start time fits, the newest frame is fresh. |
 | `services` | `due_watches`, `watch_step`, `watch_launch`, `retry_notification`, `retry_event_notification`, `disable_launch`, `enable_launch`, `purge_evidence`, `streams_from_vid_urls`. |
 | `testing` | `RecordedVision`, `FakeStream`, `FakeFrameSource`, `FakeTranscriber`, stub frames. |
+
+### The `claude` command pool
+
+`ClaudeCliPool(command="claude", model="claude-sonnet-5-5", size=4, timeout=30.0, wait_s=10.0,
+recycle_after=200)` has the same `ask(image, prompt, tier, max_tokens, thinking)` as the other
+backends. It keeps `size` long-lived `claude` processes that speak stream-JSON. A look takes a free
+process, clears its context with `/clear` (not on its first use), sends the prompt and the picture
+inline, and reads events until the result. If no process is free after `wait_s`, the call fails
+with `VisionError`. A process that fails, times out or ends is killed (its own process tree) and
+the next look starts a new one; each process is also replaced after `recycle_after` looks. Call
+`close()` (or use `with`) to end every process. It is safe to call from several threads.
+
+The model is the `model` argument; `tier`, `max_tokens` and `thinking` are ignored. The child has
+no tool and no MCP server, saves no session, runs in an empty folder and gets the same allowlisted
+environment as `ClaudeCliVision` (never an `ANTHROPIC_*` name) plus `DISABLE_AUTOUPDATER=1` and
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. The backend reports 0 tokens. The `claude` command
+must be signed in on the host, with no `ANTHROPIC_API_KEY` in the parent: the parent's key never
+reaches the child.
+
+Errors: `LimitReached` (a plan limit: a `rate_limit_event` with status `rejected`, or a result
+that starts "You've hit your") and `NotLoggedIn` (no sign-in) are `VisionError`s that are never
+retried. No error message or log line holds what the child printed.
+
+A host names the backend in code: it builds the pool and passes it where `AnthropicVision` goes.
+For `liftoff_replay`, `--backend` takes a dotted path to a function that builds the backend (the
+command calls a function that has no `ask`), for example one that returns `ClaudeCliPool(...)`.
 
 ## Run a watch
 
@@ -233,6 +261,33 @@ look-ahead either. Make the file with any speech-to-text tool; the accuracy test
 used `faster-whisper` (model `small`, int8, on the CPU, language found from the first 30 seconds
 of each clip, voice-activity filter on). Keep recordings and transcripts of a webcast out of a
 repository: the material is not ours.
+
+### Replay through the modes engine
+
+```
+python manage.py liftoff_replay RECORDING_DIR --net 2026-12-20T14:00:00Z --engine modes \
+    --backend launch_liftoff.backends.claude_cli.ClaudeCliVision --events-out run1.jsonl
+```
+
+`--engine modes` runs the recording through `run_modes_watch` (the default is `--engine rules`,
+the path above, unchanged). The frames come from the file feed of `sources.file`: a frame is
+visible only at or before the simulated now, and the clock moves only by the runner's own
+sleeps, one second at a time, so the run sleeps no real time. After each second the command
+waits (in real time) until every look it started has answered, so a slow backend only makes the
+run longer and the result does not change from run to run.
+
+`--backend` is a dotted path to an object with `ask`, to a class that takes no arguments (such
+as `ClaudeCliVision`, the `claude` command) or to a function that takes the recording path. There
+is no default. The notifier is a stub: nothing is sent or posted, and `--notify live` only prints
+the notice it would send. The rows roll back unless you pass `--keep`.
+
+The output has one line for each call (`call: liftoff at <frame time> (+62.0 s in the recording)
+signals=look seq=N`; hold, scrub and `climb_out_of_span` calls too) and then the lines of the old
+path (outcome, delay, calls, tokens, cost). The calls come from the event log replayed through a
+fresh decider, so they are the live calls. `--events-out FILE` keeps that log (a new file or an
+empty one) for `liftoff_replay_events`. `--status` sets the Launch Library status of the record
+(default `Go for Launch`). `--transcript` is refused: the modes engine reads no speech yet.
+Only the look witnesses run in a replay (`look`, and the slow `look_slow` of `HOLD`): the clock, text and speech witnesses wait on a real-time timer and call the backend, so a replay that runs faster than real time cannot drive them. The command prints the list it replays.
 
 ## Engines
 

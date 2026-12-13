@@ -14,11 +14,26 @@ list of timed segments (``start_s``, ``end_s``, ``text``, seconds from the first
 watch hears only the segments that end at or before the simulated now. The rows are rolled
 back at the end unless you pass ``--keep``. No notifier of the host runs: ``--notify log``
 writes the rows, ``--notify live`` also prints each notification.
+
+``--engine modes`` runs the recording through the modes runner instead (build plan U31): the
+file feed of ``sources.file`` (a frame is visible only at or before the simulated now), a
+simulated clock that only the runner's own sleeps move, and the backend you name. A replay
+sleeps no real time and waits for each look to finish, so a slow backend only makes the run
+longer. The calls print with their frame time and their seconds from the first frame.
+``--events-out FILE`` keeps the event log for ``liftoff_replay_events``. The notifier is a stub
+(nothing is sent or posted); ``--notify live`` prints the notice it would send. The modes path
+reads no speech: ``--transcript`` is refused. Only the look witnesses run (see
+``REPLAYED_WITNESSES``): the clock, text and speech witnesses poll in real time.
 """
 
 from __future__ import annotations
 
 import importlib
+import inspect
+import tempfile
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -30,11 +45,39 @@ from django.db import transaction
 from django.test.utils import override_settings
 
 from launch_liftoff import conf
+from launch_liftoff.engine.eventlog import EventLogError, read_events, replay_calls
+from launch_liftoff.engine.feeds import FrameFeedLike
+from launch_liftoff.engine.registry import WitnessFactory
+from launch_liftoff.engine.runner import (
+    WitnessContext,
+    Witnesses,
+    default_witnesses,
+    engine_parts,
+    run_modes_watch,
+)
+from launch_liftoff.engine.witnesses.look import LookWitness
 from launch_liftoff.models import LiftoffDetection
 from launch_liftoff.services import model_price, watch_launch
 from launch_liftoff.sources.file import FileFrameSource, load_frames
 from launch_liftoff.testing import TranscriptFrameSource, TranscriptTranscriber, load_transcript
-from launch_liftoff.types import Deps, LaunchSpec, Notification, StreamRef, Tier, VisionReply
+from launch_liftoff.timeutil import iso
+from launch_liftoff.types import (
+    Deps,
+    Frame,
+    LaunchSpec,
+    Notification,
+    StreamRef,
+    Tier,
+    VisionReply,
+)
+
+ENGINES = ("rules", "modes")
+# The witnesses a replay runs. The clock, text and speech witnesses poll on a real-time timer
+# (``stop.wait(every_s)``) and call the backend, so a replay faster than real time cannot give
+# them the simulated cadence, and their calls would use up the stub's replies. Until the runner
+# lets a replay drive them, they do not run here.
+REPLAYED_WITNESSES = ("look", "look_slow")
+SETTLE_TIMEOUT_S = 600.0  # real seconds to wait for one look; longer than the claude command's own
 
 
 def _when(text: str) -> datetime:
@@ -75,11 +118,244 @@ class _Counting:
     ) -> VisionReply:
         options = {"max_tokens": max_tokens, "thinking": thinking}
         reply = self.inner.ask(image, prompt, tier, **{k: v for k, v in options.items() if v})
+        self._count(tier, reply)
+        return reply
+
+    def _count(self, tier: Tier, reply: VisionReply) -> None:
         self.calls[tier] += 1
         self.tokens_in += reply.tokens_in
         self.tokens_out += reply.tokens_out
-        self.cost += model_price(reply)
-        return reply
+        self.cost += self._price(reply)
+
+    @staticmethod
+    def _price(reply: VisionReply) -> Decimal:
+        return model_price(reply)
+
+
+class _Tally(_Counting):
+    """``_Counting`` for a backend that look threads call. It prices no reply, because pricing
+    reads settings and a pool thread must not touch the database; the cost is the one the
+    runner's meter saved in the row (``cost`` is set after the run). The counters take a lock."""
+
+    def __init__(self, inner: Any):
+        super().__init__(inner)
+        self._lock = threading.Lock()
+
+    def _count(self, tier: Tier, reply: VisionReply) -> None:
+        with self._lock:
+            super()._count(tier, reply)
+
+    @staticmethod
+    def _price(reply: VisionReply) -> Decimal:
+        return Decimal(0)
+
+
+@dataclass(frozen=True)
+class _Recording:
+    directory: Path
+    frames: list[Frame]
+    net: datetime
+    window_start: datetime
+    window_end: datetime
+
+
+def _spec(options, rec: _Recording, status: str | None = None) -> LaunchSpec:
+    ref = StreamRef(kind=options["kind"], url=f"file://{rec.directory.name}")
+    return LaunchSpec(
+        key=options["key"],
+        name=options["name"],
+        net=rec.net,
+        window_start=rec.window_start,
+        window_end=rec.window_end,
+        open=True,
+        streams=(ref,),
+        status=status,
+    )
+
+
+def _stop_at(rec: _Recording) -> datetime:
+    """The simulated time after which the host drops the launch."""
+    return rec.window_end + conf.get("GRACE") + timedelta(minutes=5)
+
+
+def _override(options) -> dict[str, Any]:
+    """The settings of a replay: the module on, NOTIFY as asked, nothing of the host's notifier."""
+    return {
+        **(getattr(settings, "LAUNCH_LIFTOFF", None) or {}),
+        "ENABLED": True,
+        "NOTIFY": options["notify"],
+    }
+
+
+# --- The modes engine: a replay that waits for its looks -------------------------------------
+
+
+class _SubscribeFeed:
+    """A feed that tells ``on_subscribe`` when a witness subscribes. The rest passes through."""
+
+    def __init__(self, inner: FrameFeedLike, on_subscribe: Callable[[], None]):
+        self._inner = inner
+        self._on_subscribe = on_subscribe
+
+    def latest(self, count: int, step_s: float, *, slack_s: float = 0.0) -> list[Frame]:
+        return self._inner.latest(count, step_s, slack_s=slack_s)
+
+    def newest_age_s(self) -> float | None:
+        return self._inner.newest_age_s()
+
+    def subscribe(self, callback: Callable[[Frame], None]) -> Callable[[], None]:
+        remove = self._inner.subscribe(callback)
+        self._on_subscribe()
+        return remove
+
+
+class _Settle:
+    """What the replay waits for in real time before it moves the simulated clock.
+
+    A live look runs on a pool thread and may answer late. A replay must not let the clock run
+    ahead of an answer, or the result would change from run to run. So the replay waits until
+    every started witness has subscribed to its feed and every look it began has ended. The wait
+    is in real time and is the only one: the simulated clock never sleeps.
+    """
+
+    def __init__(self, timeout_s: float = SETTLE_TIMEOUT_S):
+        self._timeout_s = timeout_s
+        self._cond = threading.Condition()
+        self._unsubscribed: set[object] = set()
+        self._looks: dict[object, int] = {}
+
+    def expect(self, witness: object) -> None:
+        with self._cond:
+            self._unsubscribed.add(witness)
+
+    def subscribed(self, witness: object) -> None:
+        with self._cond:
+            self._unsubscribed.discard(witness)
+            self._cond.notify_all()
+
+    def look_begins(self, witness: object) -> None:
+        with self._cond:
+            self._looks[witness] = self._looks.get(witness, 0) + 1
+
+    def look_ends(self, witness: object) -> None:
+        with self._cond:
+            self._looks[witness] = max(0, self._looks.get(witness, 0) - 1)
+            self._cond.notify_all()
+
+    def forget(self, witness: object) -> None:
+        """The witness has stopped: looks it never finished will not finish."""
+        with self._cond:
+            self._unsubscribed.discard(witness)
+            self._looks.pop(witness, None)
+            self._cond.notify_all()
+
+    def wait(self) -> None:
+        def quiet() -> bool:
+            return not self._unsubscribed and not any(self._looks.values())
+
+        with self._cond:
+            if not self._cond.wait_for(quiet, self._timeout_s):
+                raise CommandError(
+                    f"A look or a witness did not settle in {self._timeout_s:.0f} s (real time)"
+                )
+
+
+def _instrument(witness: LookWitness, settle: _Settle) -> LookWitness:
+    """Tell ``settle`` when this look witness subscribes, begins a look and ends one.
+
+    The calls are put on the instance, so any look witness the runner builds is covered, the slow
+    one of ``HOLD`` too, whatever its arguments. It uses three private names of ``LookWitness``
+    (``_feed``, ``_frames_for``, ``_look_and_release``); the replay tests fail if one is renamed.
+    """
+    settle.expect(witness)
+    witness._feed = _SubscribeFeed(witness._feed, lambda: settle.subscribed(witness))
+    frames_for, release, run = witness._frames_for, witness._look_and_release, witness.run
+
+    def counted_frames_for(frame):
+        picked = frames_for(frame)
+        if picked is not None:
+            settle.look_begins(witness)
+        return picked
+
+    def counted_release(room, frames, emit, stop) -> None:
+        try:
+            release(room, frames, emit, stop)
+        finally:
+            settle.look_ends(witness)
+
+    def run_then_forget(emit, stop) -> None:
+        try:
+            run(emit, stop)
+        finally:
+            settle.forget(witness)
+
+    witness._frames_for = counted_frames_for
+    witness._look_and_release = counted_release
+    witness.run = run_then_forget
+    return witness
+
+
+class _SimClock:
+    """The simulated clock. ``sleep`` moves it one second at a time (a longer sleep is several
+    steps) and, after each step, shows the new frames to the witnesses and waits for them."""
+
+    def __init__(self, start: datetime, settle: _Settle):
+        self.now = start
+        self.feeds: list[Any] = []  # FileFeed objects: ``advance()`` shows the frames of now
+        self._settle = settle
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        remaining = seconds
+        while remaining > 0:
+            step = min(1.0, remaining)
+            remaining -= step
+            self._settle.wait()  # a witness started in the last step must be listening
+            self.now += timedelta(seconds=step)
+            for feed in self.feeds:
+                feed.advance()
+            self._settle.wait()
+
+
+def _replay_witnesses(settle: _Settle, clock: _SimClock):
+    """The witness builder of the replay: the runner's own, with each look witness instrumented."""
+
+    def build(ctx: WitnessContext) -> Witnesses:
+        built = default_witnesses(ctx)
+        feed = built.feed
+        if feed is None:
+            return built
+        feed.advance()  # the frames before now were never delivered: no witness listens yet
+        if feed not in clock.feeds:
+            clock.feeds.append(feed)
+
+        def instrumented(factory: WitnessFactory) -> WitnessFactory:
+            def make():
+                witness = factory()
+                return _instrument(witness, settle) if isinstance(witness, LookWitness) else witness
+
+            return make
+
+        factories = {
+            name: instrumented(f)
+            for name, f in built.factories.items()
+            if name in REPLAYED_WITNESSES
+        }
+        return Witnesses(factories, feed)
+
+    return build
+
+
+def _modes_backend(path: str, directory: Path) -> Any:
+    """The backend named on the command line: an object with ``ask``, a class (made with no
+    arguments, for example ``launch_liftoff.backends.claude_cli.ClaudeCliVision``), or a function
+    that takes the recording path."""
+    backend = _resolve(path)
+    if inspect.isclass(backend):
+        return backend()
+    return backend if hasattr(backend, "ask") else backend(directory)
 
 
 class Command(BaseCommand):
@@ -119,13 +395,32 @@ class Command(BaseCommand):
             "hears each segment only after it ends, as if the speech were live.",
         )
         parser.add_argument("--keep", action="store_true", help="Keep the rows in the database.")
+        parser.add_argument(
+            "--engine",
+            choices=ENGINES,
+            default="rules",
+            help="rules (default): the old watch. modes: the modes runner on the file feed.",
+        )
+        parser.add_argument(
+            "--events-out",
+            help="--engine modes only: write the event log to this new file, for "
+            "liftoff_replay_events.",
+        )
+        parser.add_argument(
+            "--status",
+            default="Go for Launch",
+            help="--engine modes only: the Launch Library status the record holds.",
+        )
 
     def handle(self, *args, **options):
         # The override below must win over the admin row, so the row is ignored here.
         with conf.ignore_admin():
-            self._replay(options)
+            if options["engine"] == "modes":
+                self._replay_modes(options)
+            else:
+                self._replay(options)
 
-    def _replay(self, options):
+    def _recording(self, options) -> _Recording:
         directory = Path(options["recording"])
         if not directory.is_dir():
             raise CommandError(f"Not a directory: {directory}")
@@ -137,6 +432,11 @@ class Command(BaseCommand):
         window_end = (
             _when(options["window_end"]) if options["window_end"] else net + timedelta(hours=1)
         )
+        return _Recording(directory, frames, net, window_start, window_end)
+
+    def _replay(self, options):
+        rec = self._recording(options)
+        directory, frames, net = rec.directory, rec.frames, rec.net
         clock_state = {"now": _when(options["start"]) if options["start"] else frames[0].taken_at}
 
         def clock() -> datetime:
@@ -149,26 +449,8 @@ class Command(BaseCommand):
         if not hasattr(backend, "ask"):
             backend = backend(directory)
         counting = _Counting(backend)
-        notices: list[Notification] = []
-
-        def notifier(notification: Notification) -> None:
-            notices.append(notification)
-            self.stdout.write(
-                f"notification: {notification.kind} {notification.launch_name} "
-                f"{notification.lag_note} {notification.detail}".strip()
-            )
-
-        ref = StreamRef(kind=options["kind"], url=f"file://{directory.name}")
-        spec = LaunchSpec(
-            key=options["key"],
-            name=options["name"],
-            net=net,
-            window_start=window_start,
-            window_end=window_end,
-            open=True,
-            streams=(ref,),
-        )
-        stop_at = window_end + conf.get("GRACE") + timedelta(minutes=5)
+        spec = _spec(options, rec)
+        stop_at = _stop_at(rec)
 
         def spec_for() -> LaunchSpec | None:
             return spec if clock_state["now"] <= stop_at else None
@@ -193,13 +475,9 @@ class Command(BaseCommand):
             vision=counting,
             clock=clock,
             transcriber=transcriber,
-            notifier=notifier,
+            notifier=self._stub_notifier(),
         )
-        override = {
-            **(getattr(settings, "LAUNCH_LIFTOFF", None) or {}),
-            "ENABLED": True,
-            "NOTIFY": options["notify"],
-        }
+        override = _override(options)
         with override_settings(LAUNCH_LIFTOFF=override), transaction.atomic():
             result = watch_launch(spec_for, deps, clock=clock, sleep=sleep)
             row = LiftoffDetection.objects.filter(launch_key=spec.key).order_by("-attempt").first()
@@ -232,3 +510,96 @@ class Command(BaseCommand):
         write(f"cost_usd: {counting.cost:.6f}")
         if not options["keep"]:
             write("rows rolled back (use --keep to save them)")
+
+    # --- --engine modes -------------------------------------------------------------------
+
+    def _replay_modes(self, options):
+        if options["transcript"]:
+            raise CommandError("--transcript is not used by --engine modes (it reads no speech)")
+        rec = self._recording(options)
+        out = Path(options["events_out"]) if options["events_out"] else None
+        if out is not None and out.exists() and out.stat().st_size > 0:
+            raise CommandError(f"--events-out file already holds events: {out}")
+        backend = _Tally(_modes_backend(options["backend"], rec.directory))
+        start = _when(options["start"]) if options["start"] else rec.frames[0].taken_at
+        settle = _Settle()
+        clock = _SimClock(start, settle)
+        spec = _spec(options, rec, options["status"])
+        stop_at = _stop_at(rec)
+
+        def spec_for() -> LaunchSpec | None:
+            return spec if clock() <= stop_at else None
+
+        source = FileFrameSource(
+            rec.frames,
+            clock,
+            kind=options["kind"],
+            simulate_live=True,
+            started_at=rec.net - timedelta(minutes=5),
+        )
+        deps = Deps(
+            frame_sources=[source],
+            vision=backend,
+            clock=clock,
+            notifier=self._stub_notifier(),
+        )
+        override = _override(options)
+        self.stdout.write(
+            f"engine: modes (notifier: stub, nothing is sent; NOTIFY={options['notify']})"
+        )
+        self.stdout.write(
+            f"witnesses replayed: {', '.join(REPLAYED_WITNESSES)} (not clock, text, speech)"
+        )
+        with tempfile.TemporaryDirectory(prefix="liftoff-replay-") as scratch:
+            events_path = out or Path(scratch) / "events.jsonl"
+            events_path.parent.mkdir(parents=True, exist_ok=True)
+            with override_settings(LAUNCH_LIFTOFF=override), transaction.atomic():
+                result = run_modes_watch(
+                    spec_for,
+                    deps,
+                    clock=clock,
+                    sleep=clock.sleep,
+                    witnesses=_replay_witnesses(settle, clock),
+                    event_path=events_path,
+                )
+                row = (
+                    LiftoffDetection.objects.filter(launch_key=spec.key)
+                    .order_by("-attempt")
+                    .first()
+                )
+                if not options["keep"]:
+                    transaction.set_rollback(True)
+            backend.cost = row.cost_usd if row is not None else Decimal(0)
+            self._print_calls(events_path, rec.frames[0].taken_at, out is not None)
+        self._report(result, row, backend, clock(), options)
+
+    def _stub_notifier(self) -> Callable[[Notification], None]:
+        def notifier(notification: Notification) -> None:
+            self.stdout.write(
+                f"notification: {notification.kind} {notification.launch_name} "
+                f"{notification.lag_note} {notification.detail}".strip()
+            )
+
+        return notifier
+
+    def _print_calls(self, path: Path, first_frame: datetime, kept: bool) -> None:
+        """Replay the event file through a fresh decider and print each call with its frame time
+        and its seconds from the first frame of the recording. The decider reads no clock, so
+        these are the calls of the run."""
+        try:
+            events = read_events(path).events
+            calls = list(replay_calls(events, engine_parts().decider()))
+        except EventLogError as exc:
+            raise CommandError(f"Cannot read the event log: {exc}") from exc
+        except Exception as exc:  # a tree's own error text could hold a pulse value
+            raise CommandError(f"A decision tree failed: {type(exc).__name__}") from exc
+        for event, call in calls:
+            seconds = (call.at - first_frame).total_seconds()
+            self.stdout.write(
+                f"call: {call.kind} at {iso(call.at)} ({seconds:+.1f} s in the recording) "
+                f"signals={','.join(call.signals)} seq={event.seq}"
+            )
+        if not calls:
+            self.stdout.write("call: none")
+        if kept:
+            self.stdout.write(f"events: {len(events)} written to {path}")
