@@ -318,3 +318,13 @@ def test_the_module_imports_no_django_clock_thread_or_logging():
 
 def test_the_trees_package_init_stays_empty():
     assert Path(signals_module.__file__).with_name("__init__.py").stat().st_size == 0
+
+
+def test_the_names_match_the_merged_witnesses():
+    from launch_liftoff.engine.witnesses import clock as clock_module
+    from launch_liftoff.engine.witnesses import text as text_module
+
+    assert signals_module.CLOCK_WITNESS == clock_module.NAME
+    assert signals_module.CLOCK_STOPPED_KIND == clock_module.STOPPED
+    assert signals_module.TEXT_WITNESS == text_module.NAME
+    assert signals_module.TEXT_KIND == text_module.KIND

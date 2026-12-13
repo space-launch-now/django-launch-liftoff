@@ -47,14 +47,14 @@ SIGNAL_SPEECH = "speech"
 SIGNAL_TEXT = "text"
 SIGNAL_RECORD = "record"
 
-# Clock witness (U12, half-done code in Tasks#1878): witness "clock", the state is the kind.
+# Clock witness (U12, merged clock.py): witness "clock", the state is the kind.
 CLOCK_WITNESS = "clock"
 CLOCK_STOPPED_KIND = "stopped"
 # Speech witness (U13, half-done code in Tasks#1879): witness "speech", kind "read".
 SPEECH_WITNESS = "speech"
 SPEECH_READ_KIND = "read"
 SPEECH_HOLD_KEY = "hold"
-# Text witness (U14, hand-back of Tasks#1880): witness "text", kind "text".
+# Text witness (U14, merged text.py): witness "text", kind "text".
 TEXT_WITNESS = "text"
 TEXT_KIND = "text"
 TEXT_HOLD_CARD_KEY = "hold_card"
