@@ -145,6 +145,9 @@ class LaunchSpec:
     streams: Sequence[StreamRef] = ()  # the host picks; the module never searches
     enabled: bool = True  # a host's own off switch for this launch
     status: str | None = None  # the host's Launch Library status; see engine.params
+    # The Launch Library edit time (its ``last_updated``) of the record this spec was read
+    # from, timezone-aware. The truth tracker stores it; ``None`` when the host cannot give it.
+    ll_updated_at: datetime | None = None
 
 
 # --- Stream and model data ---------------------------------------------------------------

@@ -166,14 +166,14 @@ def test_a_net_moved_earlier_moves_the_opening_earlier():
 
 def test_a_net_moved_far_away_just_before_the_opening_stops_it():
     decider = make_decider()
-    assert run(decider, [baseline(0), tick(-31), net_move(0, 300, -31), tick(-30)]) == []
+    assert run(decider, [baseline(0), tick(-31), net_move(0, 250, -31), tick(-30)]) == []
     assert decider.mode == PRE_LAUNCH
 
 
 def test_a_net_pulse_that_arrives_late_still_counts_in_frame_order():
     decider = make_decider()
     # the move has a frame time (-55) before the newest tick (-50) but arrives after it
-    assert run(decider, [baseline(0), tick(-60), tick(-50), net_move(0, 600, -55)]) == []
+    assert run(decider, [baseline(0), tick(-60), tick(-50), net_move(0, 200, -55)]) == []
 
 
 def test_the_net_pulse_is_kept_past_the_late_limit():

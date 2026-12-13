@@ -8,10 +8,9 @@ go to the decider in ``seq`` order, as in the live run, and the decider reads no
 calls are the live calls. Nothing here reads or writes the database.
 
 The mode table and the decision trees come from one function, ``default_engine`` below. It
-returns ``EngineParts``. Until the real trees are registered there (the watch runner, U18), the
-default has none, so it can make no call; ``--engine`` names another function that returns
-``EngineParts``. A pulse value is never printed; ``--detail`` also prints the ``detail`` of each
-call, which a tree writes.
+returns ``EngineParts``: the real mode table and trees of the modes runner, so the calls are the
+live calls. ``--engine`` names another function that returns ``EngineParts``. A pulse value is
+never printed; ``--detail`` also prints the ``detail`` of each call, which a tree writes.
 """
 
 from __future__ import annotations
@@ -78,10 +77,6 @@ class Command(BaseCommand):
             decider = parts.decider()
         except ModeError as exc:
             raise CommandError(f"The engine is not usable: {exc}") from exc
-        if not options["engine"]:
-            self.stderr.write(
-                "note: the default engine has no decision trees; no calls can be made"
-            )
 
         count = 0
         try:

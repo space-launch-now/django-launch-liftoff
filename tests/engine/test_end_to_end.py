@@ -396,3 +396,41 @@ def test_a_hold_then_a_slow_yes_then_two_fast_yes_looks_gives_hold_then_liftoff(
 
     assert result.outcome == "liftoff"
     assert launch.kinds() == ["hold", "liftoff"]
+
+
+def test_a_retried_hold_from_the_clock_keeps_its_signal_names(live):
+    launch = Launch(-60, hold_then_resume_then_liftoff())
+    launch.run()
+    event = LiftoffEvent.objects.get()
+
+    assert retry_event_notification(event.pk, launch.deps) is True
+
+    assert launch.sent[0].signals == ("clock",)
+    assert launch.sent[-1].kind == "hold"
+    assert launch.sent[-1].signals == ("clock",)
+
+
+def test_a_retried_hold_from_the_record_says_from_the_record(live):
+    def spec_over(spec, now):
+        return replace(spec, status="Hold") if now >= sec(-20) else spec
+
+    launch = Launch(-60, {}, stop_after=60, spec_over=spec_over)
+    launch.run()
+    event = LiftoffEvent.objects.get()
+
+    assert retry_event_notification(event.pk, launch.deps) is True
+
+    assert [n.signals for n in launch.sent] == [("from the record",), ("from the record",)]
+
+
+def test_a_retried_hold_still_has_its_signals_after_the_watch_ended(live):
+    script = {"clock": [stopped(-40)], "speech": [called_off(-20)]}
+    launch = Launch(-60, script)
+    launch.run()
+    assert launch.row().state == "done"
+    event = LiftoffEvent.objects.get()
+
+    retry_event_notification(event.pk, launch.deps)
+
+    assert launch.kinds() == ["hold", "scrub", "hold"]
+    assert launch.sent[-1].signals == ("clock",)

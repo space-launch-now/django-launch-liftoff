@@ -20,6 +20,10 @@ outcome ``scrub`` and the level of the call. ``hold`` writes one event row and s
 notice (a second hold is a second row); leaving ``HOLD`` resolves the open holds. The watch
 goes on after a hold. ``climb_out_of_span`` is logged and never a notice. A mode change starts
 and stops witnesses.
+A call has no level of its own (U29, D35): each call the runner takes goes into
+``progress["extra"]["engine"]["calls"]`` with its kind, its frame time and the state of the light
+and motion wires at that time (the newest pulse at or before it: ``true``, ``false``, or ``null``
+when the wire never pulsed). The row of a liftoff keeps no confidence; a scrub keeps its level.
 ``EndWatch`` ends the row with an outcome the module already has (see ``outcome_for_end``).
 
 The stream is searched for only while none is bound (see ``_ensure_stream``): the 30 s probe of
@@ -31,9 +35,11 @@ engine="modes")``.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import re
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -65,6 +71,7 @@ from launch_liftoff.engine.witnesses.look import LOOK_ERROR, LOOK_KIND, LookWitn
 from launch_liftoff.engine.witnesses.record import RecordSampler
 from launch_liftoff.engine.witnesses.speech import SPEECH, speech_factory
 from launch_liftoff.engine.witnesses.tick import Ticker
+from launch_liftoff.engine.witnesses.wires import light_factory, motion_factory
 from launch_liftoff.errors import BudgetExceeded
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
 from launch_liftoff.types import Deps, LaunchSpec, LiveStream, WatchResult
@@ -113,6 +120,8 @@ STATUS_EXIT_OUTCOME = "host_closed"
 IN_FLIGHT_LIMIT_OUTCOME = "timeout"
 END_LIFTOFF = "liftoff"
 END_IN_FLIGHT_LIMIT = "in_flight_limit"
+LIGHT, MOTION = countdown.WIRE_NAMES
+_WIRE_KEEP = 120  # pulses kept for each wire: about two minutes at one pulse a second
 
 
 def outcome_for_end(reason: str) -> str:
@@ -168,6 +177,30 @@ def engine_parts(params: EngineParams | None = None) -> EngineParts:
     return EngineParts(ModeTable(DEFAULT_ROWS, trees), trees, params, keep_latest)
 
 
+class _WireLog:
+    """The ``light`` and ``motion`` pulses the loop has seen, to read the wire state at a call."""
+
+    def __init__(self) -> None:
+        self._seen: dict[str, deque[Pulse]] = {
+            name: deque(maxlen=_WIRE_KEEP) for name in countdown.WIRE_NAMES
+        }
+
+    def note(self, pulse: Pulse) -> None:
+        if pulse.witness == pulse.kind and pulse.witness in self._seen:
+            self._seen[pulse.witness].append(pulse)
+
+    def at(self, when: datetime) -> dict[str, bool | None]:
+        """For each wire: ``on`` of its newest pulse with a frame time at or before ``when``;
+        None when it has none (the witness did not run, or had not pulsed yet)."""
+        state: dict[str, bool | None] = {}
+        for name, pulses in self._seen.items():
+            newest = countdown.newest_wire_pulse((p for p in pulses if p.frame_at <= when), name)
+            state[name] = (
+                None if newest is None else newest.value.get(countdown.WIRE_ON_KEY) is True
+            )
+        return state
+
+
 # --- The witnesses ---------------------------------------------------------------------------
 
 
@@ -219,14 +252,19 @@ def _speech_witness(ctx: WitnessContext) -> WitnessFactory | None:
     )
 
 
+def _wires_installed() -> bool:
+    """True when the optional extra ``wires`` is there (``numpy`` and ``cv2``)."""
+    return all(importlib.util.find_spec(name) is not None for name in ("numpy", "cv2"))
+
+
 def default_witnesses(ctx: WitnessContext) -> Witnesses:
     """The witnesses of the real engine, built for one stream.
 
-    The look, the slow look of ``HOLD``, the clock and the text witness need a frame feed; the
+    The look, the slow look of ``HOLD``, the clock, the text witness and the ``light`` and
+    ``motion`` wires need a frame feed; the wires also need the optional extra ``wires``. The
     speech witness needs an audio path and a transcriber. A witness the stream or the host
     cannot give is skipped with one warning, and the watch goes on. The table also names
-    ``stream_live``, ``light`` and ``motion``; they have no factory yet, so the group skips
-    them (the wire units add them).
+    ``stream_live``; it has no factory yet, so the group skips it.
     """
     factories: dict[str, WitnessFactory] = {}
     feed = None
@@ -244,8 +282,20 @@ def default_witnesses(ctx: WitnessContext) -> Witnesses:
             feed, ctx.deps.vision, ctx.params, on_reply=_charge(ctx.meter), now=ctx.clock
         )
         factories[text_witness.NAME] = text_witness.text_witness_factory(
-            feed, ctx.deps.vision, ctx.params.text_read_every_s, clock=ctx.clock
+            feed,
+            ctx.deps.vision,
+            ctx.params.text_read_every_s,
+            clock=ctx.clock,
+            on_reply=_charge(ctx.meter),
         )
+        if _wires_installed():
+            factories[LIGHT] = light_factory(feed, now=ctx.clock)
+            factories[MOTION] = motion_factory(feed, now=ctx.clock)
+        else:
+            logger.warning(
+                "the extra 'wires' (numpy, opencv-python-headless) is not installed; "
+                "the light and motion wires do not run"
+            )
     speech = _speech_witness(ctx)
     if speech is not None:
         factories[SPEECH] = speech
@@ -359,6 +409,8 @@ class _Watch:
         self._group = WitnessGroup(self._intake, self._registry, now=clock)
         self._sampler = RecordSampler()
         self._ticker = Ticker()
+        self._wires = _WireLog()
+        self._calls: list[dict[str, Any]] = []
         self._stream: LiveStream | None = None
         self._feed: FrameFeedLike | None = None
         self._next_acquire: datetime | None = None
@@ -561,9 +613,11 @@ class _Watch:
         end: EndWatch | None = None
         changed = False
         failure: _Ending | None = None  # a limit or a tree failure; a liftoff call beats it
+        called: list[Call] = []  # every call of this batch; the wires are read once it is drained
         for event in self._intake.drain():
             if self._writer is not None:
                 self._writer.put(event)
+            self._wires.note(event.pulse)  # also after a call: a wire pulse of the same batch
             if final is not None or failure is not None:
                 continue  # the watch is ending: the event only goes to the file
             failure = self._account(event)
@@ -577,6 +631,7 @@ class _Watch:
             self._tree_errors = 0
             for action in actions:
                 if isinstance(action, Call):
+                    called.append(action)
                     if action.kind in _FINAL_CALLS and final is None:
                         final = action
                     elif action.kind == CALL_HOLD:
@@ -598,6 +653,8 @@ class _Watch:
                     if action.mode != HOLD:
                         self._row.close_holds(self._clock())
                     changed = True
+        for call in called:
+            self._note_call(call)
         if changed:
             self._apply_mode()
             self._checkpoint(self._clock())
@@ -615,6 +672,12 @@ class _Watch:
                 self._decider.mode,
             )
         return None
+
+    def _note_call(self, call: Call) -> None:
+        """Keep the call with the state of the wires at its frame time (U29, D35)."""
+        self._calls.append(
+            {"kind": call.kind, "at": iso(call.at), "wires": self._wires.at(call.at)}
+        )
 
     def _account(self, event: Event) -> _Ending | None:
         """Count the look errors in a row (VISION_ERRORS_MAX) and read the budget error."""
@@ -662,6 +725,8 @@ class _Watch:
         }
         if self._in_flight_at is not None:
             state["in_flight_at"] = iso(self._in_flight_at)
+        if self._calls:
+            state["calls"] = list(self._calls)
         if end is not None:
             state["end"] = end
         return state
@@ -764,7 +829,11 @@ def make_runner(
 
     ``event_dir`` is the hook for the event files: no setting names one today, so the host that
     wants them passes a folder here. Each launch and attempt gets its own file in it.
+
+    ``params`` is the fallback. A ``params`` that ``watch_launch`` passes to the runner (built from
+    the settings when the watch starts) wins over it.
     """
+    bound_params = params
 
     def runner(
         spec_for: Callable[[], LaunchSpec | None],
@@ -773,6 +842,7 @@ def make_runner(
         clock: Callable[[], datetime],
         sleep: Callable[[float], None],
         stop: Any,
+        params: EngineParams | None = None,
     ) -> WatchResult:
         return run_modes_watch(
             spec_for,
@@ -780,7 +850,7 @@ def make_runner(
             clock=clock,
             sleep=sleep,
             stop=stop,
-            params=params,
+            params=params if params is not None else bound_params,
             witnesses=witnesses,
             event_dir=event_dir,
         )

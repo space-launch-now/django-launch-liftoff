@@ -25,6 +25,13 @@ def _status_key(raw: str | None) -> str | None:
     return launch_status_name(raw) or raw
 
 
+def _with_edit_time(value: dict, spec: LaunchSpec) -> dict:
+    """Add ``ll_updated_at`` (the Launch Library edit time) when the host gave it."""
+    if spec.ll_updated_at is not None:
+        value["ll_updated_at"] = iso(spec.ll_updated_at)
+    return value
+
+
 class RecordSampler:
     """Not thread-safe: the loop thread is the only caller."""
 
@@ -38,7 +45,9 @@ class RecordSampler:
         ``record.status`` (``from_record`` is always true: it is the host's status, not a
         witness's), a ``record.net`` (``old``, ``new`` and ``delta_s``, ``new`` minus
         ``old``) and a ``record.open``, in that order. ``frame_at`` and ``arrived_at`` are
-        ``now``. Raises ValueError for a naive ``now`` and then keeps its last values.
+        ``now``. A spec with ``ll_updated_at`` adds that time (ISO text) to the baseline, status and
+        net pulses; one without leaves the key out. Raises ValueError for a naive ``now`` and then
+        keeps its last values.
         """
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be a timezone-aware time, got a naive one")
@@ -47,7 +56,9 @@ class RecordSampler:
             return [
                 self._pulse(
                     "record.baseline",
-                    {"status": spec.status, "net": iso(spec.net), "open": spec.open},
+                    _with_edit_time(
+                        {"status": spec.status, "net": iso(spec.net), "open": spec.open}, spec
+                    ),
                     now,
                 )
             ]
@@ -56,7 +67,9 @@ class RecordSampler:
             pulses.append(
                 self._pulse(
                     "record.status",
-                    {"old": previous.status, "new": spec.status, "from_record": True},
+                    _with_edit_time(
+                        {"old": previous.status, "new": spec.status, "from_record": True}, spec
+                    ),
                     now,
                 )
             )
@@ -64,11 +77,14 @@ class RecordSampler:
             pulses.append(
                 self._pulse(
                     "record.net",
-                    {
-                        "old": iso(previous.net),
-                        "new": iso(spec.net),
-                        "delta_s": (spec.net - previous.net).total_seconds(),
-                    },
+                    _with_edit_time(
+                        {
+                            "old": iso(previous.net),
+                            "new": iso(spec.net),
+                            "delta_s": (spec.net - previous.net).total_seconds(),
+                        },
+                        spec,
+                    ),
                     now,
                 )
             )

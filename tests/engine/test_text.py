@@ -320,3 +320,42 @@ def test_a_frame_older_than_the_last_one_read_is_skipped():
     w.read_once(out.append)
     feed.push(frame(1))
     assert w.read_once(out.append) is False
+
+
+# --- cost --------------------------------------------------------------------------------
+
+
+def test_the_cost_of_each_read_reaches_the_reply_callback():
+    seen = []
+    w, feed, _, _ = make([("{}", 10, 2), (reply(), 1200, 60)], [frame(0)], on_reply=seen.append)
+
+    w.read_once(lambda p: None)  # a reply that did not parse still cost money
+    feed.push(frame(5))
+    w.read_once(lambda p: None)
+
+    assert [(r.tokens_in, r.tokens_out) for r in seen] == [(10, 2), (1200, 60)]
+
+
+def test_a_failed_read_costs_nothing_and_does_not_reach_the_reply_callback():
+    seen = []
+    out = []
+    w, _, _, _ = make([VisionError("down")], [frame(0)], on_reply=seen.append)
+
+    w.read_once(out.append)
+
+    assert seen == []
+    assert out[0].kind == ERROR_KIND
+
+
+def test_the_factory_and_the_register_helper_pass_the_reply_callback():
+    seen = []
+    clock = Clock()
+    feed = FrameFeed(clock)
+    feed.push(frame(0))
+    vision = RecordedVision([("{}", 7, 3)])
+    registry = WitnessRegistry()
+    register_text_witness(registry, feed, vision, clock=clock, on_reply=seen.append)
+
+    registry.get(NAME)().read_once(lambda p: None)
+
+    assert [(r.tokens_in, r.tokens_out) for r in seen] == [(7, 3)]

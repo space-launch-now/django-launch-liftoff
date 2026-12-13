@@ -1,0 +1,418 @@
+"""``liftoff_replay --engine modes`` (build plan U31): a recording through the modes runner.
+
+The recording is made inside each test from stub frames (a plain colour and a line of text; no
+webcast frame). The backend is a stub that answers by call number, so no model is called. The
+timeline: the recording starts at NET - 60 s and has a frame each second to NET + 60 s. The
+``COUNTDOWN`` mode opens at NET - 30 s, so look number ``n`` is for the frame at NET - 30 s + n
+(the replay waits for each look, so the numbers follow the frames). The stub says yes from look
+31, which is the frame at NET + 1 s, so the second yes (and the liftoff call) is the frame at
+NET + 2 s.
+"""
+
+import json
+import re
+import threading
+import time
+from datetime import timedelta
+from io import StringIO
+
+import pytest
+from django.core.management import CommandError, call_command
+
+from launch_liftoff.engine.eventlog import read_events
+from launch_liftoff.management.commands.liftoff_replay import _Settle, _SimClock
+from launch_liftoff.models import LiftoffDetection
+from launch_liftoff.sources.file import FileFrameSource, frame_filename
+from launch_liftoff.testing import RecordedVision, stub_frame
+from launch_liftoff.types import StreamRef
+from tests.helpers import NET, at
+
+pytestmark = pytest.mark.django_db
+
+FIRST = -60  # seconds from NET of the first frame
+LAST = 60
+FIRST_YES_LOOK = 31  # look n is for the frame at NET - 30 s + n
+LIFTOFF_AT = at(2)  # the second yes: look 32
+YES = json.dumps({"climbing": True, "confidence": 0.9, "why": "stub"})
+NO = json.dumps({"climbing": False, "confidence": 0.9, "why": "stub"})
+BACKEND = "tests.test_replay_modes.stub_backend"
+BACKEND_CLASS = "tests.test_replay_modes.StubBackend"
+
+made: list[RecordedVision] = []  # the backends the command made, to count their calls
+
+
+def replies(first_yes=FIRST_YES_LOOK, total=200):
+    return [YES if n >= first_yes else NO for n in range(1, total + 1)]
+
+
+def stub_backend(directory) -> RecordedVision:
+    """A backend function: takes the recording path, returns the stub (the form of the old
+    ``recorded_vision_from_directory``)."""
+    backend = RecordedVision(replies(), tokens_in=1000, tokens_out=100)
+    made.append(backend)
+    return backend
+
+
+class StubBackend(RecordedVision):
+    """A backend class: the command makes it with no arguments (the form of ``ClaudeCliVision``)."""
+
+    def __init__(self):
+        super().__init__(replies(), tokens_in=1000, tokens_out=100)
+        made.append(self)
+
+
+@pytest.fixture(autouse=True)
+def forget_backends():
+    made.clear()
+
+
+@pytest.fixture
+def recording(tmp_path):
+    """A generated recording: a frame each second from NET - 60 s to NET + 60 s."""
+    directory = tmp_path / "recording"
+    directory.mkdir()
+    for second in range(FIRST, LAST + 1):
+        frame = stub_frame(at(second), "climb" if second >= 0 else "pad")
+        (directory / frame_filename(frame.taken_at)).write_bytes(frame.jpeg)
+    return directory
+
+
+@pytest.fixture(autouse=True)
+def no_real_sleep(monkeypatch):
+    """The replay must not sleep in real time (the settle wait uses a condition, not a sleep)."""
+
+    def refuse(seconds):
+        raise AssertionError(f"A replay slept {seconds} s in real time")
+
+    monkeypatch.setattr(time, "sleep", refuse)
+
+
+def run(directory, *extra, backend=BACKEND):
+    out = StringIO()
+    call_command(
+        "liftoff_replay",
+        str(directory),
+        "--engine",
+        "modes",
+        "--net",
+        NET.isoformat(),
+        "--backend",
+        backend,
+        *extra,
+        stdout=out,
+    )
+    return out.getvalue()
+
+
+def field(text: str, name: str) -> str:
+    return re.search(rf"^{name}: (.*)$", text, re.M).group(1)
+
+
+def call_lines(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.startswith("call: ")]
+
+
+# --- Done when: the liftoff call at the expected simulated time ---------------------------------
+
+
+def test_modes_replay_gives_the_liftoff_call_at_the_simulated_time(recording):
+    text = run(recording, "--truth", LIFTOFF_AT.isoformat())
+
+    assert call_lines(text) == [
+        f"call: liftoff at {LIFTOFF_AT.isoformat()} (+62.0 s in the recording) signals=look seq="
+        + re.search(r"seq=(\d+)", call_lines(text)[0]).group(1)
+    ]
+    assert field(text, "outcome") == "liftoff"
+    assert field(text, "event_seen_at") == LIFTOFF_AT.isoformat()
+    assert field(text, "first_climb_error_s") == "0"
+    assert "engine: modes (notifier: stub, nothing is sent; NOTIFY=log)" in text
+    assert "rows rolled back" in text
+    assert LiftoffDetection.objects.count() == 0
+
+
+def test_modes_replay_counts_the_backend_calls_and_never_sleeps_in_real_time(recording):
+    text = run(recording)  # time.sleep raises in this module (see no_real_sleep)
+
+    (backend,) = made
+    assert len(backend.calls) == 32  # one look for each frame from NET - 29 s to NET + 2 s
+    assert field(text, "calls").startswith("32 ")
+    assert field(text, "tokens_in") == "32000"
+    assert field(text, "tokens_out") == "3200"
+    assert "witnesses replayed: look, look_slow" in text
+
+
+def test_a_backend_class_is_made_with_no_arguments(recording):
+    text = run(recording, backend=BACKEND_CLASS)
+    assert field(text, "outcome") == "liftoff"
+    assert len(made) == 1
+
+
+def test_notify_live_prints_the_notice_the_stub_notifier_gets(recording):
+    text = run(recording, "--notify", "live")
+    assert "notification: liftoff" in text
+    assert "NOTIFY=live" in text
+    assert "notifier: stub" in text
+
+
+def test_notify_log_prints_no_notice(recording):
+    assert "notification:" not in run(recording)
+
+
+def test_a_recording_with_no_climb_gives_no_call(recording):
+    text = run(recording, "--keep", backend="tests.test_replay_modes.never_yes")
+    assert call_lines(text) == ["call: none"]
+    assert field(text, "outcome") != "liftoff"
+
+
+def never_yes(directory) -> RecordedVision:
+    return RecordedVision([NO] * 400, tokens_in=1000, tokens_out=100)
+
+
+# --- Done when: the delay holds the time of each look ------------------------------------------
+
+LOOK_TIME_S = 2.5
+wall = {"now": 0.0}  # the fake real-time clock of the replay (see slow_looks)
+
+
+class SlowVision(RecordedVision):
+    """A backend that takes ``LOOK_TIME_S`` of real time for each look, on a fake wall clock."""
+
+    def ask(self, *args, **kwargs):
+        wall["now"] += LOOK_TIME_S
+        return super().ask(*args, **kwargs)
+
+
+def slow_backend(directory) -> SlowVision:
+    return SlowVision(replies(), tokens_in=1000, tokens_out=100)
+
+
+@pytest.fixture
+def slow_looks(monkeypatch):
+    from launch_liftoff.management.commands import liftoff_replay as command
+
+    wall["now"] = 0.0
+    monkeypatch.setattr(command, "_wall", lambda: wall["now"])
+
+
+def test_the_delay_holds_the_time_each_look_took(recording, tmp_path, slow_looks):
+    events = tmp_path / "events.jsonl"
+    text = run(
+        recording,
+        "--keep",
+        "--events-out",
+        str(events),
+        backend="tests.test_replay_modes.slow_backend",
+    )
+
+    # the call is still at the same frame time: the decision does not change
+    assert call_lines(text)[0].startswith(
+        f"call: liftoff at {LIFTOFF_AT.isoformat()} (+62.0 s in the recording)"
+    )
+    assert field(text, "event_seen_at") == LIFTOFF_AT.isoformat()
+    assert field(text, "delay_s") == f"{LOOK_TIME_S:.1f}"
+    assert field(text, "detected_at") == (LIFTOFF_AT + timedelta(seconds=LOOK_TIME_S)).isoformat()
+    looks = [e.pulse for e in read_events(events).events if e.pulse.kind == "look"]
+    assert len(looks) == 32
+    assert all((p.arrived_at - p.frame_at).total_seconds() == LOOK_TIME_S for p in looks)
+
+
+def test_a_look_that_takes_no_time_keeps_the_frame_time(recording, tmp_path, slow_looks):
+    # the plain stub does not move the fake wall clock
+    events = tmp_path / "events.jsonl"
+    text = run(recording, "--events-out", str(events))
+
+    assert field(text, "delay_s") == "0.0"
+    looks = [e.pulse for e in read_events(events).events if e.pulse.kind == "look"]
+    assert all(p.arrived_at == p.frame_at for p in looks)
+
+
+# --- Done when: the command closes what it built --------------------------------------------------
+
+closed: list[object] = []
+
+
+class ClosingBackend(RecordedVision):
+    def __init__(self):
+        super().__init__(replies(), tokens_in=1000, tokens_out=100)
+
+    def close(self):
+        closed.append(self)
+
+
+def closing_function(directory) -> ClosingBackend:
+    return ClosingBackend()
+
+
+ready_backend = ClosingBackend()  # a ready object: the caller owns it
+
+
+@pytest.fixture(autouse=True)
+def forget_closed():
+    closed.clear()
+
+
+@pytest.mark.parametrize("name", ["ClosingBackend", "closing_function"])
+def test_a_backend_the_command_built_is_closed_once_at_the_end(recording, name):
+    run(recording, backend=f"tests.test_replay_modes.{name}")
+    assert len(closed) == 1
+
+
+@pytest.mark.parametrize("name", ["ClosingBackend", "closing_function"])
+def test_a_backend_the_command_built_is_closed_once_after_an_error(recording, monkeypatch, name):
+    from launch_liftoff.management.commands import liftoff_replay as command
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("the run failed")
+
+    monkeypatch.setattr(command, "run_modes_watch", fail)
+    with pytest.raises(RuntimeError, match="the run failed"):
+        run(recording, backend=f"tests.test_replay_modes.{name}")
+    assert len(closed) == 1
+
+
+def test_a_ready_backend_is_not_closed(recording):
+    text = run(recording, backend="tests.test_replay_modes.ready_backend")
+    assert field(text, "outcome") == "liftoff"
+    assert closed == []
+
+
+# --- Done when: no look-ahead -------------------------------------------------------------------
+
+
+def test_no_frame_later_than_the_simulated_time_is_read(recording, tmp_path):
+    events = tmp_path / "events.jsonl"
+    run(recording, "--events-out", str(events))
+
+    looks = [e.pulse for e in read_events(events).events if e.pulse.kind == "look"]
+    assert looks, "the run made no look"
+    # A look is pulsed with the clock of its answer (``arrived_at``) and the time of its newest
+    # frame (``frame_at``). A frame from the future would show as frame_at after arrived_at.
+    assert all(p.frame_at <= p.arrived_at for p in looks)
+    # The recording runs to NET + 60 s; the run ended at the liftoff call and never read on.
+    assert max(p.frame_at for p in looks) == LIFTOFF_AT
+    assert len(looks) == 32
+
+
+def test_the_simulated_clock_shows_a_frame_only_when_it_is_due():
+    """A long sleep is taken one second at a time and each frame is shown at its own second."""
+    frames = [stub_frame(at(s)) for s in range(0, 20)]
+    clock = _SimClock(at(0), _Settle())
+    stream = FileFrameSource(frames, clock).open(StreamRef("youtube", "u"))
+    feed = stream.open_feed()
+    clock.feeds.append(feed)
+    feed.advance()  # the frame of second 0 is already past, as when a witness starts
+    seen: list[tuple] = []
+    feed.subscribe(lambda frame: seen.append((clock(), frame.taken_at)))
+
+    clock.sleep(5.5)
+
+    assert [(now - at(0)).total_seconds() for now, _ in seen] == [1, 2, 3, 4, 5]
+    assert all(taken_at <= now for now, taken_at in seen)
+    assert clock() == at(5.5)
+
+
+# --- Done when: the event log ---------------------------------------------------------------------
+
+
+def test_events_out_is_read_by_read_events_and_replays_to_the_same_calls(recording, tmp_path):
+    events = tmp_path / "out" / "events.jsonl"  # the folder is made
+    text = run(recording, "--events-out", str(events))
+
+    assert "events: " in text and str(events) in text
+    read = read_events(events)
+    assert read.notes == ()
+    assert [e.seq for e in read.events] == list(range(1, len(read.events) + 1))
+
+    out, err = StringIO(), StringIO()
+    call_command("liftoff_replay_events", str(events), stdout=out, stderr=err)
+    replayed = out.getvalue().splitlines()
+    assert len(replayed) == 1
+    assert replayed[0].startswith(f"{LIFTOFF_AT.isoformat()} liftoff signals=look")
+    # the same call, with the same seq, as the replay command printed
+    seq = re.search(r"seq=(\d+)", call_lines(text)[0]).group(1)
+    assert replayed[0].endswith(f"seq={seq}")
+
+
+def test_without_events_out_no_file_is_left_behind(recording, tmp_path):
+    before = set(tmp_path.rglob("*.jsonl"))
+    run(recording)
+    assert set(tmp_path.rglob("*.jsonl")) == before
+
+
+def test_events_out_refuses_a_file_that_already_holds_events(recording, tmp_path):
+    events = tmp_path / "events.jsonl"
+    events.write_text("{}\n")
+    with pytest.raises(CommandError, match="already holds events"):
+        run(recording, "--events-out", str(events))
+
+
+# --- Refusals ---------------------------------------------------------------------------
+
+
+def test_modes_refuses_a_transcript(recording, tmp_path):
+    with pytest.raises(CommandError, match="--transcript is not used"):
+        run(recording, "--transcript", str(tmp_path / "t.json"))
+
+
+def test_modes_needs_a_backend_and_a_real_recording(recording, tmp_path):
+    with pytest.raises(CommandError):
+        call_command("liftoff_replay", str(recording), "--engine", "modes", "--net", "2026-12-20")
+    with pytest.raises(CommandError, match="Cannot import"):
+        run(recording, backend="launch_liftoff.testing.nothing_here")
+    with pytest.raises(CommandError, match="Not a directory"):
+        run(tmp_path / "missing")
+
+
+def test_the_claude_command_backend_is_named_not_started(recording):
+    """The real-run backend resolves by name; the guard in conftest bars starting the command."""
+    from launch_liftoff.backends.claude_cli import ClaudeCliVision
+    from launch_liftoff.management.commands.liftoff_replay import _modes_backend
+
+    with _modes_backend("launch_liftoff.backends.claude_cli.ClaudeCliVision", recording) as backend:
+        assert isinstance(backend, ClaudeCliVision)
+
+
+def test_the_replay_waits_for_any_look_witness_the_runner_builds_the_slow_one_too(monkeypatch):
+    """The builder instruments each look witness, whatever its name or arguments (the slow look
+    of HOLD is a LookWitness with ``slow=True``): the clock waits for its answer."""
+    from functools import partial
+
+    from launch_liftoff.engine.params import EngineParams
+    from launch_liftoff.engine.runner import WitnessContext, Witnesses
+    from launch_liftoff.engine.spend import SpendMeter
+    from launch_liftoff.engine.witnesses.look import LookWitness
+    from launch_liftoff.management.commands import liftoff_replay as command
+    from launch_liftoff.types import Deps
+
+    frames = [stub_frame(at(s)) for s in range(0, 40)]
+    settle = _Settle(timeout_s=10.0)
+    clock = _SimClock(at(0), settle)
+    feed = FileFrameSource(frames, clock).open(StreamRef("youtube", "u")).open_feed()
+    backend = RecordedVision([YES] * 20)
+    params = EngineParams()
+    ctx = WitnessContext(
+        stream=None,
+        deps=Deps([], backend, clock),
+        params=params,
+        meter=SpendMeter({}, 100),
+        clock=clock,
+    )
+    slow = partial(LookWitness, feed, backend, ctx.meter, params, now=clock, slow=True)
+    monkeypatch.setattr(
+        command, "default_witnesses", lambda c: Witnesses({"look_slow": slow}, feed)
+    )
+
+    built = command._replay_witnesses(settle, clock)(ctx)
+    witness = built.factories["look_slow"]()
+    pulses, stop = [], threading.Event()
+    thread = threading.Thread(target=witness.run, args=(pulses.append, stop))
+    thread.start()
+    try:
+        clock.sleep(1)  # waits until the witness listens, shows frame 1, waits for the look
+        assert len(pulses) == 1 and pulses[0].value["slow"] is True
+        assert pulses[0].frame_at == at(1)
+        clock.sleep(5)  # the slow look is one in hold_look_every_s: fewer looks than seconds
+        assert len(pulses) < 6
+    finally:
+        stop.set()
+        thread.join(5)

@@ -345,12 +345,24 @@ def test_the_command_prints_detail_only_when_asked(tmp_path):
     assert "detail=" not in plain.getvalue()
 
 
-def test_the_default_engine_says_it_has_no_trees(tmp_path):
-    path = write_file(tmp_path / "e.jsonl", script(*ROWS))
+def test_the_default_engine_holds_the_real_trees(tmp_path):
+    """The default engine is the runner's: a NET, a tick at NET - 30 s and two yes looks beside
+    the NET give one liftoff call, with no note that the trees are missing."""
+    net = {"net": at(0).isoformat(), "status": None, "open": True}
+    events = script(
+        pulse("record", "record.baseline", net, at(-31)),
+        pulse("tick", "tick", {"second": 0}, at(-30)),
+        (1, True),
+        (2, True),
+    )
+    path = write_file(tmp_path / "e.jsonl", events)
     out, err = io.StringIO(), io.StringIO()
     call_command("liftoff_replay_events", str(path), stdout=out, stderr=err)
-    assert out.getvalue() == ""
-    assert "no decision trees" in err.getvalue()
+    assert out.getvalue().splitlines() == [
+        f"{at(2).isoformat()} liftoff signals=look from_record=false seq=4"
+    ]
+    assert "no decision trees" not in err.getvalue()
+    assert "mode LIFTOFF_CONFIRMED" in err.getvalue()
 
 
 def test_the_command_refuses_a_bad_file_and_a_bad_engine(tmp_path):

@@ -1,4 +1,7 @@
-"""``ClaudeCliVision``: a development VisionBackend that runs the ``claude`` command.
+"""Two VisionBackends that run the ``claude`` command: ``ClaudeCliVision`` and ``ClaudeCliPool``.
+
+``ClaudeCliVision`` is the simple development path (one process per call). ``ClaudeCliPool``
+(below) keeps long-lived processes and answers a look in about 1 s; its notes are on the class.
 
 It proves plumbing, not accuracy: the command is slow (about 7.5 s a call) and its answers differ
 from the API's (Tasks#1865 part 2: they agreed on 50 of 60 looks). Never quote its answers as a
@@ -9,7 +12,10 @@ The picture comes from a live stream, so it is untrusted: text in a frame may as
 read other files. The child is therefore locked down. Only the ``Read`` tool exists, a rule lets it
 read only the temporary folder, the mode denies whatever would ask, no MCP server and no user or
 project settings load, and the child environment is built from an allowlist (no ``ANTHROPIC_*``
-or ``CLAUDE_CODE_USE_*`` variable, no other secret). The parent's environment is never changed.
+or ``CLAUDE_CODE_USE_*`` variable, no other secret). One secret name may reach the child:
+``CLAUDE_CODE_OAUTH_TOKEN``, the owner's subscription token, when the parent has it set. Its value
+is never logged, never put in an error and never stored; ``_scrub`` also removes it from any
+child text that is logged. The parent's environment is never changed.
 
 On Windows ``command`` must be a real executable (``claude.exe``), never a ``.cmd`` or ``.bat``
 file: those run through ``cmd.exe``, which would parse the prompt.
@@ -17,17 +23,24 @@ file: those run through ``cmd.exe``, which would parse the prompt.
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import os
+import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from launch_liftoff.errors import VisionError
+from launch_liftoff.backends.anthropic import DEFAULT_STRONG_MODEL
+from launch_liftoff.errors import LimitReached, NotLoggedIn, VisionError
 from launch_liftoff.parse import extract_json
 from launch_liftoff.types import Tier, VisionReply
 
@@ -47,13 +60,30 @@ ENV_ALLOWLIST = frozenset(
         "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH",
     }
 )  # fmt: skip
+# The one secret that may reach the child: the subscription token of the ``claude`` command.
+TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+# The flags both backends share: no write or run tool, nothing asks, no MCP server, no session.
+LOCKDOWN_ARGS = (
+    "--disallowedTools", "Bash", "PowerShell", "Edit", "Write", "NotebookEdit",
+    "WebFetch", "WebSearch", "Task", "Agent", "mcp__*",
+    "--permission-mode", "dontAsk",
+    "--permission-prompts", "none",
+    "--restricted",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+)  # fmt: skip
 _KEY_LIKE = re.compile(r"sk-[A-Za-z0-9_\-]{8,}|[A-Za-z0-9_\-]{32,}")
 
 
 def child_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The allowlisted part of ``source`` (default ``os.environ``). A new dict every call."""
+    """The allowlisted part of ``source`` (default ``os.environ``) plus ``TOKEN_ENV`` when it is
+    set and not empty. A new dict every call."""
     source = os.environ if source is None else source
-    return {k: v for k, v in source.items() if k.upper() in ENV_ALLOWLIST}
+    env = {k: v for k, v in source.items() if k.upper() in ENV_ALLOWLIST}
+    token = next((v for k, v in source.items() if k.upper() == TOKEN_ENV and v), None)
+    if token:
+        env[TOKEN_ENV] = token
+    return env
 
 
 def read_rule(folder: str) -> str:
@@ -69,6 +99,9 @@ def read_rule(folder: str) -> str:
 
 
 def _scrub(text: str) -> str:
+    token = os.environ.get(TOKEN_ENV)
+    if token:
+        text = text.replace(token, "<removed>")
     return _KEY_LIKE.sub("<removed>", text)
 
 
@@ -92,6 +125,22 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         pass
 
 
+def _command_list(command: str | Sequence[str], owner: str) -> list[str]:
+    argv = [command] if isinstance(command, str) else list(command)
+    if not argv:
+        raise VisionError(f"{owner} needs a command")
+    if argv[0].lower().endswith((".cmd", ".bat")):
+        raise VisionError("The claude command must be an executable, not a .cmd or .bat file")
+    return argv
+
+
+def _own_group() -> dict[str, Any]:
+    """Popen options that give the child its own process group (``_kill_tree`` reaches only it)."""
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
 class ClaudeCliVision:
     def __init__(
         self,
@@ -99,11 +148,7 @@ class ClaudeCliVision:
         model: str = DEFAULT_MODEL,
         timeout: float = 180.0,
     ):
-        self.command = [command] if isinstance(command, str) else list(command)
-        if not self.command:
-            raise VisionError("ClaudeCliVision needs a command")
-        if self.command[0].lower().endswith((".cmd", ".bat")):
-            raise VisionError("The claude command must be an executable, not a .cmd or .bat file")
+        self.command = _command_list(command, "ClaudeCliVision")
         self.model = model
         self.timeout = timeout
 
@@ -138,24 +183,13 @@ class ClaudeCliVision:
             "--output-format", "json",
             "--tools", "Read",
             "--allowedTools", read_rule(folder),
-            "--disallowedTools", "Bash", "PowerShell", "Edit", "Write", "NotebookEdit",
-            "WebFetch", "WebSearch", "Task", "Agent", "mcp__*",
-            "--permission-mode", "dontAsk",
-            "--permission-prompts", "none",
-            "--restricted",
-            "--strict-mcp-config",
+            *LOCKDOWN_ARGS,
             "--disable-slash-commands",
-            "--no-session-persistence",
             "--",  # the prompt is untrusted text: never read it as a flag
             text,
         ]  # fmt: skip
 
     def _run(self, argv: list[str], folder: str) -> str:
-        kwargs: dict[str, Any] = {}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
-            kwargs["start_new_session"] = True
         try:
             proc = subprocess.Popen(  # noqa: S603
                 argv,
@@ -167,7 +201,7 @@ class ClaudeCliVision:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                **kwargs,
+                **_own_group(),
             )
         except OSError as exc:
             raise VisionError(f"claude command could not start: {type(exc).__name__}") from exc
@@ -206,3 +240,305 @@ class ClaudeCliVision:
         if not isinstance(result, str) or not result.strip():
             raise VisionError("The claude command returned no text")
         return result
+
+
+# ---- the pool -------------------------------------------------------------------------------
+
+POOL_SIZE = 4
+POOL_TIMEOUT_S = 30.0
+POOL_WAIT_S = 10.0
+POOL_RECYCLE_AFTER = 200
+# Fixed values the backend sets itself; they are never copied from the parent's environment.
+POOL_FIXED_ENV = {"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+_CLEAR = "/clear"
+
+
+def _user_message(content: str | list[dict[str, Any]]) -> str:
+    event = {
+        "type": "user",
+        "message": {"role": "user", "content": content},
+        "parent_tool_use_id": None,
+    }
+    return json.dumps(event) + "\n"
+
+
+class _PoolChild:
+    """One long-lived ``claude`` process that speaks stream-JSON, one turn at a time.
+
+    A reader thread puts each stdout line on a queue, so a read can time out; ``None`` marks the
+    end of the stream. One thread at a time owns a child (the pool hands it out); ``kill`` is
+    safe from any thread. Nothing the child prints is kept or logged.
+    """
+
+    def __init__(self, argv: list[str], cwd: str, env: dict[str, str]):
+        self.looks = 0  # looks answered; the first use needs no ``/clear``
+        self._proc = subprocess.Popen(  # noqa: S603
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_own_group(),
+        )
+        self.lines: queue.Queue[str | None] = queue.Queue()
+        self._lock = threading.Lock()
+        self._killed = False
+        threading.Thread(target=self._read, daemon=True, name="claude-pool-reader").start()
+
+    def _read(self) -> None:
+        try:
+            for line in self._proc.stdout:  # type: ignore[union-attr]
+                self.lines.put(line)
+        except (OSError, ValueError):
+            pass
+        self.lines.put(None)
+
+    def send(self, line: str) -> None:
+        try:
+            self._proc.stdin.write(line)  # type: ignore[union-attr]
+            self._proc.stdin.flush()  # type: ignore[union-attr]
+        except (OSError, ValueError) as exc:
+            raise VisionError("The claude process stopped while it was sent a message") from exc
+
+    def kill(self) -> None:
+        """Kill the process tree once, reap it and close its pipes. Only this child's own PID."""
+        with self._lock:
+            if self._killed:
+                return
+            self._killed = True
+        if self._proc.poll() is None:  # a reaped PID may belong to another process now
+            _kill_tree(self._proc)
+        try:
+            self._proc.wait(timeout=KILL_GRACE_S)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        for pipe in (self._proc.stdin, self._proc.stdout):
+            try:
+                pipe.close()  # type: ignore[union-attr]
+            except (OSError, ValueError):
+                pass
+
+    def alive(self) -> bool:
+        return not self._killed and self._proc.poll() is None
+
+
+class ClaudeCliPool:
+    """A VisionBackend on the ``claude`` command that keeps ``size`` long-lived processes.
+
+    Each look takes a free process, clears its context (not on its first use), sends the message
+    with the picture inline and reads events until the ``result``. Measured on a desktop PC: a
+    median of about 1 s a look, against 7.5 s for ``ClaudeCliVision`` (Tasks#1889). The child has
+    no tool and no MCP server, saves no session and loads no user or project settings
+    (``--tools ""``, ``--restricted``, ``--strict-mcp-config``, ``--no-session-persistence``, an
+    empty working folder). ``--disable-slash-commands`` is left out because ``/clear`` needs
+    slash commands; with no tool, no skill can run. The model is pinned by ``model``; ``tier``,
+    ``max_tokens`` and ``thinking`` are accepted for the common ``ask`` call and ignored.
+
+    The child environment is ``child_environment()`` (no ``ANTHROPIC_*`` name, no
+    ``CLAUDE_CODE_USE_*``; ``CLAUDE_CODE_OAUTH_TOKEN`` only when the parent has it) plus
+    ``POOL_FIXED_ENV``. A process that fails, times out or ends is
+    killed and not given back; the next look starts a fresh one. A process is also dropped after
+    ``recycle_after`` looks. If no process is free, a call waits up to ``wait_s`` and then raises
+    ``VisionError``. A plan limit raises ``LimitReached`` and a missing sign-in ``NotLoggedIn``;
+    neither is retried here. Safe to call from several threads. Call ``close()`` when done.
+    """
+
+    def __init__(
+        self,
+        command: str | Sequence[str] = DEFAULT_COMMAND,
+        model: str = DEFAULT_STRONG_MODEL,
+        size: int = POOL_SIZE,
+        timeout: float = POOL_TIMEOUT_S,
+        wait_s: float = POOL_WAIT_S,
+        recycle_after: int = POOL_RECYCLE_AFTER,
+    ):
+        self.command = _command_list(command, "ClaudeCliPool")
+        if size < 1 or recycle_after < 1:
+            raise VisionError("ClaudeCliPool needs size and recycle_after of at least 1")
+        self.model = model
+        self.size = size
+        self.timeout = timeout
+        self.wait_s = wait_s
+        self.recycle_after = recycle_after
+        self._cond = threading.Condition()
+        self._idle: list[_PoolChild] = []
+        self._all: set[_PoolChild] = set()  # every live child, idle or busy
+        self._starting = 0  # children being started: they count against ``size``
+        self._closed = False
+        self._cwd = tempfile.mkdtemp(prefix="liftoff-claude-pool-")  # empty: no project settings
+
+    def __enter__(self) -> ClaudeCliPool:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _argv(self) -> list[str]:
+        return [
+            *self.command,
+            "-p",
+            "--model", self.model,
+            "--tools", "",
+            *LOCKDOWN_ARGS,
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--verbose",
+        ]  # fmt: skip
+
+    def _spawn(self) -> _PoolChild:
+        env = {**child_environment(), **POOL_FIXED_ENV}
+        try:
+            return _PoolChild(self._argv(), self._cwd, env)
+        except OSError as exc:
+            raise VisionError(f"claude command could not start: {type(exc).__name__}") from exc
+
+    def _acquire(self) -> _PoolChild:
+        deadline = time.monotonic() + self.wait_s
+        dead: list[_PoolChild] = []
+        try:
+            with self._cond:
+                while True:
+                    if self._closed:
+                        raise VisionError("The claude pool is closed")
+                    while self._idle:
+                        child = self._idle.pop()
+                        if child.alive():
+                            return child
+                        self._all.discard(child)  # it died while idle: a fresh one replaces it
+                        dead.append(child)
+                    if len(self._all) + self._starting < self.size:
+                        self._starting += 1
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise VisionError(f"No claude process was free within {self.wait_s:g} s")
+                    self._cond.wait(remaining)
+        finally:
+            for child in dead:
+                child.kill()
+        return self._start()
+
+    def _start(self) -> _PoolChild:
+        """Start a process for a slot ``_acquire`` reserved, and register it."""
+        child = None
+        try:
+            child = self._spawn()
+        finally:
+            with self._cond:
+                self._starting -= 1
+                if child is not None and not self._closed:
+                    self._all.add(child)
+                self._cond.notify()
+        if self._closed:  # close() ran while the process started
+            child.kill()
+            raise VisionError("The claude pool is closed")
+        return child
+
+    def _release(self, child: _PoolChild, healthy: bool) -> None:
+        keep = healthy and child.looks < self.recycle_after and child.alive()
+        with self._cond:
+            keep = keep and not self._closed
+            if keep:
+                self._idle.append(child)
+            else:
+                self._all.discard(child)
+            self._cond.notify()
+        if not keep:
+            child.kill()
+
+    def close(self) -> None:
+        """End every process, busy ones included (their calls fail). Safe to call twice."""
+        with self._cond:
+            self._closed = True
+            children = list(self._all)
+            self._idle.clear()
+            self._all.clear()
+            self._cond.notify_all()
+        for child in children:
+            child.kill()
+        shutil.rmtree(self._cwd, ignore_errors=True)
+
+    def ask(
+        self,
+        image: bytes,
+        prompt: str,
+        tier: Tier,
+        max_tokens: int | None = None,
+        thinking: dict[str, Any] | None = None,
+    ) -> VisionReply:
+        if prompt.lstrip().startswith("/"):  # the child would read it as a slash command
+            raise VisionError("A prompt may not start with a slash")
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        if image:
+            data = base64.standard_b64encode(image).decode("ascii")
+            source = {"type": "base64", "media_type": "image/jpeg", "data": data}
+            content.append({"type": "image", "source": source})
+        child = self._acquire()
+        healthy = False
+        timer = None
+        try:
+            deadline = time.monotonic() + self.timeout
+            timer = threading.Timer(self.timeout, child.kill)  # also frees a blocked write
+            timer.daemon = True
+            timer.start()
+            if child.looks > 0:
+                child.send(_user_message(_CLEAR))
+                self._read_result(child, deadline)
+            child.send(_user_message(content))
+            text = self._read_result(child, deadline)
+            child.looks += 1
+            healthy = True
+        finally:
+            if timer is not None:
+                timer.cancel()
+            self._release(child, healthy)
+        if not text.strip():
+            raise VisionError("The claude command returned no text")
+        return VisionReply(text=text, tokens_in=0, tokens_out=0, model=self.model)
+
+    def _read_result(self, child: _PoolChild, deadline: float) -> str:
+        """Read events until the turn's ``result`` and return its text. Raise on any failure."""
+        while True:
+            try:
+                line = child.lines.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise VisionError(f"claude command timed out after {self.timeout:g} s") from None
+            if line is None:
+                if time.monotonic() >= deadline:  # the timer killed it
+                    raise VisionError(f"claude command timed out after {self.timeout:g} s")
+                raise VisionError("The claude process ended before it answered")
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = event.get("type")
+            if kind == "rate_limit_event":
+                info = event.get("rate_limit_info")
+                info = info if isinstance(info, dict) else event
+                if info.get("status") == "rejected":
+                    raise LimitReached("The plan behind the claude command is out of room")
+            elif kind == "result":
+                return self._result_text(event)
+
+    @staticmethod
+    def _result_text(event: dict[str, Any]) -> str:
+        """The text of a ``result`` event. ``is_error`` counts even if ``subtype`` says success."""
+        result = event.get("result")
+        text = result if isinstance(result, str) else ""
+        if event.get("is_error") or str(event.get("subtype", "success")) != "success":
+            head = text.lstrip()[:200]
+            if head.startswith("You've hit your"):
+                raise LimitReached("The plan behind the claude command is out of room")
+            if head.startswith("Not logged in") or "/login" in head:
+                raise NotLoggedIn(
+                    f"The claude command is not signed in; sign it in on this host "
+                    f"or set {TOKEN_ENV}"
+                )
+            raise VisionError("The claude command reported an error; run it by hand to see why")
+        return text

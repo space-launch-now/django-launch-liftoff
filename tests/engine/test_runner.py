@@ -559,10 +559,32 @@ def test_a_good_look_resets_the_look_error_count(live):
 
 
 def test_max_watch_hours_ends_the_watch_as_timeout(live):
-    live(MAX_WATCH_H=0.01)  # 36 s
-    harness = Harness(-60)
+    # MAX_WATCH_H is a whole number of hours in the settings row (0.01 would be stored as 0 and
+    # end the watch on its first step). One hour from the start is before the window closes.
+    live(MAX_WATCH_H=1)
+    start = sec(-60)
+    limit = timedelta(hours=1)
+    ticks = []
+    harness = Harness(-60, on_sleep=lambda h: ticks.append(h.now))
 
-    assert harness.run().outcome == "timeout"
+    result = harness.run()
+
+    # The row and the simulated clock share one time base, so only the limit ends this watch.
+    assert harness.row().started_at == start
+    assert result.outcome == "timeout"
+    assert ticks[0] - start < limit  # the watch ran before the limit
+    assert len(ticks) > 100  # for many steps, not one
+    assert limit < harness.now - start < limit + timedelta(minutes=1)  # and ended just after it
+
+
+def test_a_watch_inside_max_watch_hours_does_not_time_out(live):
+    live(MAX_WATCH_H=1)
+    harness = Harness(-60, stop_after=500)
+
+    result = harness.run()
+
+    assert result.outcome is None and result.stopped is True
+    assert harness.now - sec(-60) < timedelta(hours=1)
 
 
 def test_the_window_closing_ends_the_watch_as_window_closed(live):
@@ -751,13 +773,59 @@ def test_default_witnesses_builds_the_look_over_a_file_feed():
 
     built = default_witnesses(ctx)
 
-    # The look, the slow look, the clock and the text witness; no speech (no transcriber).
-    assert set(built.factories) == {"look", "look_slow", "clock", "text"}
+    # The look, the slow look, the clock, the text witness and the two wires (the ``wires`` extra
+    # is in the dev group); no speech (no transcriber).
+    assert set(built.factories) == {"look", "look_slow", "clock", "text", "light", "motion"}
     assert built.feed is not None
     assert built.factories["look"]().name == "look"
     assert built.factories["look_slow"]()._slow is True
     assert built.factories["clock"]().name == "clock"
     assert built.factories["text"]().name == "text"
+
+
+def _file_feed_context():
+    from launch_liftoff.engine.spend import SpendMeter
+
+    now = sec(-5)
+    frames = [stub_frame(sec(s)) for s in range(-10, 0)]
+    stream = FileFrameSource(frames, lambda: now).open(REF)
+    return WitnessContext(
+        stream, Deps([], object(), lambda: now), EngineParams(), SpendMeter({}, 1), lambda: now
+    )
+
+
+def test_default_witnesses_adds_the_light_and_motion_wires_over_the_feed():
+    built = default_witnesses(_file_feed_context())
+
+    light, motion = built.factories["light"](), built.factories["motion"]()
+    assert (light.name, motion.name) == ("light", "motion")
+
+
+def test_default_witnesses_skips_the_wires_with_one_warning_when_the_extra_is_missing(
+    caplog, monkeypatch
+):
+    monkeypatch.setattr(runner, "_wires_installed", lambda: False)
+
+    with caplog.at_level(logging.WARNING):
+        built = default_witnesses(_file_feed_context())
+
+    assert {"light", "motion"}.isdisjoint(built.factories)
+    assert {"look", "clock", "text"} <= set(built.factories)  # the watch goes on
+    assert len([r for r in caplog.records if "wires" in r.getMessage()]) == 1
+
+
+def test_default_witnesses_gives_no_wires_when_the_stream_has_no_frame_feed():
+    from launch_liftoff.engine.spend import SpendMeter
+
+    ctx = WitnessContext(
+        FakeStream(),
+        Deps([], object(), lambda: NET),
+        EngineParams(),
+        SpendMeter({}, 1),
+        lambda: NET,
+    )
+
+    assert {"light", "motion"}.isdisjoint(default_witnesses(ctx).factories)
 
 
 def test_default_witnesses_adds_speech_when_the_host_has_a_transcriber():
@@ -809,6 +877,35 @@ def test_default_witnesses_with_no_frame_feed_gives_none_and_says_so(caplog):
     assert "no frame feed" in caplog.text
 
 
+def test_the_text_witness_charges_the_spend_meter_and_the_cost_reaches_the_row(live):
+    from launch_liftoff.testing import RecordedVision
+
+    frames = [stub_frame(sec(s)) for s in range(-70, -60)]
+    vision = RecordedVision([("{}", 100_000, 0)])  # one read, $0.01 at the haiku price
+    texts = []
+    live(GRACE=timedelta(seconds=5))
+    harness = Harness(
+        -60, spec_over=lambda spec, now: replace(spec, window_end=NET - timedelta(seconds=50))
+    )
+
+    def build(ctx):
+        stream = FileFrameSource(frames, ctx.clock).open(REF)
+        deps = replace(ctx.deps, vision=vision)
+        built = default_witnesses(replace(ctx, stream=stream, deps=deps))
+        text = built.factories["text"]()
+        text.run = lambda emit, stop: stop.wait(5.0)  # the test reads by hand, on the loop thread
+        texts.append(text)
+        return Witnesses({"text": lambda: text}, built.feed)
+
+    harness.witnesses = build
+    harness.on_sleep = lambda h: texts[0].read_once(lambda pulse: None)
+
+    result = harness.run()
+
+    assert result.outcome == "window_closed"  # the watch ended, and the row has the cost
+    assert harness.row().cost_usd == Decimal("0.01")
+
+
 # --- Decider(start_mode=...) -------------------------------------------------------------------
 
 
@@ -832,6 +929,30 @@ def test_the_decider_keeps_the_table_start_with_no_start_mode():
     parts = engine_parts()
 
     assert Decider(parts.table, parts.trees, parts.params).mode == "PRE_LAUNCH"
+
+
+def test_the_settings_numbers_reach_the_params_of_a_watch_through_the_real_runner(live):
+    from launch_liftoff.models import LiftoffAdminSettings
+
+    seen = []
+    harness = Harness(-60, rows=(), stop_after=3)
+
+    def build(ctx):
+        seen.append(ctx.params)
+        return harness.witnesses(ctx)
+
+    row = LiftoffAdminSettings.load()
+    row.engine, row.countdown_opens_s = "modes", 45.0
+    row.save()
+    register_modes_engine(witnesses=build)
+
+    watch_launch(
+        harness.spec, harness.deps, clock=harness.clock, sleep=harness.sleep, stop=harness.stop
+    )
+
+    assert seen
+    assert seen[0].countdown_opens_s == 45.0
+    assert seen[0].look_frames == EngineParams().look_frames
 
 
 def test_the_replay_command_default_engine_is_the_real_engine():

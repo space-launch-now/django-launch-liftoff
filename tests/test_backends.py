@@ -13,7 +13,12 @@ from launch_liftoff.backends.anthropic import (
     FROZEN_LOOK_THINKING,
     AnthropicVision,
 )
-from launch_liftoff.backends.claude_cli import ENV_ALLOWLIST, ClaudeCliVision, read_rule
+from launch_liftoff.backends.claude_cli import (
+    ENV_ALLOWLIST,
+    TOKEN_ENV,
+    ClaudeCliVision,
+    read_rule,
+)
 from launch_liftoff.errors import StreamEnded, VisionError
 from launch_liftoff.testing import (
     FakeFrameSource,
@@ -263,6 +268,9 @@ with open(os.path.join(here, "record.json"), "w") as fh:
 if mode == "fail":
     sys.stderr.write("not signed in, key sk-abcdefghijklmnop")
     sys.exit(3)
+if mode == "echo_token":
+    sys.stderr.write("bad token " + os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", ""))
+    sys.exit(3)
 if mode == "garbage":
     print("this is not json")
 elif mode == "is_error":
@@ -388,6 +396,7 @@ def test_claude_cli_child_environment_is_an_allowlist(stand_in, monkeypatch):
     }
     for name, value in secrets.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
     stand_in().ask(stub_jpeg(), "p", "fast")
     child = {name.upper() for name in stand_in.record()["env"]}
     assert child.isdisjoint(secrets)
@@ -397,6 +406,32 @@ def test_claude_cli_child_environment_is_an_allowlist(stand_in, monkeypatch):
     assert extra <= {"SYSTEMROOT"}
     for name, value in secrets.items():  # the parent keeps its own
         assert os.environ[name] == value
+
+
+def test_claude_cli_vision_passes_the_token_only_when_set(stand_in, monkeypatch):
+    made_up = "tok-" + "made-up-" + "value"
+    monkeypatch.setenv(TOKEN_ENV, made_up)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-real")
+    stand_in().ask(b"", "p", "strong")
+    names = {n.upper() for n in stand_in.record()["env"]}
+    assert TOKEN_ENV in names and "ANTHROPIC_API_KEY" not in names
+    monkeypatch.delenv(TOKEN_ENV)
+    stand_in().ask(b"", "p", "strong")
+    names = {n.upper() for n in stand_in.record()["env"]}
+    assert TOKEN_ENV not in names and "ANTHROPIC_API_KEY" not in names
+
+
+def test_claude_cli_vision_error_and_log_hold_no_token_the_child_echoes(
+    stand_in, monkeypatch, caplog
+):
+    made_up = "tok-" + "made-up-" + "value"  # short, so only the exact-value scrub can catch it
+    monkeypatch.setenv(TOKEN_ENV, made_up)
+    with caplog.at_level("DEBUG", logger="launch_liftoff.backends.claude_cli"):
+        with pytest.raises(VisionError) as caught:
+            stand_in("echo_token").ask(b"", "p", "strong")
+    assert made_up not in str(caught.value) and made_up not in repr(caught.value)
+    assert "bad token" in caplog.text  # the log line exists and is scrubbed
+    assert made_up not in caplog.text
 
 
 @pytest.mark.parametrize("mode", ["fail", "garbage", "is_error", "empty"])
