@@ -51,16 +51,21 @@ def _is_scrub_change(truth: LiftoffTruth) -> bool:
     return truth.kind == LiftoffTruth.Kind.NET or _named(truth, _SCRUB_NAMES)
 
 
-def _gaps(call: LiftoffCall, truth: LiftoffTruth | None) -> tuple[float | None, float | None]:
-    if truth is None:
+def _gaps(row: _Row) -> tuple[float | None, float | None]:
+    call, truth = row.call, row.truth
+    if call is None or truth is None:
         return None, None
     gap = (call.called_at - truth.ll_updated_at).total_seconds()
     prev = truth.prev_ll_updated_at
     return gap, (call.called_at - prev).total_seconds() if prev else None
 
 
+def _unused(truths: list[LiftoffTruth], used: set[int]) -> list[LiftoffTruth]:
+    return [t for t in truths if t.pk not in used]
+
+
 def _nearest_unused(call: LiftoffCall, truths: list[LiftoffTruth], used: set[int]):
-    free = [t for t in truths if t.pk not in used]
+    free = _unused(truths, used)
     if not free:
         return None
     return min(free, key=lambda t: abs((call.called_at - t.ll_updated_at).total_seconds()))
@@ -99,7 +104,7 @@ def _rows_hold(calls: list[LiftoffCall], truths: list[LiftoffTruth]) -> list[_Ro
 
 def _scrub_truth(call: LiftoffCall, changes: list[LiftoffTruth], used: set[int]):
     """The first change at or after the call; else the latest one before it (LL was first)."""
-    free = [t for t in changes if t.pk not in used]
+    free = _unused(changes, used)
     after = [t for t in free if t.ll_updated_at >= call.called_at]
     if after:
         return after[0]
@@ -128,22 +133,22 @@ _BUILDERS = {
 
 
 def _save(detection, decider: str, rule: str, row: _Row) -> LiftoffScore:
-    gap, gap_prev = _gaps(row.call, row.truth) if row.call else (None, None)
-    values = {
+    if row.call:
+        key = {"call": row.call, "rule": rule}
+        defaults = {"truth": row.truth}
+    else:
+        key = {"call": None, "truth": row.truth, "decider": decider, "rule": rule}
+        defaults = {}
+    gap, gap_prev = _gaps(row)
+    defaults |= {
         "detection": detection,
         "decider": decider,
-        "truth": row.truth,
         "kind": row.kind,
         "label": row.label,
         "gap_s": gap,
         "gap_from_prev_s": gap_prev,
     }
-    if row.call:
-        key = {"call": row.call, "rule": rule}
-    else:
-        key = {"call": None, "truth": row.truth, "decider": decider, "rule": rule}
-        values.pop("truth")
-    return LiftoffScore.objects.update_or_create(defaults=values, **key)[0]
+    return LiftoffScore.objects.update_or_create(defaults=defaults, **key)[0]
 
 
 def score_detection(

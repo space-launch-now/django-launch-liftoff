@@ -211,3 +211,18 @@ def test_other_detection_is_not_read(det):
     call(det, "liftoff", 100)
     (row,) = score_detection(det, RULE)
     assert row.label == "false"
+
+
+def test_scrub_after_the_change_pairs_with_the_latest_earlier_one(det):
+    n = net_move(det, 90)
+    call(det, "scrub", 100)
+    (row,) = score_detection(det, RULE)
+    assert (row.label, row.truth, row.gap_s) == ("matched", n, 10.0)
+
+
+def test_scrub_at_the_same_second_as_the_change_counts_as_next(det):
+    status(det, "To Be Determined", 50)
+    n = net_move(det, 100)
+    call(det, "scrub", 100)
+    matched = [r for r in score_detection(det, RULE) if r.label == "matched"]
+    assert [(r.truth, r.gap_s) for r in matched] == [(n, 0.0)]
