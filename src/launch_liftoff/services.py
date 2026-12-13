@@ -32,7 +32,7 @@ from urllib.parse import urlparse
 from django.db import IntegrityError, transaction
 
 from launch_liftoff import conf
-from launch_liftoff.engine.hook import ENGINE_NAMES, MODES, get_engine
+from launch_liftoff.engine.hook import ENGINE_NAMES, MODES, run_engine
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.statuses import is_go_for_launch
 from launch_liftoff.errors import (
@@ -244,6 +244,14 @@ def _log_no_status(spec: LaunchSpec, now: datetime) -> None:
     logger.warning("launch %s has no status; the modes engine does not watch it", spec.key)
 
 
+def _engine_name(engine: str | None) -> str:
+    """The engine to use: the argument, else the ``ENGINE`` setting. An unknown name is an error."""
+    name = conf.get("ENGINE") if engine is None else engine
+    if name not in ENGINE_NAMES:
+        raise ValueError(f"unknown engine {name!r}; choose one of {', '.join(ENGINE_NAMES)}")
+    return name
+
+
 def due_watches(
     specs: Iterable[LaunchSpec],
     now: datetime,
@@ -252,15 +260,16 @@ def due_watches(
 ) -> list[LaunchSpec]:
     """Return the specs that need a watch now. Makes no stream call and writes no row.
 
-    ``engine`` ``None`` or ``"rules"`` keeps the old rule: the NET is ``LEAD`` away or less. For
-    ``"modes"`` a watch starts when the NET is less than ``params.watch_start_before_s`` away
-    (5 minutes by default) and the status is Go for Launch; a spec without a status is skipped
+    ``engine`` ``None`` takes the ``ENGINE`` setting (``rules`` by default); ``"rules"`` keeps the
+    old rule: the NET is ``LEAD`` away or less. For ``"modes"`` a watch starts when the NET is less
+    than ``params.watch_start_before_s`` away (the setting; 5 minutes by default; ``params``
+    overrides it) and the status is Go for Launch; a spec without a status is skipped
     and logged once an hour. The upper limit ``window_end + GRACE`` is the same for both.
     """
-    if engine is not None and engine not in ENGINE_NAMES:
-        raise ValueError(f"unknown engine {engine!r}; choose one of {', '.join(ENGINE_NAMES)}")
+    engine = _engine_name(engine)
     modes = engine == MODES
-    params = params or EngineParams()
+    if modes:
+        params = params or EngineParams.from_settings(conf.get)
     if not _globally_enabled():
         return []
     specs = list(specs)
@@ -939,13 +948,19 @@ def watch_launch(
     ``watching`` with its lease running out. A live lease held by another watch ends the call
     at once with no outcome.
 
-    ``engine`` picks the detector: ``None`` or ``"rules"`` runs the loop below; ``"modes"``
-    hands the same arguments to the runner registered in ``engine.hook``. An unknown name is a
+    ``engine`` picks the detector: ``"rules"`` runs the loop below; ``"modes"`` hands the same
+    arguments to the runner registered in ``engine.hook``, with the ``EngineParams`` read from the
+    settings once, now: a change in the admin applies to the next watch. ``None`` takes the
+    ``ENGINE`` setting (``rules`` by default); a name given here wins. An unknown name is a
     ``ValueError``; ``"modes"`` with no runner registered is a ``LiftoffError``.
     """
     clock = clock or deps.clock
-    if engine not in (None, "rules"):
-        return get_engine(engine)(spec_for, deps, clock=clock, sleep=sleep, stop=stop)
+    engine = _engine_name(engine)
+    if engine == MODES:
+        params = EngineParams.from_settings(conf.get)
+        return run_engine(
+            engine, spec_for, deps, clock=clock, sleep=sleep, stop=stop, params=params
+        )
     steps = 0
     key: str | None = None
     try:
