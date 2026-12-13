@@ -221,8 +221,8 @@ def test_scrub_after_the_change_pairs_with_the_latest_earlier_one(det):
 
 
 def test_scrub_at_the_same_second_as_the_change_counts_as_next(det):
-    status(det, "To Be Determined", 50)
     n = net_move(det, 100)
+    net_move(det, 150, net_s=7200)
     call(det, "scrub", 100)
     matched = [r for r in score_detection(det, RULE) if r.label == "matched"]
     assert [(r.truth, r.gap_s) for r in matched] == [(n, 0.0)]
