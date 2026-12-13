@@ -215,3 +215,24 @@ def test_the_init_file_of_the_witnesses_package_is_empty():
     init = inspect.getsourcefile(record).replace("record.py", "__init__.py")
     with open(init, "rb") as handle:
         assert handle.read() == b""
+
+
+# --- the Launch Library edit time (U33) ---------------------------------------------------
+
+
+def test_the_edit_time_goes_into_the_baseline_status_and_net_pulses():
+    sampler = RecordSampler()
+    first = at(-100)
+    baseline = sampler.sample(spec(status=GO_FOR_LAUNCH, ll_updated_at=first), at(-60))[0]
+    assert baseline.value["ll_updated_at"] == first.isoformat()
+    later = at(-50)
+    moved = NET + timedelta(seconds=30)
+    out = sampler.sample(spec(status=HOLD, net=moved, ll_updated_at=later), at(-49))
+    assert kinds(out) == ["record.status", "record.net"]
+    assert [p.value["ll_updated_at"] for p in out] == [later.isoformat()] * 2
+
+
+def test_a_spec_without_an_edit_time_leaves_the_key_out():
+    sampler = RecordSampler()
+    assert "ll_updated_at" not in sampler.sample(spec(), at(-60))[0].value
+    assert "ll_updated_at" not in sampler.sample(spec(status=HOLD), at(-59))[0].value
