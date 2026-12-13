@@ -773,13 +773,59 @@ def test_default_witnesses_builds_the_look_over_a_file_feed():
 
     built = default_witnesses(ctx)
 
-    # The look, the slow look, the clock and the text witness; no speech (no transcriber).
-    assert set(built.factories) == {"look", "look_slow", "clock", "text"}
+    # The look, the slow look, the clock, the text witness and the two wires (the ``wires`` extra
+    # is in the dev group); no speech (no transcriber).
+    assert set(built.factories) == {"look", "look_slow", "clock", "text", "light", "motion"}
     assert built.feed is not None
     assert built.factories["look"]().name == "look"
     assert built.factories["look_slow"]()._slow is True
     assert built.factories["clock"]().name == "clock"
     assert built.factories["text"]().name == "text"
+
+
+def _file_feed_context():
+    from launch_liftoff.engine.spend import SpendMeter
+
+    now = sec(-5)
+    frames = [stub_frame(sec(s)) for s in range(-10, 0)]
+    stream = FileFrameSource(frames, lambda: now).open(REF)
+    return WitnessContext(
+        stream, Deps([], object(), lambda: now), EngineParams(), SpendMeter({}, 1), lambda: now
+    )
+
+
+def test_default_witnesses_adds_the_light_and_motion_wires_over_the_feed():
+    built = default_witnesses(_file_feed_context())
+
+    light, motion = built.factories["light"](), built.factories["motion"]()
+    assert (light.name, motion.name) == ("light", "motion")
+
+
+def test_default_witnesses_skips_the_wires_with_one_warning_when_the_extra_is_missing(
+    caplog, monkeypatch
+):
+    monkeypatch.setattr(runner, "_wires_installed", lambda: False)
+
+    with caplog.at_level(logging.WARNING):
+        built = default_witnesses(_file_feed_context())
+
+    assert {"light", "motion"}.isdisjoint(built.factories)
+    assert {"look", "clock", "text"} <= set(built.factories)  # the watch goes on
+    assert len([r for r in caplog.records if "wires" in r.getMessage()]) == 1
+
+
+def test_default_witnesses_gives_no_wires_when_the_stream_has_no_frame_feed():
+    from launch_liftoff.engine.spend import SpendMeter
+
+    ctx = WitnessContext(
+        FakeStream(),
+        Deps([], object(), lambda: NET),
+        EngineParams(),
+        SpendMeter({}, 1),
+        lambda: NET,
+    )
+
+    assert {"light", "motion"}.isdisjoint(default_witnesses(ctx).factories)
 
 
 def test_default_witnesses_adds_speech_when_the_host_has_a_transcriber():

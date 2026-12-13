@@ -374,6 +374,53 @@ def test_two_minutes_after_the_net_with_no_wire_closes_countdown():
     assert decider.mode == PRE_LAUNCH
 
 
+def wire(name, sec, on) -> Pulse:
+    """A light or motion pulse: the witness and the kind are both the wire's name (U22)."""
+    return pulse(name, name, {"on": on}, at(sec))
+
+
+def test_both_wires_off_at_the_deadline_close_countdown():
+    decider = make_decider()
+    out = feed_all(decider, [baseline(), wire("light", 118, False), wire("motion", 119, False)])
+    assert out == []
+    out = feed_all(decider, [tick(120)], first_seq=10)
+    assert out == [EnterMode(PRE_LAUNCH)]
+
+
+@pytest.mark.parametrize("name", ["light", "motion"])
+def test_one_wire_on_at_the_deadline_keeps_countdown_open_until_it_goes_off(name):
+    other = "motion" if name == "light" else "light"
+    decider = make_decider()
+    feed_all(decider, [baseline(), wire(other, 119, False), wire(name, 119, True), tick(120)])
+    assert decider.mode == COUNTDOWN
+    feed_all(decider, [tick(125), wire(name, 126, True), tick(127)], first_seq=10)
+    assert decider.mode == COUNTDOWN
+    out = feed_all(decider, [wire(name, 128, False)], first_seq=20)
+    assert out == [EnterMode(PRE_LAUNCH)]
+    assert decider.mode == PRE_LAUNCH
+
+
+def test_the_newest_pulse_of_a_wire_counts_not_an_older_one():
+    decider = make_decider()
+    feed_all(decider, [baseline(), wire("light", 110, True), wire("light", 119, False), tick(120)])
+    assert decider.mode == PRE_LAUNCH
+
+
+def test_a_wire_on_before_the_deadline_does_not_hold_a_late_entry_open():
+    # P16: the deadline counts from the entry; the wire is read at that deadline, not before.
+    decider = make_decider(start=PRE_LAUNCH)
+    feed_all(decider, [baseline(-300), open_countdown(180), wire("motion", 250, True)])
+    feed_all(decider, [wire("motion", 299, False), tick(300)], first_seq=10)
+    assert decider.mode == PRE_LAUNCH
+
+
+def test_a_wire_on_takes_no_part_in_the_liftoff_call():
+    decider = make_decider()
+    feed_all(decider, [baseline(), wire("light", 9, True), look(10, True), look(11, True)])
+    assert [c.at for c in liftoff_calls(decider)] == [at(11)]
+    assert liftoff_calls(decider)[0].signals == ("look",)
+
+
 def test_one_second_before_the_two_minutes_countdown_stays():
     decider = make_decider()
     feed_all(decider, [baseline(), tick(119)])
