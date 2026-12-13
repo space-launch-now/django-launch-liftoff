@@ -85,7 +85,7 @@ def _svc_of(row: LiftoffDetection) -> dict[str, Any]:
     return ((row.progress or {}).get("extra") or {}).get("svc") or {}
 
 
-def _detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Notification:
+def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Notification:
     svc = _svc_of(row)
     detail = ""
     if kind == "no_result":
@@ -129,7 +129,7 @@ def finish_and_notify(detection: LiftoffDetection | int, deps: Deps) -> bool:
     return _claim_and_send(
         LiftoffDetection,
         pk,
-        lambda r: _detection_notification(r, kind),
+        lambda r: detection_notification(r, kind),
         deps,
         claim_extra={"notify_kind": kind},
     )
@@ -170,7 +170,7 @@ def _store_hold_signals(
     detection.save(update_fields=["progress"])
 
 
-def _event_notification(event: LiftoffEvent) -> Notification:
+def event_notification(event: LiftoffEvent) -> Notification:
     detection = event.detection
     svc = _svc_of(detection)
     return Notification(
@@ -207,9 +207,7 @@ def _notify_event(
     return _claim_and_send(
         LiftoffEvent,
         event_id,
-        lambda e: _event_notification(
-            LiftoffEvent.objects.select_related("detection").get(pk=e.pk)
-        ),
+        lambda e: event_notification(LiftoffEvent.objects.select_related("detection").get(pk=e.pk)),
         deps,
     )
 

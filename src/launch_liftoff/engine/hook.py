@@ -11,13 +11,13 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Protocol
 
+from launch_liftoff.conf import ENGINE_NAMES
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.errors import LiftoffError
 from launch_liftoff.types import Deps, LaunchSpec, WatchResult
 
 RULES = "rules"
 MODES = "modes"
-ENGINE_NAMES: tuple[str, ...] = (RULES, MODES)
 
 
 class EngineRunner(Protocol):
