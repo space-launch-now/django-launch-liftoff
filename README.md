@@ -254,14 +254,16 @@ example in `AppConfig.ready`, and then passes `engine="modes"`:
 ```python
 from launch_liftoff.engine.runner import register_modes_engine
 
-register_modes_engine()  # options: params=EngineParams(...), event_path="/var/log/events.jsonl"
+register_modes_engine()  # options: params=EngineParams(...), event_dir="/var/log/liftoff"
 ```
 
 `params` is the `EngineParams` of the design, passed on unchanged (a host that runs the look
 slower sets `look_every_s` and `max_looks_in_flight`, and the `COUNTDOWN` tree reads the same
-number when it pairs two yes looks). `event_path` is optional: no setting names an event file, so
-the host that wants one gives the path here; the runner writes each event to it for
-`liftoff_replay_events`. A restart appends to the same file and goes on from the saved number.
+number when it pairs two yes looks). `event_dir` is optional: no setting names a folder for the event logs, so the host that wants them
+gives one here. The runner writes one file for each launch and attempt,
+`<event_dir>/<key>-a<attempt>.jsonl` (the key keeps `A-Z a-z 0-9 . _ -`; any other character
+becomes `_`, so a key never leaves the folder), for `liftoff_replay_events`. A restart of the same
+attempt appends to the same file and goes on from the last event number.
 
 A watch makes or takes the `LiftoffDetection` row and its lease as the old engine does, finds a
 stream with the same search (live check, dead list, site breaker), and then runs one loop, each
@@ -278,6 +280,12 @@ second, on one thread. That thread is the only one that touches the database:
   outcome `net_moved`. A hold or a scrub call is logged and sends no notice yet.
 - `EndWatch` ends the row with an outcome the module has (`net_moved`, `stream_ended`,
   `timeout`, `host_closed`, `window_closed`; an unknown reason gives `window_closed`).
+
+The stream is searched for only while none is bound. The live check sleeps 30 s, and a second
+check near the NET would stop the loop in the countdown, so a bound stream is not checked again
+by the loop: a stream that dies shows as an ended frame feed (`stream_ended`) and as look errors
+(`VISION_ERRORS_MAX`). The periodic live check moves to the `stream_live` witness on its own
+thread (a later unit).
 
 The limits are the old ones: `MAX_WATCH_H`, `MAX_COST_USD` (the cost of the look calls, from the
 reply tokens and `PRICES`), `VISION_ERRORS_MAX` (look errors in a row) and the stream failures

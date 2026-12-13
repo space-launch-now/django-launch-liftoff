@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 
@@ -297,9 +298,8 @@ def test_stop_ends_the_loop_with_the_row_still_watching_and_no_thread_left(live)
     assert liftoff_threads() == before
 
 
-def test_a_stream_that_ends_gives_stream_ended(live):
-    live(LIVE_CHECK_EVERY=5.0)
-    harness = Harness(-60, live_checks=[LIVE, ENDED])
+def test_a_stream_that_ends_at_the_search_gives_stream_ended(live):
+    harness = Harness(-60, live_checks=[ENDED])
 
     result = harness.run()
 
@@ -307,6 +307,50 @@ def test_a_stream_that_ends_gives_stream_ended(live):
     assert result.outcome == "stream_ended"
     assert (row.state, row.outcome) == ("done", "stream_ended")
     assert [n.kind for n in harness.sent] == ["no_result"]
+
+
+class EndingFeed:
+    ended = False
+
+
+def test_a_frame_feed_that_ends_during_the_watch_gives_stream_ended(live):
+    feed = EndingFeed()
+
+    def end_feed(h):
+        feed.ended = h.sleeps >= 5
+
+    harness = Harness(-60, on_sleep=end_feed)
+    build = harness.witnesses
+    harness.witnesses = lambda ctx: Witnesses(build(ctx).factories, feed)
+
+    result = harness.run()
+
+    assert result.outcome == "stream_ended"
+    assert harness.row().outcome == "stream_ended"
+    assert [n.kind for n in harness.sent] == ["no_result"]
+
+
+def test_a_bound_stream_is_never_searched_again_so_no_probe_stops_the_countdown(live):
+    live(LIVE_CHECK_EVERY=5.0)  # the old rule would re-check every 5 s
+    first = LiveCheck(live=True, status="live", started_at=NET - timedelta(hours=1), position_s=100)
+    second = LiveCheck(
+        live=True, status="live", started_at=NET - timedelta(hours=1), position_s=130
+    )
+    probe_sleeps = []
+    harness = Harness(
+        -300,
+        rows=looks(*[(s, False) for s in range(-30, 1)]) + looks((1, True), (2, True)),
+        live_checks=[first, second],
+    )
+    real_sleep = harness.sleep
+    harness.sleep = lambda seconds: (probe_sleeps.append(seconds), real_sleep(seconds))[1]
+
+    result = harness.run()
+
+    assert result.outcome == "liftoff"
+    assert harness.stream.live_check_calls == 2  # the one probe pair at the search
+    assert probe_sleeps.count(30.0) == 1  # and it came before the bind
+    assert harness.row().event_seen_at == sec(2)
 
 
 def test_a_closed_launch_ends_host_closed_and_a_dropped_spec_too(live):
@@ -562,6 +606,59 @@ def test_a_liftoff_call_beats_a_limit_error_in_the_same_batch(live, tmp_path):
     assert result.outcome == "liftoff"
     assert [n.kind for n in harness.sent] == ["liftoff"]
     assert any(e.pulse.kind == "look_error" for e in read_events(path).events)  # still written
+
+
+# --- The event files --------------------------------------------------------------------------
+
+
+def run_launch(key, event_dir, *, stop_after=6, start_s=-60):
+    harness = Harness(start_s, stop_after=stop_after)
+    harness.spec_over = lambda spec, now: replace(spec, key=key)
+    harness.run(event_dir=event_dir)
+    return harness
+
+
+def test_two_launches_with_one_event_dir_write_two_readable_files(live, tmp_path):
+    run_launch("launch-a", tmp_path)
+    run_launch("launch-b", tmp_path)
+
+    files = sorted(p.name for p in tmp_path.iterdir())
+    assert files == ["launch-a-a1.jsonl", "launch-b-a1.jsonl"]
+    for name in files:
+        assert read_events(tmp_path / name).events
+
+
+def test_a_key_with_a_slash_or_dots_stays_inside_the_event_dir(live, tmp_path):
+    folder = tmp_path / "events"
+    for key in ("../../evil", "a/b\\c", ".."):
+        run_launch(key, folder, stop_after=2)
+
+    written = {p.name for p in folder.iterdir()}
+    assert written == {".._.._evil-a1.jsonl", "a_b_c-a1.jsonl", "..-a1.jsonl"}
+    assert [p for p in tmp_path.iterdir()] == [folder]
+
+
+def test_a_restart_of_the_same_attempt_appends_to_its_file_with_no_repeated_seq(live, tmp_path):
+    run_launch("launch-1", tmp_path, stop_after=8)
+    LiftoffDetection.objects.update(lease_until=None)
+
+    run_launch("launch-1", tmp_path, stop_after=8, start_s=-50)
+
+    path = tmp_path / "launch-1-a1.jsonl"
+    seqs = [e.seq for e in read_events(path).events]  # a repeated seq raises
+    assert seqs == list(range(1, len(seqs) + 1))
+    assert LiftoffDetection.objects.count() == 1
+
+
+def test_the_event_dir_wins_over_the_event_path(live, tmp_path):
+    single = tmp_path / "single.jsonl"
+    folder = tmp_path / "dir"
+    harness = Harness(-60, stop_after=3)
+
+    harness.run(event_dir=folder, event_path=single)
+
+    assert not single.exists()
+    assert (folder / "launch-1-a1.jsonl").exists()
 
 
 # --- A restart ---------------------------------------------------------------------------------

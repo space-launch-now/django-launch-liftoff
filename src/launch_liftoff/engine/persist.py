@@ -165,6 +165,11 @@ class WatchRow:
         return self._row.started_at
 
     @property
+    def attempt(self) -> int:
+        assert self._row is not None
+        return self._row.attempt
+
+    @property
     def base_cost(self) -> Decimal:
         """What earlier runs of this attempt already spent."""
         assert self._ctx is not None

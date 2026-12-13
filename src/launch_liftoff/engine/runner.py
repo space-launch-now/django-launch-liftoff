@@ -20,6 +20,9 @@ notice, with the frame time of the call as the liftoff time. ``hold``, ``scrub``
 ``climb_out_of_span`` is a note and never a notice). A mode change starts and stops witnesses.
 ``EndWatch`` ends the row with an outcome the module already has (see ``outcome_for_end``).
 
+The stream is searched for only while none is bound (see ``_ensure_stream``): the 30 s probe of
+the live check must never stop the loop in the countdown.
+
 The host turns the engine on with ``register_modes_engine()`` and ``watch_launch(...,
 engine="modes")``.
 """
@@ -27,6 +30,7 @@ engine="modes")``.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -167,6 +171,23 @@ def default_witnesses(ctx: WitnessContext) -> Witnesses:
     return Witnesses({"look": factory}, feed)
 
 
+def event_file(
+    event_dir: str | Path | None, event_path: str | Path | None, key: str, attempt: int
+) -> Path | None:
+    """The event file of one attempt: ``<event_dir>/<safe key>-a<attempt>.jsonl``.
+
+    The safe key keeps ``[A-Za-z0-9._-]`` and turns every other character into ``_``, so a key
+    never leaves the directory. ``event_dir`` wins over ``event_path`` (a file, for tests). None
+    when the host gave neither.
+    """
+    if event_dir is not None:
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", key) or "launch"
+        directory = Path(event_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / f"{safe}-a{attempt}.jsonl"
+    return Path(event_path) if event_path is not None else None
+
+
 # --- The restart helpers ---------------------------------------------------------------------
 
 
@@ -202,7 +223,6 @@ class _Limits:
     long_delay: timedelta
     grace: timedelta
     vision_errors_max: int
-    live_check_every: float
 
 
 def _read_limits() -> _Limits:
@@ -212,7 +232,6 @@ def _read_limits() -> _Limits:
         long_delay=conf.get("LONG_DELAY"),
         grace=conf.get("GRACE"),
         vision_errors_max=int(conf.get("VISION_ERRORS_MAX")),
-        live_check_every=float(conf.get("LIVE_CHECK_EVERY")),
     )
 
 
@@ -234,7 +253,7 @@ class _Watch:
         params: EngineParams,
         parts: EngineParts,
         build_witnesses: WitnessBuilder,
-        event_path: str | Path | None,
+        event_path: Path | None,
     ) -> None:
         self._spec_for = spec_for
         self._deps = deps
@@ -252,7 +271,7 @@ class _Watch:
         saved_seq = saved.get("seq") if isinstance(saved.get("seq"), int) else 0
         self._table = parts.table
         self._decider = self._make_decider(parts, saved.get("mode"))
-        path = Path(event_path) if event_path is not None else None
+        path = event_path
         self._intake = Intake(_sequencer_after(max(saved_seq, _last_seq_in(path) if path else 0)))
         self._writer = EventWriter(path).start() if path is not None else None
         self._registry = WitnessRegistry()
@@ -377,7 +396,16 @@ class _Watch:
         return None
 
     def _ensure_stream(self, spec: LaunchSpec, now: datetime) -> _Ending | None:
-        """Search for a stream when none is open or when the next live check is due."""
+        """Search for a stream, and only while none is bound.
+
+        ``row.acquire`` runs the live check, which sleeps ``PROBE_GAP_S`` (30 s) on this thread.
+        Run again near the NET it would stop the tick, the queue and the decider for 30 s, so a
+        bound stream is never searched again here. A dead stream shows as ``feed.ended`` and as
+        look errors; the periodic live check belongs to the ``stream_live`` witness (unit U21,
+        D33), which runs on a thread of its own.
+        """
+        if self._stream is not None:
+            return None
         if self._next_acquire is not None and now < self._next_acquire:
             return None
         found = self._row.acquire(now)
@@ -387,9 +415,7 @@ class _Watch:
                 return _Ending(found.outcome, found.detail)
             self._next_acquire = now + timedelta(seconds=max(1.0, found.wait_s))
             return None
-        self._next_acquire = now + timedelta(seconds=max(1.0, self._limits.live_check_every))
-        if found.stream is not self._stream:
-            self._bind(found.stream)
+        self._bind(found.stream)
         return None
 
     def _bind(self, stream: LiveStream) -> None:
@@ -547,14 +573,16 @@ def run_modes_watch(
     params: EngineParams | None = None,
     parts: EngineParts | None = None,
     witnesses: WitnessBuilder = default_witnesses,
+    event_dir: str | Path | None = None,
     event_path: str | Path | None = None,
 ) -> WatchResult:
     """Watch one launch with the modes engine until it ends.
 
     The first four arguments are the ones ``watch_launch`` hands to a registered engine. ``params``
     sets the numbers of the design; ``parts`` replaces the table and the trees (tests);
-    ``witnesses`` builds the witness factories for each stream; ``event_path`` is a file for the
-    event log (None writes none).
+    ``witnesses`` builds the witness factories for each stream; ``event_dir`` is a folder for
+    the event logs, one file for each launch and attempt (``event_file``); ``event_path`` is one
+    file (tests) and loses to ``event_dir``. With neither, no event log is written.
 
     Returns a ``WatchResult``. ``stopped`` is True when ``stop`` ended the loop: the row is then
     still ``watching`` and its lease runs out. A live lease held by another watch ends the call at
@@ -580,7 +608,7 @@ def run_modes_watch(
             params=params,
             parts=parts or engine_parts(params),
             build_witnesses=witnesses,
-            event_path=event_path,
+            event_path=event_file(event_dir, event_path, spec.key, row.attempt),
         )
         return watch.run()
     finally:
@@ -591,12 +619,12 @@ def make_runner(
     *,
     params: EngineParams | None = None,
     witnesses: WitnessBuilder = default_witnesses,
-    event_path: str | Path | None = None,
+    event_dir: str | Path | None = None,
 ) -> hook.EngineRunner:
     """A runner for ``hook.register_engine("modes", ...)`` with the options bound.
 
-    ``event_path`` is the hook for the event file: no setting names a path today, so the host
-    that wants the file passes one here.
+    ``event_dir`` is the hook for the event files: no setting names one today, so the host that
+    wants them passes a folder here. Each launch and attempt gets its own file in it.
     """
 
     def runner(
@@ -615,7 +643,7 @@ def make_runner(
             stop=stop,
             params=params,
             witnesses=witnesses,
-            event_path=event_path,
+            event_dir=event_dir,
         )
 
     return runner
