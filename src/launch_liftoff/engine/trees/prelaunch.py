@@ -8,7 +8,17 @@ tree exits to ``PRE_LAUNCH`` (D17, P17), and a tree that reopened it would loop 
 The window is ``-climb_after_s < net - now <= countdown_opens_s``.
 
 No liftoff call is possible here (P34): the tree never returns a ``Call``, whatever the window
-holds. The heard-countdown exit is U21, the hold exits are U17 and a NET move is U27.
+holds. The heard-countdown exit is U21 and the hold exits are U17.
+
+A NET move (U27, D32, P25): when the newest NET pulse is a ``record.net`` (a move, not a
+``record.baseline``) and the new NET is more than ``prelaunch_net_move_end_s`` (5 minutes) after
+the tick time, ``net_move_end_rule`` returns ``EndWatch("net_moved")`` and the mode is ``ENDED``
+(P30). A new watch for the new NET starts by the start rule (U24). A move that leaves the NET
+that near or nearer changes nothing: the watch stays and the time rule follows the new NET. The
+distance counts from the tick time, as the start rule does, not from the old NET (guess G28).
+The rule has no entry condition: ``PRE_LAUNCH`` is re-entered only from ``COUNTDOWN``. After a
+time-out the NET is in the past, so the rule cannot fire; after a P15 exit the NET moved, and a NET
+more than 5 minutes away ends the watch in the same ``feed``.
 
 "Now" is the frame time of the newest ``tick`` pulse in the window. A pulse of any other kind,
 the look included, never moves it.
@@ -17,7 +27,8 @@ What the decider must keep: the record sampler pulses only on a change, so the d
 the newest NET pulse past its late limit. Build the ``Decider`` with ``keep_latest=KEEP_LATEST``.
 
 Joining the hold exits (U17): ``register`` takes ``rules``, tree-shaped functions that run before
-the time rule. The first rule that moves the mode ends the run, so a hold wins over the time rule.
+the NET rule and the time rule. The first rule that moves the mode ends the run, so a hold wins
+over both, and the NET rule wins over the time rule.
 """
 
 from __future__ import annotations
@@ -38,6 +49,7 @@ __all__ = [
     "TREE_NAME",
     "compose",
     "latest_net",
+    "net_move_end_rule",
     "now_of",
     "register",
     "time_rule",
@@ -48,6 +60,8 @@ TREE_NAME = "pre_launch"
 
 # The pulse kinds that carry a NET, and the key of the value that holds it (U8).
 _NET_KEYS = {"record.baseline": "net", "record.net": "new"}
+_MOVE_KIND = "record.net"
+END_NET_MOVED = "net_moved"
 
 # Pass this to ``Decider(keep_latest=...)``: a NET pulse can be older than the late limit.
 KEEP_LATEST = tuple(_NET_KEYS)
@@ -77,6 +91,28 @@ def latest_net(window: Sequence[Event]) -> datetime | None:
             return None
         return net if net.tzinfo is not None and net.utcoffset() is not None else None
     return None
+
+
+def _newest_net_is_a_move(window: Sequence[Event]) -> bool:
+    """True when the newest NET pulse is a move (``record.net``) and not a baseline."""
+    for event in reversed(window):
+        if event.pulse.kind in _NET_KEYS:
+            return event.pulse.kind == _MOVE_KIND
+    return False
+
+
+def net_move_end_rule(
+    window: tuple[Event, ...], mode: ModeState, params: EngineParams
+) -> list[Action]:
+    """``EndWatch("net_moved")`` when a NET move leaves the NET more than
+    ``prelaunch_net_move_end_s`` after the tick time (D32, G28)."""
+    now = now_of(window)
+    net = latest_net(window)
+    if now is None or net is None or not _newest_net_is_a_move(window):
+        return []
+    if net - now > timedelta(seconds=params.prelaunch_net_move_end_s):
+        return [EndWatch(END_NET_MOVED)]
+    return []
 
 
 def time_rule(window: tuple[Event, ...], mode: ModeState, params: EngineParams) -> list[Action]:
@@ -120,6 +156,6 @@ def compose(*rules: Tree) -> Tree:
 def register(registry: TreeRegistry, rules: Iterable[Tree] = ()) -> None:
     """Register the ``PRE_LAUNCH`` tree under ``TREE_NAME``.
 
-    ``rules`` run before the time rule (U17 passes its hold exits here).
+    ``rules`` run before the NET rule and the time rule (U17 passes its hold exits here).
     """
-    registry.register(TREE_NAME, compose(*rules, time_rule))
+    registry.register(TREE_NAME, compose(*rules, net_move_end_rule, time_rule))
