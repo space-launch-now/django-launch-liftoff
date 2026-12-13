@@ -158,6 +158,7 @@ ytdlp = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "numpy" },
     { name = "pytest" },
     { name = "pytest-django" },
     { name = "ruff" },
@@ -175,6 +176,7 @@ provides-extras = ["anthropic", "ytdlp", "whisper"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "numpy", specifier = ">=2.1" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-django", specifier = ">=4.9" },
     { name = "ruff", specifier = ">=0.8" },

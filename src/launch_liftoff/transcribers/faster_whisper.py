@@ -49,6 +49,8 @@ MODEL_RATE = 16000
 # A kept word that ends this long before a clip starts can no longer match a repeat.
 _KEEP_BEFORE_S = 1.0
 _EPS = 1e-6
+# The audio that must be in both clips for the second to continue the first.
+_PROBE_S = 1.0
 
 ModelFactory = Callable[[], Any]
 
@@ -94,6 +96,7 @@ class FasterWhisperTranscriber:
         self._next_window = 0  # index of the first window not done yet: it starts at index * step
         self._covered_to = 0.0  # the end of the newest whole window
         self._done: list[Segment] = []  # the segments of the finished windows
+        self._prev = b""  # the PCM of the newest clip, to check that the next one continues it
 
     def transcribe(self, clip: AudioClip) -> list[Segment]:
         """The segments of ``clip``, timed from the start of the clip.
@@ -110,7 +113,7 @@ class FasterWhisperTranscriber:
             raise LiftoffError(f"the transcriber needs {MODEL_RATE} Hz audio, not {rate} Hz")
         model = self._load()
         with self._state_lock:
-            offset = self._offset(clip.started_at)
+            offset = self._offset(clip.started_at, pcm)
             kept = [w for seg in self._done for w in seg.words or ()]  # for the repeat check
             fresh: list[Segment] = []  # segments of the windows of this call
             for index, start_s, chunk, whole in _windows(
@@ -135,16 +138,41 @@ class FasterWhisperTranscriber:
                     self._covered_to = start_s + self._window_s
             tentative = fresh
             self._last_offset = offset
+            self._prev = pcm
             return _from_clip([*self._done, *tentative], offset)
 
-    def _offset(self, started_at: datetime) -> float:
-        """Seconds from the anchor to the clip start. A new run starts when time goes back."""
+    def _offset(self, started_at: datetime, pcm: bytes) -> float:
+        """Seconds from the anchor to the clip start.
+
+        A new run starts when time goes back, and when the clip overlaps the last one but its
+        first second is not in it: the audio then comes from another stream.
+        """
         offset = 0.0 if self._anchor is None else (started_at - self._anchor).total_seconds()
-        if self._anchor is None or offset < self._last_offset - _EPS:
+        if (
+            self._anchor is None
+            or offset < self._last_offset - _EPS
+            or not self._continues(offset, pcm)
+        ):
             self._anchor, offset = started_at, 0.0
             self._last_offset, self._next_window, self._covered_to, self._done = 0.0, 0, 0.0, []
         self._done = [s for s in self._done if s.end_s >= offset - _KEEP_BEFORE_S]
         return offset
+
+    def _continues(self, offset: float, pcm: bytes) -> bool:
+        """False when the clip overlaps the last one in time but does not hold its audio.
+
+        One transcriber may serve several streams (``Deps.transcriber`` is shared). Wall time
+        alone cannot tell them apart, so the first second of the clip must be found in the last
+        clip's samples. A clip with less than a second of overlap has nothing to check.
+        """
+        previous_s = len(self._prev) / 2 / MODEL_RATE
+        if offset + _PROBE_S > self._last_offset + previous_s:
+            return True
+        probe = pcm[: int(_PROBE_S * MODEL_RATE) * 2]
+        at = self._prev.find(probe)
+        while at >= 0 and at % 2:  # a match must start on a sample
+            at = self._prev.find(probe, at + 1)
+        return at >= 0
 
     def _load(self) -> Any:
         with self._lock:
