@@ -22,6 +22,9 @@ class EngineParams:
     countdown_opens_s: float = 30.0
     # D17: COUNTDOWN to PRE_LAUNCH when Launch Library moves the NET more than this far away.
     net_move_exit_s: float = 30.0
+    # D32: PRE_LAUNCH ends the watch when Launch Library moves the NET more than this far past the
+    # tick (5 minutes, as D23); a nearer NET keeps the watch (guess G28: counted from the tick).
+    prelaunch_net_move_end_s: float = 300.0
     # D28: a climb counts from 2 minutes before the NET to 2 minutes after it.
     climb_before_s: float = 120.0
     climb_after_s: float = 120.0

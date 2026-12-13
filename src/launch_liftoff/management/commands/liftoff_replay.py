@@ -32,7 +32,9 @@ import importlib
 import inspect
 import tempfile
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -77,6 +79,7 @@ ENGINES = ("rules", "modes")
 # them the simulated cadence, and their calls would use up the stub's replies. Until the runner
 # lets a replay drive them, they do not run here.
 REPLAYED_WITNESSES = ("look", "look_slow")
+_wall = time.perf_counter  # the real-time clock that times a look; a test replaces it
 SETTLE_TIMEOUT_S = 600.0  # real seconds to wait for one look; longer than the claude command's own
 
 
@@ -135,11 +138,31 @@ class _Counting:
 class _Tally(_Counting):
     """``_Counting`` for a backend that look threads call. It prices no reply, because pricing
     reads settings and a pool thread must not touch the database; the cost is the one the
-    runner's meter saved in the row (``cost`` is set after the run). The counters take a lock."""
+    runner's meter saved in the row (``cost`` is set after the run). The counters take a lock.
+
+    It also times each call to the backend in real (wall) time. The look that makes the call
+    asks for that time (``waited_s``) on the same thread, right after the call, to stamp the
+    arrival of its pulse; the simulated clock does not move while a look waits."""
 
     def __init__(self, inner: Any):
         super().__init__(inner)
         self._lock = threading.Lock()
+        self._local = threading.local()
+
+    def ask(self, *args: Any, **kwargs: Any) -> VisionReply:
+        started = _wall()
+        try:
+            return super().ask(*args, **kwargs)
+        finally:
+            self._local.waited_s = _wall() - started
+
+    def begin_look(self) -> None:
+        """Forget the last wait of this thread: a look that makes no call waited 0 s."""
+        self._local.waited_s = 0.0
+
+    def waited_s(self) -> float:
+        """The real seconds the last backend call on this thread took."""
+        return getattr(self._local, "waited_s", 0.0)
 
     def _count(self, tier: Tier, reply: VisionReply) -> None:
         with self._lock:
@@ -260,12 +283,17 @@ class _Settle:
                 )
 
 
-def _instrument(witness: LookWitness, settle: _Settle) -> LookWitness:
+def _instrument(witness: LookWitness, settle: _Settle, tally: _Tally | None = None) -> LookWitness:
     """Tell ``settle`` when this look witness subscribes, begins a look and ends one.
 
+    With a ``tally``, the arrival time of each look pulse (``arrived_at``) is the simulated time
+    plus the real seconds the backend call took, so the event file shows what a live watch would
+    wait. ``frame_at`` and the simulated clock are not touched, so the calls do not change.
+
     The calls are put on the instance, so any look witness the runner builds is covered, the slow
-    one of ``HOLD`` too, whatever its arguments. It uses three private names of ``LookWitness``
-    (``_feed``, ``_frames_for``, ``_look_and_release``); the replay tests fail if one is renamed.
+    one of ``HOLD`` too, whatever its arguments. It uses four private names of ``LookWitness``
+    (``_feed``, ``_frames_for``, ``_look_and_release``, ``_now``) and its ``look``; the replay
+    tests fail if one is renamed.
     """
     settle.expect(witness)
     witness._feed = _SubscribeFeed(witness._feed, lambda: settle.subscribed(witness))
@@ -292,6 +320,15 @@ def _instrument(witness: LookWitness, settle: _Settle) -> LookWitness:
     witness._frames_for = counted_frames_for
     witness._look_and_release = counted_release
     witness.run = run_then_forget
+    if tally is not None:
+        now, look = witness._now, witness.look
+
+        def timed_look(frames):
+            tally.begin_look()
+            return look(frames)
+
+        witness.look = timed_look
+        witness._now = lambda: now() + timedelta(seconds=tally.waited_s())
     return witness
 
 
@@ -319,7 +356,7 @@ class _SimClock:
             self._settle.wait()
 
 
-def _replay_witnesses(settle: _Settle, clock: _SimClock):
+def _replay_witnesses(settle: _Settle, clock: _SimClock, tally: _Tally | None = None):
     """The witness builder of the replay: the runner's own, with each look witness instrumented."""
 
     def build(ctx: WitnessContext) -> Witnesses:
@@ -334,7 +371,11 @@ def _replay_witnesses(settle: _Settle, clock: _SimClock):
         def instrumented(factory: WitnessFactory) -> WitnessFactory:
             def make():
                 witness = factory()
-                return _instrument(witness, settle) if isinstance(witness, LookWitness) else witness
+                return (
+                    _instrument(witness, settle, tally)
+                    if isinstance(witness, LookWitness)
+                    else witness
+                )
 
             return make
 
@@ -348,14 +389,23 @@ def _replay_witnesses(settle: _Settle, clock: _SimClock):
     return build
 
 
-def _modes_backend(path: str, directory: Path) -> Any:
-    """The backend named on the command line: an object with ``ask``, a class (made with no
-    arguments, for example ``launch_liftoff.backends.claude_cli.ClaudeCliVision``), or a function
-    that takes the recording path."""
-    backend = _resolve(path)
-    if inspect.isclass(backend):
-        return backend()
-    return backend if hasattr(backend, "ask") else backend(directory)
+@contextmanager
+def _modes_backend(path: str, directory: Path) -> Iterator[Any]:
+    """The backend named on the command line, in one of three forms: a class (made with no
+    arguments, for example ``launch_liftoff.backends.claude_cli.ClaudeCliVision``), a function
+    that takes the recording path and returns a backend, or a ready object with ``ask``.
+
+    The command closes (``close()``, if the backend has one) what it built: the class and the
+    function result, also after an error. It never closes a ready object: the caller owns it."""
+    named = _resolve(path)
+    built = inspect.isclass(named) or not hasattr(named, "ask")
+    backend = (named() if inspect.isclass(named) else named(directory)) if built else named
+    try:
+        yield backend
+    finally:
+        close = getattr(backend, "close", None) if built else None
+        if callable(close):
+            close()
 
 
 class Command(BaseCommand):
@@ -485,7 +535,11 @@ class Command(BaseCommand):
                 transaction.set_rollback(True)
         self._report(result, row, counting, clock_state["now"], options)
 
-    def _report(self, result, row, counting, finished_at, options) -> None:
+    def _report(
+        self, result, row, counting, finished_at, options, waited_s: float | None = None
+    ) -> None:
+        """``waited_s`` is set only by the modes replay: the real seconds the look that made the
+        call waited for the backend. It is added to the detection time and to the delay."""
         write = self.stdout.write
         confidence = f" ({row.confidence})" if row is not None and row.confidence else ""
         write(f"outcome: {result.outcome}{confidence}")
@@ -494,10 +548,13 @@ class Command(BaseCommand):
         ended = row.ended_at if row is not None else None
         if seen is not None:
             write(f"event_seen_at: {seen.isoformat()}")
+        if ended is not None and waited_s is not None:
+            ended += timedelta(seconds=waited_s)
         if ended is not None:
             write(f"detected_at: {ended.isoformat()}")
         if seen is not None and ended is not None:
-            write(f"delay_s: {(ended - seen).total_seconds():.0f}")
+            places = 0 if waited_s is None else 1
+            write(f"delay_s: {(ended - seen).total_seconds():.{places}f}")
         if seen is not None and options["truth"]:
             error = (seen - _when(options["truth"])).total_seconds()
             write(f"first_climb_error_s: {error:.0f}")
@@ -520,7 +577,10 @@ class Command(BaseCommand):
         out = Path(options["events_out"]) if options["events_out"] else None
         if out is not None and out.exists() and out.stat().st_size > 0:
             raise CommandError(f"--events-out file already holds events: {out}")
-        backend = _Tally(_modes_backend(options["backend"], rec.directory))
+        with _modes_backend(options["backend"], rec.directory) as named:
+            self._run_modes(options, rec, out, _Tally(named))
+
+    def _run_modes(self, options, rec: _Recording, out: Path | None, backend: _Tally) -> None:
         start = _when(options["start"]) if options["start"] else rec.frames[0].taken_at
         settle = _Settle()
         clock = _SimClock(start, settle)
@@ -559,7 +619,7 @@ class Command(BaseCommand):
                     deps,
                     clock=clock,
                     sleep=clock.sleep,
-                    witnesses=_replay_witnesses(settle, clock),
+                    witnesses=_replay_witnesses(settle, clock, backend),
                     event_path=events_path,
                 )
                 row = (
@@ -570,8 +630,9 @@ class Command(BaseCommand):
                 if not options["keep"]:
                     transaction.set_rollback(True)
             backend.cost = row.cost_usd if row is not None else Decimal(0)
-            self._print_calls(events_path, rec.frames[0].taken_at, out is not None)
-        self._report(result, row, backend, clock(), options)
+            waits = self._print_calls(events_path, rec.frames[0].taken_at, out is not None)
+        seen = row.event_seen_at if row is not None else None
+        self._report(result, row, backend, clock(), options, waited_s=waits.get(seen, 0.0))
 
     def _stub_notifier(self) -> Callable[[Notification], None]:
         def notifier(notification: Notification) -> None:
@@ -582,10 +643,11 @@ class Command(BaseCommand):
 
         return notifier
 
-    def _print_calls(self, path: Path, first_frame: datetime, kept: bool) -> None:
+    def _print_calls(self, path: Path, first_frame: datetime, kept: bool) -> dict[datetime, float]:
         """Replay the event file through a fresh decider and print each call with its frame time
         and its seconds from the first frame of the recording. The decider reads no clock, so
-        these are the calls of the run."""
+        these are the calls of the run. Returns, for each call time, the real seconds the look
+        that brought the call waited (its ``arrived_at`` minus its ``frame_at``)."""
         try:
             events = read_events(path).events
             calls = list(replay_calls(events, engine_parts().decider()))
@@ -593,7 +655,10 @@ class Command(BaseCommand):
             raise CommandError(f"Cannot read the event log: {exc}") from exc
         except Exception as exc:  # a tree's own error text could hold a pulse value
             raise CommandError(f"A decision tree failed: {type(exc).__name__}") from exc
+        waits: dict[datetime, float] = {}
         for event, call in calls:
+            pulse = event.pulse
+            waits[call.at] = max(0.0, (pulse.arrived_at - pulse.frame_at).total_seconds())
             seconds = (call.at - first_frame).total_seconds()
             self.stdout.write(
                 f"call: {call.kind} at {iso(call.at)} ({seconds:+.1f} s in the recording) "
@@ -603,3 +668,4 @@ class Command(BaseCommand):
             self.stdout.write("call: none")
         if kept:
             self.stdout.write(f"events: {len(events)} written to {path}")
+        return waits
