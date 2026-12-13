@@ -34,6 +34,7 @@ def test_every_field_is_pinned_by_the_test_above():
     assert names == {
         "countdown_opens_s",
         "net_move_exit_s",
+        "prelaunch_net_move_end_s",
         "climb_before_s",
         "climb_after_s",
         "watch_start_before_s",
