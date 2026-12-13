@@ -10,12 +10,15 @@ The window is ``-climb_after_s < net - now <= countdown_opens_s``.
 No liftoff call is possible here (P34): the tree never returns a ``Call``, whatever the window
 holds. The heard-countdown exit is U21 and the hold exits are U17.
 
-A NET move (U27, D32, P25): when the newest NET pulse is a ``record.net`` that came after the
-entry into the mode and the new NET is more than ``prelaunch_net_move_end_s`` (5 minutes) after
+A NET move (U27, D32, P25): when the newest NET pulse is a ``record.net`` (a move, not a
+``record.baseline``) and the new NET is more than ``prelaunch_net_move_end_s`` (5 minutes) after
 the tick time, ``net_move_end_rule`` returns ``EndWatch("net_moved")`` and the mode is ``ENDED``
 (P30). A new watch for the new NET starts by the start rule (U24). A move that leaves the NET
 that near or nearer changes nothing: the watch stays and the time rule follows the new NET. The
 distance counts from the tick time, as the start rule does, not from the old NET (guess G28).
+The rule has no entry condition: ``PRE_LAUNCH`` is re-entered only from ``COUNTDOWN``. After a
+time-out the NET is in the past, so the rule cannot fire; after a P15 exit the NET moved, and a NET
+more than 5 minutes away ends the watch in the same ``feed``.
 
 "Now" is the frame time of the newest ``tick`` pulse in the window. A pulse of any other kind,
 the look included, never moves it.
@@ -90,13 +93,11 @@ def latest_net(window: Sequence[Event]) -> datetime | None:
     return None
 
 
-def _moved_since_entry(window: Sequence[Event], mode: ModeState) -> bool:
-    """True when the newest NET pulse is a move (``record.net``) that is newer than the entry."""
+def _newest_net_is_a_move(window: Sequence[Event]) -> bool:
+    """True when the newest NET pulse is a move (``record.net``) and not a baseline."""
     for event in reversed(window):
         if event.pulse.kind in _NET_KEYS:
-            return event.pulse.kind == _MOVE_KIND and (
-                mode.entered_at is None or event.pulse.frame_at > mode.entered_at
-            )
+            return event.pulse.kind == _MOVE_KIND
     return False
 
 
@@ -107,7 +108,7 @@ def net_move_end_rule(
     ``prelaunch_net_move_end_s`` after the tick time (D32, G28)."""
     now = now_of(window)
     net = latest_net(window)
-    if now is None or net is None or not _moved_since_entry(window, mode):
+    if now is None or net is None or not _newest_net_is_a_move(window):
         return []
     if net - now > timedelta(seconds=params.prelaunch_net_move_end_s):
         return [EndWatch(END_NET_MOVED)]

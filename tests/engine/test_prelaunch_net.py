@@ -152,17 +152,35 @@ def test_a_new_net_earlier_than_the_old_one_opens_countdown_at_the_new_net_minus
 # -- Done when: COUNTDOWN still follows P15 --------------------------------------------------
 
 
-def test_the_same_move_in_countdown_still_leaves_for_pre_launch_and_does_not_end():
+def countdown_decider():
     decider = make_decider()
     assert run(decider, [baseline(0), *[tick(s) for s in range(-35, -29)]]) == [
         EnterMode(COUNTDOWN)
     ]
-    # 31 s away leaves COUNTDOWN (P15) and a 301 s move does too; neither ends the watch
-    assert run(decider, [net_move(0, -30 + 301, -29)]) == [EnterMode(PRE_LAUNCH)]
+    return decider
+
+
+def test_a_move_over_300_s_in_countdown_leaves_by_p15_and_ends_in_the_same_feed():
+    decider = countdown_decider()
+    actions = run(decider, [net_move(0, -30 + 301, -29)])
+    assert actions == [EnterMode(PRE_LAUNCH), EndWatch("net_moved")]
+    assert decider.mode == ENDED
+    assert decider.done
+
+
+def test_a_move_of_300_s_or_less_in_countdown_leaves_to_pre_launch_and_the_watch_stays():
+    decider = countdown_decider()
+    assert run(decider, [net_move(0, -30 + 300, -29)]) == [EnterMode(PRE_LAUNCH)]
+    assert decider.mode == PRE_LAUNCH
+    assert run(decider, [tick(s) for s in range(-29, 200)]) == []
     assert decider.mode == PRE_LAUNCH
     assert not decider.done
-    # the pulse that sent the mode back is not a "move while in PRE_LAUNCH": later ticks end nothing
-    assert run(decider, [tick(s) for s in range(-29, 0)]) == []
+
+
+def test_a_move_of_100_s_in_countdown_leaves_to_pre_launch_and_the_watch_stays():
+    decider = countdown_decider()
+    assert run(decider, [net_move(0, -30 + 100, -29)]) == [EnterMode(PRE_LAUNCH)]
+    assert run(decider, [tick(-29), tick(-28)]) == []
     assert decider.mode == PRE_LAUNCH
 
 
@@ -173,22 +191,13 @@ def test_a_move_inside_30_s_in_countdown_changes_nothing():
     assert decider.mode == COUNTDOWN
 
 
-# -- The rule reads only a record move after the entry ---------------------------------------
+# -- The rule reads only a record move, never a baseline ---------------------------------------
 
 
 def test_a_baseline_far_from_now_is_not_a_move():
     decider = make_decider()
     assert run(decider, [baseline(1000), tick(0), tick(1)]) == []
     assert decider.mode == PRE_LAUNCH
-
-
-def test_a_move_before_the_entry_into_pre_launch_does_not_end_the_watch():
-    # COUNTDOWN -> PRE_LAUNCH (P15) at second -29, then the clock goes on
-    decider = make_decider()
-    run(decider, [baseline(0), *[tick(s) for s in range(-35, -29)]])
-    run(decider, [net_move(0, 400, -29), tick(-29)])
-    assert run(decider, [tick(-28), tick(-27)]) == []
-    assert not decider.done
 
 
 def test_no_tick_no_decision_and_the_next_tick_decides():
