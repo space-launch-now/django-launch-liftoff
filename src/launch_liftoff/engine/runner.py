@@ -14,10 +14,12 @@ intake, takes every queued event, writes it to the event file, feeds it to the d
 on each action. The loop thread is the only thread that touches the database. Every way out of
 the loop (a result, a stop, an exception) stops all witnesses and closes the event writer.
 
-What a call does here. ``liftoff`` ends the row with outcome ``liftoff`` and sends the one
-notice, with the frame time of the call as the liftoff time. ``hold``, ``scrub`` and
-``climb_out_of_span`` are logged and nothing more (the notices for hold and scrub are unit U20;
-``climb_out_of_span`` is a note and never a notice). A mode change starts and stops witnesses.
+What a call does here (unit U20). ``liftoff`` ends the row with outcome ``liftoff`` and sends the
+one notice, with the frame time of the call as the liftoff time. ``scrub`` does the same with
+outcome ``scrub`` and the level of the call. ``hold`` writes one event row and sends one hold
+notice (a second hold is a second row); leaving ``HOLD`` resolves the open holds. The watch
+goes on after a hold. ``climb_out_of_span`` is logged and never a notice. A mode change starts
+and stops witnesses.
 ``EndWatch`` ends the row with an outcome the module already has (see ``outcome_for_end``).
 
 The stream is searched for only while none is bound (see ``_ensure_stream``): the 30 s probe of
@@ -47,20 +49,24 @@ from launch_liftoff.engine.decider import Decider, TreeError
 from launch_liftoff.engine.eventlog import EngineParts, EventLogError, EventWriter, read_events
 from launch_liftoff.engine.feeds import FrameFeedLike
 from launch_liftoff.engine.intake import Intake
-from launch_liftoff.engine.modes import DEFAULT_ROWS, ModeError
+from launch_liftoff.engine.modes import DEFAULT_ROWS, HOLD, ModeError
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.persist import WatchRow
-from launch_liftoff.engine.pulses import Event, Sequencer
+from launch_liftoff.engine.pulses import Event, Pulse, Sequencer
 from launch_liftoff.engine.registry import WitnessFactory, WitnessRegistry
 from launch_liftoff.engine.spend import SpendMeter
+from launch_liftoff.engine.statuses import IN_FLIGHT
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
 from launch_liftoff.engine.trees import countdown, hold, prelaunch, signals
 from launch_liftoff.engine.witness import ERROR_KIND, WitnessGroup
+from launch_liftoff.engine.witnesses import clock as clock_witness
+from launch_liftoff.engine.witnesses import text as text_witness
 from launch_liftoff.engine.witnesses.look import LOOK_ERROR, LOOK_KIND, LookWitness
 from launch_liftoff.engine.witnesses.record import RecordSampler
+from launch_liftoff.engine.witnesses.speech import SPEECH, speech_factory
 from launch_liftoff.engine.witnesses.tick import Ticker
 from launch_liftoff.errors import BudgetExceeded
-from launch_liftoff.timeutil import iso, to_utc
+from launch_liftoff.timeutil import iso, parse_iso, to_utc
 from launch_liftoff.types import Deps, LaunchSpec, LiveStream, WatchResult
 
 __all__ = [
@@ -88,6 +94,10 @@ TREE_ERRORS_MAX = 100
 TREE_ERROR_OUTCOME = "vision_failed"  # the one existing outcome that says "the detector failed"
 
 CALL_LIFTOFF = countdown.CALL_LIFTOFF
+CALL_SCRUB = hold.CALL_SCRUB
+CALL_HOLD = signals.CALL_HOLD
+_FINAL_CALLS = (CALL_LIFTOFF, CALL_SCRUB)  # the calls that end the row and send its notice
+IN_FLIGHT_LIMIT_DETAIL = "no liftoff call within the limit after In Flight"
 _END_OUTCOMES = {
     "net_moved": "net_moved",
     "stream_ended": "stream_ended",
@@ -97,10 +107,21 @@ _END_OUTCOMES = {
 }
 
 
+# U28 (guess G21): a status exit ends the row as ``host_closed`` and the limit after In Flight
+# ends it as ``timeout``; no new outcome value.
+STATUS_EXIT_OUTCOME = "host_closed"
+IN_FLIGHT_LIMIT_OUTCOME = "timeout"
+END_LIFTOFF = "liftoff"
+END_IN_FLIGHT_LIMIT = "in_flight_limit"
+
+
 def outcome_for_end(reason: str) -> str:
     """The row outcome for the reason of an ``EndWatch``. Only outcomes the module has.
 
-    A reason that this table does not know ends as ``window_closed`` (a retryable no-result)."""
+    A status exit (``status_exit:<status>``) gives ``host_closed``. A reason that this table does
+    not know ends as ``window_closed`` (a retryable no-result)."""
+    if signals.status_of_reason(reason) is not None:
+        return STATUS_EXIT_OUTCOME
     return _END_OUTCOMES.get(reason, "window_closed")
 
 
@@ -111,18 +132,36 @@ def _hold_rule(window, mode, params):  # noqa: ANN001, ARG001  the shape of a tr
     return signals.hold_exit(window, mode)
 
 
+def _hold_tree_with_status_exit(trees: TreeRegistry) -> None:
+    """Register the ``HOLD`` tree behind the status exit, without editing ``trees/hold.py``.
+
+    ``hold.register`` fills a scratch registry; its tree is read back and joined."""
+    scratch = TreeRegistry()
+    hold.register(scratch)
+    trees.register(
+        hold.TREE_NAME, prelaunch.compose(signals.status_exit, scratch.get(hold.TREE_NAME))
+    )
+
+
 def engine_parts(params: EngineParams | None = None) -> EngineParts:
     """The real mode table, the three trees joined, and the kinds the decider must keep.
 
-    ``PRE_LAUNCH`` and ``COUNTDOWN`` both try the hold exit first (a hold wins over the time rule
-    and over a liftoff in the same run). The live runner and ``liftoff_replay_events`` both build
-    their decider from this one function, so a replay gives the live calls.
+    ``PRE_LAUNCH``, ``COUNTDOWN`` and ``HOLD`` try the status exit first (U28, D33): a record
+    that says Success, Failure, Partial Failure, TBD or TBC ends the watch before any hold call or
+    liftoff in the same run (a hold call for a launch the record has closed is of no use). A Hold
+    status is no end status, so it still reaches the hold exit. ``PRE_LAUNCH`` and ``COUNTDOWN``
+    then try the hold exit (a hold wins over the time rule and over a liftoff in the same run).
+    The live runner and ``liftoff_replay_events`` both build their decider from this one
+    function, so a replay gives the live calls.
     """
     params = params or EngineParams()
     trees = TreeRegistry()
-    prelaunch.register(trees, rules=[_hold_rule])
-    trees.register(countdown.TREE_NAME, prelaunch.compose(_hold_rule, countdown.countdown_tree))
-    hold.register(trees)
+    prelaunch.register(trees, rules=[signals.status_exit, _hold_rule])
+    trees.register(
+        countdown.TREE_NAME,
+        prelaunch.compose(signals.status_exit, _hold_rule, countdown.countdown_tree),
+    )
+    _hold_tree_with_status_exit(trees)
     keep_latest = tuple(
         dict.fromkeys((*prelaunch.KEEP_LATEST, *countdown.KEEP_LATEST_KINDS, *hold.KEEP_LATEST))
     )
@@ -155,20 +194,62 @@ class Witnesses:
 WitnessBuilder = Callable[[WitnessContext], Witnesses]
 
 
-def default_witnesses(ctx: WitnessContext) -> Witnesses:
-    """The witnesses this unit starts: the look, when the stream gives a frame feed.
+def _charge(meter: SpendMeter) -> Callable[[Any], None]:
+    """A reply hook that adds the cost of one model reply to the shared meter."""
 
-    The table names more witnesses (``stream_live``, ``speech``, ``clock``, ``light``,
-    ``motion``, ``text``). They have no factory yet, so the group skips them (unit U20 and the
-    wire units add them).
+    def charge(reply: Any) -> None:
+        meter.begin()
+        meter.end(reply)
+
+    return charge
+
+
+def _speech_witness(ctx: WitnessContext) -> WitnessFactory | None:
+    """The speech factory, or None (with one warning) when the stream has no audio path or the
+    host has no transcriber (the ``whisper`` extra is optional)."""
+    audio = getattr(ctx.stream, "audio", None)
+    if audio is None:
+        logger.warning("the stream has no audio; the speech witness does not run")
+        return None
+    if ctx.deps.transcriber is None:
+        logger.warning("the host has no transcriber; the speech witness does not run")
+        return None
+    return speech_factory(
+        audio, ctx.deps.transcriber, ctx.deps.vision, params=ctx.params, now=ctx.clock
+    )
+
+
+def default_witnesses(ctx: WitnessContext) -> Witnesses:
+    """The witnesses of the real engine, built for one stream.
+
+    The look, the slow look of ``HOLD``, the clock and the text witness need a frame feed; the
+    speech witness needs an audio path and a transcriber. A witness the stream or the host
+    cannot give is skipped with one warning, and the watch goes on. The table also names
+    ``stream_live``, ``light`` and ``motion``; they have no factory yet, so the group skips
+    them (the wire units add them).
     """
+    factories: dict[str, WitnessFactory] = {}
+    feed = None
     open_feed = getattr(ctx.stream, "open_feed", None)
     if open_feed is None:
-        logger.warning("the stream has no frame feed; the look witness does not run")
-        return Witnesses({})
-    feed = open_feed()
-    factory = partial(LookWitness, feed, ctx.deps.vision, ctx.meter, ctx.params, now=ctx.clock)
-    return Witnesses({"look": factory}, feed)
+        logger.warning(
+            "the stream has no frame feed; the look, clock and text witnesses do not run"
+        )
+    else:
+        feed = open_feed()
+        look = partial(LookWitness, feed, ctx.deps.vision, ctx.meter, ctx.params, now=ctx.clock)
+        factories["look"] = look
+        factories["look_slow"] = partial(look, slow=True)
+        factories[clock_witness.NAME] = clock_witness.clock_factory(
+            feed, ctx.deps.vision, ctx.params, on_reply=_charge(ctx.meter), now=ctx.clock
+        )
+        factories[text_witness.NAME] = text_witness.text_witness_factory(
+            feed, ctx.deps.vision, ctx.params.text_read_every_s, clock=ctx.clock
+        )
+    speech = _speech_witness(ctx)
+    if speech is not None:
+        factories[SPEECH] = speech
+    return Witnesses(factories, feed)
 
 
 def event_file(
@@ -282,6 +363,7 @@ class _Watch:
         self._feed: FrameFeedLike | None = None
         self._next_acquire: datetime | None = None
         self._next_checkpoint: datetime | None = None
+        self._in_flight_at = self._saved_in_flight(saved)
         self._look_errors = 0
         self._tree_errors = 0
         self._tree_messages: set[str] = set()
@@ -289,6 +371,15 @@ class _Watch:
         self._is_shut = False
 
     # -- set up and shut down -------------------------------------------------------------
+
+    @staticmethod
+    def _saved_in_flight(saved: Mapping[str, Any]) -> datetime | None:
+        """The frame time of the In Flight pulse that an earlier run of this watch saw."""
+        raw = saved.get("in_flight_at")
+        try:
+            return to_utc(parse_iso(raw)) if isinstance(raw, str) else None
+        except ValueError:
+            return None
 
     @staticmethod
     def _make_decider(parts: EngineParts, saved_mode: object) -> Decider:
@@ -370,7 +461,7 @@ class _Watch:
             ending.outcome,
             now,
             detail=ending.detail,
-            engine=self._engine_state(now),
+            engine=self._engine_state(now, self._end_record(ending, now)),
             cost=self._meter.cost,
             call=ending.call,
         )
@@ -382,6 +473,11 @@ class _Watch:
         lim = self._limits
         if now - self._row.started_at > lim.max_watch:
             return _Ending("timeout", "MAX_WATCH_H reached")
+        if self._in_flight_at is not None and (
+            now - self._in_flight_at >= timedelta(seconds=self._params.in_flight_limit_s)
+        ):
+            # D34 (guess G21): no liftoff call this long after In Flight; the record shows "missed".
+            return _Ending(IN_FLIGHT_LIMIT_OUTCOME, IN_FLIGHT_LIMIT_DETAIL)
         if self._meter.cost >= lim.max_cost:
             return _Ending("budget", "MAX_COST_USD reached")
         net0 = self._row.net0
@@ -450,19 +546,25 @@ class _Watch:
     def _put_loop_pulses(self, spec: LaunchSpec, now: datetime) -> None:
         for pulse in self._sampler.sample(spec, now):
             self._intake.put(pulse)
+            self._note_in_flight(pulse)
         tick = self._ticker.tick(now)
         if tick is not None:
             self._intake.put(tick)
 
+    def _note_in_flight(self, pulse: Pulse) -> None:
+        """Start the limit of D34 at the frame time of the first In Flight pulse."""
+        if self._in_flight_at is None and signals.in_flight_seen(pulse):
+            self._in_flight_at = pulse.frame_at
+
     def _decide(self) -> _Ending | None:
-        liftoff: Call | None = None
+        final: Call | None = None  # the liftoff or scrub call that ends the row
         end: EndWatch | None = None
         changed = False
         failure: _Ending | None = None  # a limit or a tree failure; a liftoff call beats it
         for event in self._intake.drain():
             if self._writer is not None:
                 self._writer.put(event)
-            if liftoff is not None or failure is not None:
+            if final is not None or failure is not None:
                 continue  # the watch is ending: the event only goes to the file
             failure = self._account(event)
             if failure is not None:
@@ -475,11 +577,13 @@ class _Watch:
             self._tree_errors = 0
             for action in actions:
                 if isinstance(action, Call):
-                    if action.kind == CALL_LIFTOFF and liftoff is None:
-                        liftoff = action
+                    if action.kind in _FINAL_CALLS and final is None:
+                        final = action
+                    elif action.kind == CALL_HOLD:
+                        self._row.open_hold(action)
+                        logger.info("call hold at %s", iso(action.at))
                     else:
-                        # hold, scrub and climb_out_of_span: no notice here (hold and scrub
-                        # are unit U20, the climb note is never a notice).
+                        # climb_out_of_span (a note, never a notice) and a second final call.
                         logger.info(
                             "call %s at %s signals=%s",
                             action.kind,
@@ -491,12 +595,14 @@ class _Watch:
                     changed = True
                 elif isinstance(action, EnterMode):
                     logger.info("mode %s", action.mode)
+                    if action.mode != HOLD:
+                        self._row.close_holds(self._clock())
                     changed = True
         if changed:
             self._apply_mode()
             self._checkpoint(self._clock())
-        if liftoff is not None:
-            return _Ending("liftoff", ", ".join(liftoff.signals), liftoff)
+        if final is not None:
+            return _Ending(final.kind, ", ".join(final.signals), final)
         if failure is not None:
             return failure
         if end is not None:
@@ -505,7 +611,7 @@ class _Watch:
             self._done_logged = True
             logger.warning(
                 "the decider reached the final mode %s with no liftoff; the watch idles until "
-                "the window closes (the scrub notice is unit U20)",
+                "the window closes",
                 self._decider.mode,
             )
         return None
@@ -547,13 +653,46 @@ class _Watch:
 
     # -- saving ----------------------------------------------------------------------------
 
-    def _engine_state(self, now: datetime) -> dict[str, Any]:
-        return {
+    def _engine_state(self, now: datetime, end: dict[str, Any] | None = None) -> dict[str, Any]:
+        state: dict[str, Any] = {
             "name": hook.MODES,
             "mode": self._decider.mode,
             "seq": self._intake.last_seq,
             "at": iso(now),
         }
+        if self._in_flight_at is not None:
+            state["in_flight_at"] = iso(self._in_flight_at)
+        if end is not None:
+            state["end"] = end
+        return state
+
+    def _end_record(self, ending: _Ending, now: datetime) -> dict[str, Any] | None:
+        """The end of a watch for ``progress["extra"]["engine"]["end"]`` (U28, D33, D34).
+
+        ``reason`` is ``liftoff``, ``status_exit`` or ``in_flight_limit``; ``status`` is the
+        status that ended it (None for a liftoff); ``called`` is True when a liftoff was called.
+        After a liftoff that came after In Flight, ``in_flight_gap_s`` is the seconds from the
+        In Flight pulse to the call (the detector was this slow). Other endings write none.
+        """
+        called = ending.call is not None and ending.call.kind == CALL_LIFTOFF
+        status = signals.status_of_reason(ending.detail)
+        if called:
+            reason = END_LIFTOFF
+        elif status is not None:
+            reason = signals.STATUS_EXIT_REASON
+        elif ending.detail == IN_FLIGHT_LIMIT_DETAIL:
+            reason, status = END_IN_FLIGHT_LIMIT, IN_FLIGHT
+        else:
+            return None
+        record: dict[str, Any] = {
+            "reason": reason,
+            "status": status,
+            "at": iso(now),
+            "called": called,
+        }
+        if called and self._in_flight_at is not None and ending.call.at >= self._in_flight_at:
+            record["in_flight_gap_s"] = (ending.call.at - self._in_flight_at).total_seconds()
+        return record
 
     def _checkpoint(self, now: datetime) -> None:
         self._row.checkpoint(now, self._engine_state(now), self._meter.cost)
