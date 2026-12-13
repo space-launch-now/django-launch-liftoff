@@ -368,6 +368,16 @@ def test_old_words_leave_the_buffer_after_the_window():
     assert [w.text for w in witness._words] == ["one"]
 
 
+def test_a_word_that_ends_earlier_but_is_listed_last_does_not_bring_back_the_words_before_it():
+    # Two windows decode the same audio: the transcript lists the segment that ends later
+    # first. The next clip gives the same words, and none of them is new (Tasks#1894).
+    chunk = say("another window tomorrow", 95, 1.0) + say("you", 93, 1.0)
+    witness, out, clock = make(Script(chunk, chunk, chunk), RecordedVision([]))
+    for _ in range(3):
+        step(witness, out, clock, 5)
+    assert [w.text for w in witness._words] == ["another", "window", "tomorrow", "you"]
+
+
 def test_the_witness_runs_on_a_group_and_stops():
     chunks = [say("three two one", 98, 0.5)]
     script = Script(*chunks)

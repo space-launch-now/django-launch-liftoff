@@ -41,6 +41,10 @@ __all__ = ["FasterWhisperTranscriber", "default_model_factory"]
 # arguments until a recorded count shows better numbers.
 WINDOW_S = 10.0
 STEP_S = 5.0
+# Tasks#1894: the fastest size that heard the count on 9 of 10 recorded launches, paced at real
+# speed on a CPU (``tiny``: 10 of 10, a step takes 0.8 s on average; ``small`` took 4.7 s and
+# heard 9 of 10, ``base`` 1.6 s and 10 of 10). Pass ``size=`` for another.
+DEFAULT_SIZE = "tiny"
 # The same word from two windows (same text, starts within this gap) counts once.
 DEDUPE_S = 0.3
 
@@ -55,8 +59,8 @@ _PROBE_S = 1.0
 ModelFactory = Callable[[], Any]
 
 
-def default_model_factory(size: str = "small", compute_type: str = "int8") -> Any:
-    """Load the real model: CPU, ``small`` and int8 by default. This downloads the weights."""
+def default_model_factory(size: str = DEFAULT_SIZE, compute_type: str = "int8") -> Any:
+    """Load the real model: CPU, ``tiny`` and int8 by default. This downloads the weights."""
     try:
         from faster_whisper import WhisperModel
     except ImportError as exc:
@@ -73,7 +77,7 @@ class FasterWhisperTranscriber:
         self,
         model_factory: ModelFactory | None = None,
         *,
-        size: str = "small",
+        size: str = DEFAULT_SIZE,
         compute_type: str = "int8",
         language: str | None = "en",
         window_s: float = WINDOW_S,

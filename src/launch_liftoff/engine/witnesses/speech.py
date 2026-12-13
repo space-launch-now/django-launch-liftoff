@@ -236,13 +236,15 @@ class SpeechWitness(Witness):
     def _remember(self, heard: list[HeardWord]) -> list[HeardWord]:
         """Store the words that an earlier clip did not give. Return them."""
         with self._lock:
-            newest = self._words[-1].end if self._words else None
+            # The newest end of any word, not of the last one: a transcriber may list a segment
+            # that ends earlier after one that ends later (two windows decode the same audio).
+            newest = max((w.end for w in self._words), default=None)
             new = [
                 w for w in heard if newest is None or (w.end - newest).total_seconds() > _REPEAT_S
             ]
             self._words.extend(new)
             if self._words:
-                cutoff = self._words[-1].end - self._keep
+                cutoff = max(w.end for w in self._words) - self._keep
                 self._words = [w for w in self._words if w.end >= cutoff]
         return new
 
