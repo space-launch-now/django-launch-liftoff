@@ -14,6 +14,12 @@ from launch_liftoff.types import Tier, VisionReply
 DEFAULT_FAST_MODEL = "claude-haiku-5-5"
 DEFAULT_STRONG_MODEL = "claude-sonnet-5-5"
 
+# The frozen strong look (Tasks#1865): ``claude-sonnet-5-5``, a 600 token cap, extra thinking off.
+# ``claude-sonnet-5-5`` rejects ``{"type": "disabled"}`` with a 400; ``between_tools`` is its lowest
+# thinking setting (it turns off the up-front thinking). Pass these to ``ask`` or the constructor.
+FROZEN_LOOK_MAX_TOKENS = 600
+FROZEN_LOOK_THINKING: dict[str, str] = {"type": "between_tools"}
+
 
 class AnthropicVision:
     def __init__(
@@ -24,6 +30,7 @@ class AnthropicVision:
         strong_model: str = DEFAULT_STRONG_MODEL,
         max_tokens: int = 8192,
         timeout: float = 60.0,
+        thinking: dict[str, Any] | None = None,
     ):
         if client is None:
             if not api_key:
@@ -39,9 +46,21 @@ class AnthropicVision:
         self.client = client
         self.models = {"fast": fast_model, "strong": strong_model}
         self.max_tokens = max_tokens
+        self.thinking = thinking
 
-    def ask(self, image: bytes, prompt: str, tier: Tier) -> VisionReply:
-        """Send an image (or none, for a text prompt) and return the reply text and token use."""
+    def ask(
+        self,
+        image: bytes,
+        prompt: str,
+        tier: Tier,
+        max_tokens: int | None = None,
+        thinking: dict[str, Any] | None = None,
+    ) -> VisionReply:
+        """Send an image (or none, for a text prompt) and return the reply text and token use.
+
+        ``max_tokens`` and ``thinking`` apply to this call; unset, the constructor values hold
+        (and no ``thinking`` field is sent when neither is set).
+        """
         model = self.models.get(tier)
         if model is None:
             raise VisionError(f"Unknown tier: {tier!r}")
@@ -58,12 +77,16 @@ class AnthropicVision:
                 }
             )
         content.append({"type": "text", "text": prompt})
+        request: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens if max_tokens is not None else self.max_tokens,
+            "messages": [{"role": "user", "content": content}],
+        }
+        thinking = thinking if thinking is not None else self.thinking
+        if thinking is not None:
+            request["thinking"] = thinking
         try:
-            response = self.client.messages.create(
-                model=model,
-                max_tokens=self.max_tokens,
-                messages=[{"role": "user", "content": content}],
-            )
+            response = self.client.messages.create(**request)
         except VisionError:
             raise
         except Exception as exc:  # every API, network and timeout error maps to VisionError
