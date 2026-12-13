@@ -52,11 +52,39 @@ python manage.py migrate launch_liftoff
 |---|---|
 | `types`, `rules`, `sheet`, `prompts`, `parse`, `phrases` | Pure code: the rules, the contact sheet and the model prompts. |
 | `backends.anthropic.AnthropicVision` | Vision backend (extra `[anthropic]`). |
+| `backends.claude_cli.ClaudeCliVision` | Development backend on the `claude` command: one process for each call, about 7.5 s a look. |
+| `backends.claude_cli.ClaudeCliPool` | Backend on the `claude` command with long-lived processes: about 1 s a look (see below). |
 | `sources.ytdlp.YtDlpFrameSource` | Reads a YouTube or X live stream with `yt-dlp` and `ffmpeg` (extra `[ytdlp]`). No cookie, proxy, login, header or user-agent option exists. |
 | `sources.file.FileFrameSource` | For tests and replays: a directory of JPEGs named by wall time, on a simulated clock. |
 | `live_check` | The live test of plan 8.3: the source says live, time moves, the start time fits, the newest frame is fresh. |
 | `services` | `due_watches`, `watch_step`, `watch_launch`, `retry_notification`, `retry_event_notification`, `disable_launch`, `enable_launch`, `purge_evidence`, `streams_from_vid_urls`. |
 | `testing` | `RecordedVision`, `FakeStream`, `FakeFrameSource`, `FakeTranscriber`, stub frames. |
+
+### The `claude` command pool
+
+`ClaudeCliPool(command="claude", model="claude-sonnet-5-5", size=4, timeout=30.0, wait_s=10.0,
+recycle_after=200)` has the same `ask(image, prompt, tier, max_tokens, thinking)` as the other
+backends. It keeps `size` long-lived `claude` processes that speak stream-JSON. A look takes a free
+process, clears its context with `/clear` (not on its first use), sends the prompt and the picture
+inline, and reads events until the result. If no process is free after `wait_s`, the call fails
+with `VisionError`. A process that fails, times out or ends is killed (its own process tree) and
+the next look starts a new one; each process is also replaced after `recycle_after` looks. Call
+`close()` (or use `with`) to end every process. It is safe to call from several threads.
+
+The model is the `model` argument; `tier`, `max_tokens` and `thinking` are ignored. The child has
+no tool and no MCP server, saves no session, runs in an empty folder and gets the same allowlisted
+environment as `ClaudeCliVision` (never an `ANTHROPIC_*` name) plus `DISABLE_AUTOUPDATER=1` and
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. The backend reports 0 tokens. The `claude` command
+must be signed in on the host, with no `ANTHROPIC_API_KEY` in the parent: the parent's key never
+reaches the child.
+
+Errors: `LimitReached` (a plan limit: a `rate_limit_event` with status `rejected`, or a result
+that starts "You've hit your") and `NotLoggedIn` (no sign-in) are `VisionError`s that are never
+retried. No error message or log line holds what the child printed.
+
+A host names the backend in code: it builds the pool and passes it where `AnthropicVision` goes.
+For `liftoff_replay`, `--backend` takes a dotted path to a function that builds the backend (the
+command calls a function that has no `ask`), for example one that returns `ClaudeCliPool(...)`.
 
 ## Run a watch
 
