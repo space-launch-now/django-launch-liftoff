@@ -68,7 +68,14 @@ class RecordedVision:
         self._default_tokens = (tokens_in, tokens_out)
         self.calls: list[dict[str, Any]] = []
 
-    def ask(self, image: bytes, prompt: str, tier: Tier) -> VisionReply:
+    def ask(
+        self,
+        image: bytes,
+        prompt: str,
+        tier: Tier,
+        max_tokens: int | None = None,
+        thinking: dict[str, Any] | None = None,
+    ) -> VisionReply:
         digest = image_digest(image, prompt)
         self.calls.append({"digest": digest, "prompt": prompt, "tier": tier})
         if self._by_order is not None:
