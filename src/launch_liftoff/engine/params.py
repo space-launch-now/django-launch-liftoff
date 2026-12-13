@@ -45,6 +45,10 @@ class EngineParams:
     clock_read_every_s: float = 2.0
     text_read_every_s: float = 5.0
     max_looks_in_flight: int = 4
+    # D31 (Caleb: "The live check each 30 s, speech in 5 s chunks, the clock each 2 s."): the
+    # rates in PRE_LAUNCH. The clock uses ``clock_read_every_s``, which is 2 s too.
+    prelaunch_live_check_every_s: float = 30.0
+    speech_chunk_s: float = 5.0
     # D34: the loop runs on this long after the record turns to In Flight with no liftoff call.
     in_flight_limit_s: float = 60.0
 
