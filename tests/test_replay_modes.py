@@ -13,6 +13,7 @@ import json
 import re
 import threading
 import time
+from datetime import timedelta
 from io import StringIO
 
 import pytest
@@ -167,6 +168,114 @@ def never_yes(directory) -> RecordedVision:
     return RecordedVision([NO] * 400, tokens_in=1000, tokens_out=100)
 
 
+# --- Done when: the delay holds the time of each look ------------------------------------------
+
+LOOK_TIME_S = 2.5
+wall = {"now": 0.0}  # the fake real-time clock of the replay (see slow_looks)
+
+
+class SlowVision(RecordedVision):
+    """A backend that takes ``LOOK_TIME_S`` of real time for each look, on a fake wall clock."""
+
+    def ask(self, *args, **kwargs):
+        wall["now"] += LOOK_TIME_S
+        return super().ask(*args, **kwargs)
+
+
+def slow_backend(directory) -> SlowVision:
+    return SlowVision(replies(), tokens_in=1000, tokens_out=100)
+
+
+@pytest.fixture
+def slow_looks(monkeypatch):
+    from launch_liftoff.management.commands import liftoff_replay as command
+
+    wall["now"] = 0.0
+    monkeypatch.setattr(command, "_wall", lambda: wall["now"])
+
+
+def test_the_delay_holds_the_time_each_look_took(recording, tmp_path, slow_looks):
+    events = tmp_path / "events.jsonl"
+    text = run(
+        recording,
+        "--keep",
+        "--events-out",
+        str(events),
+        backend="tests.test_replay_modes.slow_backend",
+    )
+
+    # the call is still at the same frame time: the decision does not change
+    assert call_lines(text)[0].startswith(
+        f"call: liftoff at {LIFTOFF_AT.isoformat()} (+62.0 s in the recording)"
+    )
+    assert field(text, "event_seen_at") == LIFTOFF_AT.isoformat()
+    assert field(text, "delay_s") == f"{LOOK_TIME_S:.1f}"
+    assert field(text, "detected_at") == (LIFTOFF_AT + timedelta(seconds=LOOK_TIME_S)).isoformat()
+    looks = [e.pulse for e in read_events(events).events if e.pulse.kind == "look"]
+    assert len(looks) == 32
+    assert all((p.arrived_at - p.frame_at).total_seconds() == LOOK_TIME_S for p in looks)
+
+
+def test_a_look_that_takes_no_time_keeps_the_frame_time(recording, tmp_path, slow_looks):
+    # the plain stub does not move the fake wall clock
+    events = tmp_path / "events.jsonl"
+    text = run(recording, "--events-out", str(events))
+
+    assert field(text, "delay_s") == "0.0"
+    looks = [e.pulse for e in read_events(events).events if e.pulse.kind == "look"]
+    assert all(p.arrived_at == p.frame_at for p in looks)
+
+
+# --- Done when: the command closes what it built --------------------------------------------------
+
+closed: list[object] = []
+
+
+class ClosingBackend(RecordedVision):
+    def __init__(self):
+        super().__init__(replies(), tokens_in=1000, tokens_out=100)
+
+    def close(self):
+        closed.append(self)
+
+
+def closing_function(directory) -> ClosingBackend:
+    return ClosingBackend()
+
+
+ready_backend = ClosingBackend()  # a ready object: the caller owns it
+
+
+@pytest.fixture(autouse=True)
+def forget_closed():
+    closed.clear()
+
+
+@pytest.mark.parametrize("name", ["ClosingBackend", "closing_function"])
+def test_a_backend_the_command_built_is_closed_once_at_the_end(recording, name):
+    run(recording, backend=f"tests.test_replay_modes.{name}")
+    assert len(closed) == 1
+
+
+@pytest.mark.parametrize("name", ["ClosingBackend", "closing_function"])
+def test_a_backend_the_command_built_is_closed_once_after_an_error(recording, monkeypatch, name):
+    from launch_liftoff.management.commands import liftoff_replay as command
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("the run failed")
+
+    monkeypatch.setattr(command, "run_modes_watch", fail)
+    with pytest.raises(RuntimeError, match="the run failed"):
+        run(recording, backend=f"tests.test_replay_modes.{name}")
+    assert len(closed) == 1
+
+
+def test_a_ready_backend_is_not_closed(recording):
+    text = run(recording, backend="tests.test_replay_modes.ready_backend")
+    assert field(text, "outcome") == "liftoff"
+    assert closed == []
+
+
 # --- Done when: no look-ahead -------------------------------------------------------------------
 
 
@@ -259,8 +368,8 @@ def test_the_claude_command_backend_is_named_not_started(recording):
     from launch_liftoff.backends.claude_cli import ClaudeCliVision
     from launch_liftoff.management.commands.liftoff_replay import _modes_backend
 
-    backend = _modes_backend("launch_liftoff.backends.claude_cli.ClaudeCliVision", recording)
-    assert isinstance(backend, ClaudeCliVision)
+    with _modes_backend("launch_liftoff.backends.claude_cli.ClaudeCliVision", recording) as backend:
+        assert isinstance(backend, ClaudeCliVision)
 
 
 def test_the_replay_waits_for_any_look_witness_the_runner_builds_the_slow_one_too(monkeypatch):
