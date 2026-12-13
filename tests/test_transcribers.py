@@ -52,8 +52,7 @@ class FakeModel:
         self.calls = []  # (audio seconds, keyword arguments)
 
     def transcribe(self, audio, **kwargs):
-        with wave.open(audio, "rb") as wav:
-            seconds = wav.getnframes() / wav.getframerate()
+        seconds = len(audio) / RATE  # the transcriber gives an array of 16 kHz samples
         self.calls.append((seconds, kwargs))
         segments = self.scripts.pop(0) if self.scripts else []
         # faster-whisper returns a lazy generator and a second value, the info.
@@ -204,7 +203,7 @@ def test_a_missing_package_raises_liftoff_error_that_names_the_extra(monkeypatch
         FasterWhisperTranscriber().transcribe(wav_clip(3))
 
 
-def test_the_default_factory_asks_for_small_int8_on_cpu(monkeypatch):
+def test_the_default_factory_asks_for_tiny_int8_on_cpu(monkeypatch):
     made = []
 
     class StubWhisperModel:
@@ -218,7 +217,7 @@ def test_the_default_factory_asks_for_small_int8_on_cpu(monkeypatch):
         sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=StubWhisperModel)
     )
     FasterWhisperTranscriber().transcribe(wav_clip(3))
-    assert made == [(("small",), {"device": "cpu", "compute_type": "int8"})]
+    assert made == [(("tiny",), {"device": "cpu", "compute_type": "int8"})]
 
 
 def test_size_and_compute_type_are_arguments(monkeypatch):

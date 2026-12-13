@@ -135,3 +135,47 @@ def test_speech_triggers_name_each_kind_once():
     assert speech_triggers("we may scrub; ten, nine, liftoff") == {"scrub", "liftoff"}
     assert speech_triggers("resuming the count after the hold at T-5") == {"resume"}
     assert speech_triggers("a clean pad and a clear sky") == set()
+
+
+# --- Tasks#1894: abort words, "window tomorrow" and "call ... to hold" -------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "launch abort is running",
+        "this launch has been aborted.",
+        "we are aborting the countdown",
+        "We have another window tomorrow",
+    ],
+)
+def test_abort_words_and_window_tomorrow_start_a_scrub_read(text):
+    assert speech_triggers(text) == {"scrub"}
+
+
+def test_a_call_to_hold_is_a_hold_and_not_a_scrub():
+    text = "we got a call from the launch director to hold"
+    assert has_hold_phrase(text)
+    assert speech_triggers(text) == {"hold"}
+    assert not has_scrub_phrase(text)
+    assert has_hold_phrase("Call to hold. Call to hold.")
+    assert has_hold_phrase("the call, again, is to hold")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the call is go. We are ready to hold the vehicle on the pad",
+        "the call from the weather officer and the range and the director to hold",
+        "to hold the line, call the director",
+        "a call for propellant loading to begin and then the crew will hold hands",
+        "recall to hold",
+    ],
+)
+def test_call_and_to_hold_far_apart_or_out_of_order_are_no_hold(text):
+    assert not has_hold_phrase(text)
+
+
+def test_a_word_that_only_contains_abort_is_no_scrub():
+    assert not has_scrub_phrase("the labor of an aborigine")
+    assert not has_scrub_phrase("an abortive attempt")
