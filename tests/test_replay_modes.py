@@ -11,6 +11,7 @@ NET + 2 s.
 
 import json
 import re
+import threading
 import time
 from io import StringIO
 
@@ -259,3 +260,49 @@ def test_the_claude_command_backend_is_named_not_started(recording):
 
     backend = _modes_backend("launch_liftoff.backends.claude_cli.ClaudeCliVision", recording)
     assert isinstance(backend, ClaudeCliVision)
+
+
+def test_the_replay_waits_for_any_look_witness_the_runner_builds_the_slow_one_too(monkeypatch):
+    """The builder instruments each look witness, whatever its name or arguments (the slow look
+    of HOLD is a LookWitness with ``slow=True``): the clock waits for its answer."""
+    from functools import partial
+
+    from launch_liftoff.engine.params import EngineParams
+    from launch_liftoff.engine.runner import WitnessContext, Witnesses
+    from launch_liftoff.engine.spend import SpendMeter
+    from launch_liftoff.engine.witnesses.look import LookWitness
+    from launch_liftoff.management.commands import liftoff_replay as command
+    from launch_liftoff.types import Deps
+
+    frames = [stub_frame(at(s)) for s in range(0, 40)]
+    settle = _Settle(timeout_s=10.0)
+    clock = _SimClock(at(0), settle)
+    feed = FileFrameSource(frames, clock).open(StreamRef("youtube", "u")).open_feed()
+    backend = RecordedVision([YES] * 20)
+    params = EngineParams()
+    ctx = WitnessContext(
+        stream=None,
+        deps=Deps([], backend, clock),
+        params=params,
+        meter=SpendMeter({}, 100),
+        clock=clock,
+    )
+    slow = partial(LookWitness, feed, backend, ctx.meter, params, now=clock, slow=True)
+    monkeypatch.setattr(
+        command, "default_witnesses", lambda c: Witnesses({"look_slow": slow}, feed)
+    )
+
+    built = command._replay_witnesses(settle, clock)(ctx)
+    witness = built.factories["look_slow"]()
+    pulses, stop = [], threading.Event()
+    thread = threading.Thread(target=witness.run, args=(pulses.append, stop))
+    thread.start()
+    try:
+        clock.sleep(1)  # waits until the witness listens, shows frame 1, waits for the look
+        assert len(pulses) == 1 and pulses[0].value["slow"] is True
+        assert pulses[0].frame_at == at(1)
+        clock.sleep(5)  # the slow look is one in hold_look_every_s: fewer looks than seconds
+        assert len(pulses) < 6
+    finally:
+        stop.set()
+        thread.join(5)

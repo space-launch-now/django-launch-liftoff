@@ -46,6 +46,7 @@ from django.test.utils import override_settings
 from launch_liftoff import conf
 from launch_liftoff.engine.eventlog import EventLogError, read_events, replay_calls
 from launch_liftoff.engine.feeds import FrameFeedLike
+from launch_liftoff.engine.registry import WitnessFactory
 from launch_liftoff.engine.runner import (
     WitnessContext,
     Witnesses,
@@ -245,37 +246,39 @@ class _Settle:
                 )
 
 
-class _ReplayLook(LookWitness):
-    """The look witness, with the replay told when it subscribes and when a look begins and ends.
+def _instrument(witness: LookWitness, settle: _Settle) -> LookWitness:
+    """Tell ``settle`` when this look witness subscribes, begins a look and ends one.
 
-    It overrides two private methods of ``LookWitness``: ``_frames_for`` (a look is picked) and
-    ``_look_and_release`` (a look is over). The replay tests would fail if either was renamed.
+    The calls are put on the instance, so any look witness the runner builds is covered, the slow
+    one of ``HOLD`` too, whatever its arguments. It uses three private names of ``LookWitness``
+    (``_feed``, ``_frames_for``, ``_look_and_release``); the replay tests fail if one is renamed.
     """
+    settle.expect(witness)
+    witness._feed = _SubscribeFeed(witness._feed, lambda: settle.subscribed(witness))
+    frames_for, release, run = witness._frames_for, witness._look_and_release, witness.run
 
-    def __init__(self, feed, backend, meter, params, now, settle: _Settle):
-        self._settle = settle
-        super().__init__(
-            _SubscribeFeed(feed, lambda: settle.subscribed(self)), backend, meter, params, now
-        )
-        settle.expect(self)
-
-    def run(self, emit, stop) -> None:
-        try:
-            super().run(emit, stop)
-        finally:
-            self._settle.forget(self)
-
-    def _frames_for(self, frame):
-        picked = super()._frames_for(frame)
+    def counted_frames_for(frame):
+        picked = frames_for(frame)
         if picked is not None:
-            self._settle.look_begins(self)
+            settle.look_begins(witness)
         return picked
 
-    def _look_and_release(self, room, frames, emit, stop) -> None:
+    def counted_release(room, frames, emit, stop) -> None:
         try:
-            super()._look_and_release(room, frames, emit, stop)
+            release(room, frames, emit, stop)
         finally:
-            self._settle.look_ends(self)
+            settle.look_ends(witness)
+
+    def run_then_forget(emit, stop) -> None:
+        try:
+            run(emit, stop)
+        finally:
+            settle.forget(witness)
+
+    witness._frames_for = counted_frames_for
+    witness._look_and_release = counted_release
+    witness.run = run_then_forget
+    return witness
 
 
 class _SimClock:
@@ -303,21 +306,26 @@ class _SimClock:
 
 
 def _replay_witnesses(settle: _Settle, clock: _SimClock):
-    """The witness builder of the replay: the runner's own, with the look made as above."""
+    """The witness builder of the replay: the runner's own, with each look witness instrumented."""
 
     def build(ctx: WitnessContext) -> Witnesses:
         built = default_witnesses(ctx)
         feed = built.feed
-        if feed is None or "look" not in built.factories:
+        if feed is None:
             return built
         feed.advance()  # the frames before now were never delivered: no witness listens yet
         if feed not in clock.feeds:
             clock.feeds.append(feed)
 
-        def look() -> LookWitness:
-            return _ReplayLook(feed, ctx.deps.vision, ctx.meter, ctx.params, ctx.clock, settle)
+        def instrumented(factory: WitnessFactory) -> WitnessFactory:
+            def make():
+                witness = factory()
+                return _instrument(witness, settle) if isinstance(witness, LookWitness) else witness
 
-        return Witnesses({**built.factories, "look": look}, feed)
+            return make
+
+        factories = {name: instrumented(f) for name, f in built.factories.items()}
+        return Witnesses(factories, feed)
 
     return build
 
