@@ -57,6 +57,16 @@ ENV_ALLOWLIST = frozenset(
         "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH",
     }
 )  # fmt: skip
+# The flags both backends share: no write or run tool, nothing asks, no MCP server, no session.
+LOCKDOWN_ARGS = (
+    "--disallowedTools", "Bash", "PowerShell", "Edit", "Write", "NotebookEdit",
+    "WebFetch", "WebSearch", "Task", "Agent", "mcp__*",
+    "--permission-mode", "dontAsk",
+    "--permission-prompts", "none",
+    "--restricted",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+)  # fmt: skip
 _KEY_LIKE = re.compile(r"sk-[A-Za-z0-9_\-]{8,}|[A-Za-z0-9_\-]{32,}")
 
 
@@ -160,14 +170,8 @@ class ClaudeCliVision:
             "--output-format", "json",
             "--tools", "Read",
             "--allowedTools", read_rule(folder),
-            "--disallowedTools", "Bash", "PowerShell", "Edit", "Write", "NotebookEdit",
-            "WebFetch", "WebSearch", "Task", "Agent", "mcp__*",
-            "--permission-mode", "dontAsk",
-            "--permission-prompts", "none",
-            "--restricted",
-            "--strict-mcp-config",
+            *LOCKDOWN_ARGS,
             "--disable-slash-commands",
-            "--no-session-persistence",
             "--",  # the prompt is untrusted text: never read it as a flag
             text,
         ]  # fmt: skip
@@ -293,7 +297,8 @@ class _PoolChild:
             if self._killed:
                 return
             self._killed = True
-        _kill_tree(self._proc)
+        if self._proc.poll() is None:  # a reaped PID may belong to another process now
+            _kill_tree(self._proc)
         try:
             self._proc.wait(timeout=KILL_GRACE_S)
         except (subprocess.TimeoutExpired, OSError):
@@ -364,13 +369,7 @@ class ClaudeCliPool:
             "-p",
             "--model", self.model,
             "--tools", "",
-            "--disallowedTools", "Bash", "PowerShell", "Edit", "Write", "NotebookEdit",
-            "WebFetch", "WebSearch", "Task", "Agent", "mcp__*",
-            "--permission-mode", "dontAsk",
-            "--permission-prompts", "none",
-            "--restricted",
-            "--strict-mcp-config",
-            "--no-session-persistence",
+            *LOCKDOWN_ARGS,
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--verbose",
@@ -466,11 +465,12 @@ class ClaudeCliPool:
             content.append({"type": "image", "source": source})
         child = self._acquire()
         healthy = False
-        deadline = time.monotonic() + self.timeout
-        timer = threading.Timer(self.timeout, child.kill)  # also frees a write that blocks
-        timer.daemon = True
-        timer.start()
+        timer = None
         try:
+            deadline = time.monotonic() + self.timeout
+            timer = threading.Timer(self.timeout, child.kill)  # also frees a blocked write
+            timer.daemon = True
+            timer.start()
             if child.looks > 0:
                 child.send(_user_message(_CLEAR))
                 self._read_result(child, deadline)
@@ -479,7 +479,8 @@ class ClaudeCliPool:
             child.looks += 1
             healthy = True
         finally:
-            timer.cancel()
+            if timer is not None:
+                timer.cancel()
             self._release(child, healthy)
         if not text.strip():
             raise VisionError("The claude command returned no text")
