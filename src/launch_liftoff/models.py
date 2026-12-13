@@ -97,6 +97,185 @@ class LiftoffEvent(models.Model):
         return f"{self.kind} {self.clock_value} ({self.detection_id})"
 
 
+class LiftoffWitnessEvent(models.Model):
+    """One pulse of the event log, one row each (build plan section 3.5, T1).
+
+    Replay orders by ``(frame_at, seq)``. Rows older than ``EVENT_LOG_DAYS`` are deleted by age;
+    a deleted watch takes its rows with it.
+    """
+
+    detection = models.ForeignKey(
+        LiftoffDetection, on_delete=models.CASCADE, related_name="witness_events"
+    )
+    seq = models.PositiveIntegerField()
+    witness = models.CharField(max_length=24)
+    kind = models.CharField(max_length=32)
+    value = models.JSONField()
+    frame_at = models.DateTimeField()
+    arrived_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["detection", "seq"], name="liftoff_wev_det_seq_uniq")
+        ]
+        indexes = [
+            models.Index(fields=["detection", "frame_at"], name="liftoff_wev_det_frame_idx"),
+            models.Index(fields=["frame_at"], name="liftoff_wev_frame_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.witness}/{self.kind} #{self.seq} ({self.detection_id})"
+
+
+class LiftoffCall(models.Model):
+    """One call of one decider (build plan section 3.5, T2). Kept; never pruned."""
+
+    class Kind(models.TextChoices):
+        LIFTOFF = "liftoff", "Liftoff"
+        HOLD = "hold", "Hold"
+        SCRUB = "scrub", "Scrub"
+
+    class Level(models.TextChoices):
+        MEDIUM = "medium", "Medium"
+        HIGH = "high", "High"
+
+    detection = models.ForeignKey(
+        LiftoffDetection, on_delete=models.CASCADE, related_name="calls_made"
+    )
+    decider = models.CharField(max_length=32)
+    kind = models.CharField(max_length=16, choices=Kind.choices)
+    called_at = models.DateTimeField()
+    decided_at = models.DateTimeField()
+    decided_seq = models.PositiveIntegerField()
+    from_record = models.BooleanField(default=False)
+    live = models.BooleanField()
+    wire_light = models.BooleanField(null=True, blank=True)
+    wire_motion = models.BooleanField(null=True, blank=True)
+    level = models.CharField(max_length=8, choices=Level.choices, blank=True, default="")
+    signals = models.JSONField(default=list, blank=True)
+    event = models.ForeignKey(
+        LiftoffEvent, on_delete=models.SET_NULL, null=True, blank=True, related_name="calls"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["detection", "decider", "kind", "decided_seq"],
+                name="liftoff_call_decision_uniq",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["detection", "kind"], name="liftoff_call_det_kind_idx"),
+            models.Index(fields=["called_at"], name="liftoff_call_called_at_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.decider} {self.kind} at {self.called_at.isoformat()}"
+
+
+class LiftoffTruth(models.Model):
+    """One status change or NET move of Launch Library that the experiment saw (T3). Kept."""
+
+    class Kind(models.TextChoices):
+        STATUS = "status", "Status"
+        NET = "net", "NET"
+
+    launch_key = models.CharField(max_length=64)
+    detection = models.ForeignKey(
+        LiftoffDetection,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="truths",
+    )
+    kind = models.CharField(max_length=8, choices=Kind.choices)
+    status_id = models.SmallIntegerField(null=True, blank=True)
+    status_name = models.CharField(max_length=32, blank=True, default="")
+    prev_status_id = models.SmallIntegerField(null=True, blank=True)
+    net = models.DateTimeField(null=True, blank=True)
+    prev_net = models.DateTimeField(null=True, blank=True)
+    ll_updated_at = models.DateTimeField()
+    prev_ll_updated_at = models.DateTimeField(null=True, blank=True)
+    seen_at = models.DateTimeField()
+    source = models.CharField(max_length=16)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        # Partial, because a null does not make two rows differ in PostgreSQL.
+        constraints = [
+            models.UniqueConstraint(
+                fields=["launch_key", "ll_updated_at", "status_id"],
+                condition=Q(kind="status"),
+                name="liftoff_truth_status_uniq",
+            ),
+            models.UniqueConstraint(
+                fields=["launch_key", "ll_updated_at", "net"],
+                condition=Q(kind="net"),
+                name="liftoff_truth_net_uniq",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["launch_key", "seen_at"], name="liftoff_truth_key_seen_idx")
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.launch_key} {self.kind} at {self.ll_updated_at.isoformat()}"
+
+
+class LiftoffScore(models.Model):
+    """One call or one unpaired change, scored by one version of the rule (T4). Kept."""
+
+    class Kind(models.TextChoices):
+        LIFTOFF = "liftoff", "Liftoff"
+        HOLD = "hold", "Hold"
+        SCRUB = "scrub", "Scrub"
+
+    class Label(models.TextChoices):
+        MATCHED = "matched", "Matched"
+        NOT_MATCHED = "not_matched", "Not matched"
+        MISSED = "missed", "Missed"
+        FALSE = "false", "False"
+        FROM_RECORD = "from_record", "From record"
+
+    detection = models.ForeignKey(LiftoffDetection, on_delete=models.CASCADE, related_name="scores")
+    decider = models.CharField(max_length=32)
+    call = models.ForeignKey(
+        LiftoffCall, on_delete=models.CASCADE, null=True, blank=True, related_name="scores"
+    )
+    truth = models.ForeignKey(
+        LiftoffTruth, on_delete=models.SET_NULL, null=True, blank=True, related_name="scores"
+    )
+    rule = models.CharField(max_length=16)
+    kind = models.CharField(max_length=16, choices=Kind.choices)
+    label = models.CharField(max_length=16, choices=Label.choices)
+    gap_s = models.FloatField(null=True, blank=True)
+    gap_from_prev_s = models.FloatField(null=True, blank=True)
+    scored_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(call__isnull=False) | Q(truth__isnull=False),
+                name="liftoff_score_call_or_truth",
+            ),
+            models.UniqueConstraint(
+                fields=["call", "rule"],
+                condition=Q(call__isnull=False),
+                name="liftoff_score_call_rule_uniq",
+            ),
+            models.UniqueConstraint(
+                fields=["truth", "decider", "rule"],
+                condition=Q(call__isnull=True),
+                name="liftoff_score_truth_rule_uniq",
+            ),
+        ]
+        indexes = [models.Index(fields=["detection", "decider"], name="liftoff_score_det_dec_idx")]
+
+    def __str__(self) -> str:
+        return f"{self.decider} {self.kind} {self.label} ({self.detection_id})"
+
+
 class LiftoffSwitch(models.Model):
     """A per-launch off switch (plan section 5). enabled=False means never watch."""
 

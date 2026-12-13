@@ -9,6 +9,8 @@ from django.db import models
 from launch_liftoff import conf
 from launch_liftoff.conf import DEFAULTS, NOTIFY_MODES
 from launch_liftoff.settings_fields import (
+    ENGINE_DEFAULTS,
+    ENGINE_NAMES,
     _count,
     _duration,
     _help,
@@ -100,6 +102,50 @@ class LiftoffAdminSettings(SingletonModel):
         ),
     )
 
+    # The engine switch and the engine numbers (build plan section 3.5). Nothing reads them yet.
+    engine = models.CharField(
+        max_length=8,
+        default=ENGINE_DEFAULTS["ENGINE"],
+        choices=[(name, name.capitalize()) for name in ENGINE_NAMES],
+        help_text=_help("ENGINE", "mode", "Which engine decides a watch: rules or modes."),
+    )
+    countdown_opens_s = _seconds(
+        "COUNTDOWN_OPENS_S", "PRE_LAUNCH turns to COUNTDOWN when NET is this near."
+    )
+    net_move_exit_s = _seconds(
+        "NET_MOVE_EXIT_S", "COUNTDOWN turns to PRE_LAUNCH when NET moves more than this."
+    )
+    climb_before_s = _seconds("CLIMB_BEFORE_S", "A climb counts from this long before NET.")
+    climb_after_s = _seconds("CLIMB_AFTER_S", "A climb counts until this long after NET.")
+    watch_start_before_s = _seconds(
+        "WATCH_START_BEFORE_S", "A watch starts when NET is less than this far away."
+    )
+    clock_still_s = _seconds("CLOCK_STILL_S", "A clock must stand still this long to be stopped.")
+    look_every_s = _seconds("LOOK_EVERY_S", "Time between looks.")
+    look_frames = _count("LOOK_FRAMES", "Frames in one look.", "frames")
+    look_frame_step_s = _seconds("LOOK_FRAME_STEP_S", "Time between the frames of one look.")
+    speech_window_s = _seconds("SPEECH_WINDOW_S", "The speech read covers this much time.")
+    clock_read_every_s = _seconds("CLOCK_READ_EVERY_S", "Time between clock reads.")
+    text_read_every_s = _seconds("TEXT_READ_EVERY_S", "Time between on-screen text reads.")
+    max_looks_in_flight = _count(
+        "MAX_LOOKS_IN_FLIGHT", "Looks that may be in flight at once.", "looks"
+    )
+    prelaunch_live_check_every_s = _seconds(
+        "PRELAUNCH_LIVE_CHECK_EVERY_S", "Time between live checks in PRE_LAUNCH."
+    )
+    speech_chunk_s = _seconds("SPEECH_CHUNK_S", "Length of one speech chunk.")
+    prelaunch_net_move_end_s = _seconds(
+        "PRELAUNCH_NET_MOVE_END_S", "In PRE_LAUNCH a NET move beyond this ends the watch."
+    )
+    in_flight_limit_s = _seconds(
+        "IN_FLIGHT_LIMIT_S", "The loop runs this long after In Flight with no liftoff call."
+    )
+    hold_look_every_s = _seconds("HOLD_LOOK_EVERY_S", "Time between looks in HOLD.")
+    event_log_days = _count("EVENT_LOG_DAYS", "Days to keep the event log.", "days")
+    truth_tail_s = _seconds(
+        "TRUTH_TAIL_S", "The truth tracker goes on this long after a liftoff call."
+    )
+
     class Meta:
         verbose_name = "liftoff admin settings"
         verbose_name_plural = "liftoff admin settings"
@@ -114,10 +160,15 @@ class LiftoffAdminSettings(SingletonModel):
 
     @classmethod
     def seed(cls) -> dict[str, Any]:
-        """The first values of a new row: the host dict over ``conf.DEFAULTS``."""
+        """The first values of a new row: the host dict over ``conf.DEFAULTS``.
+
+        A field that ``conf.DEFAULTS`` does not name (the engine settings) is left out, so the
+        row takes the default of the field.
+        """
         return {
             name: conf.to_stored(name.upper(), conf.host_value(name.upper()))
             for name in cls.setting_fields()
+            if name.upper() in DEFAULTS
         }
 
     @classmethod
