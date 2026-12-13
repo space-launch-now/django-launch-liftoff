@@ -1,6 +1,7 @@
 """The faster-whisper transcriber, with a fake model: no weights, no audio file, no network."""
 
 import io
+import struct
 import sys
 import types
 import wave
@@ -15,6 +16,39 @@ from launch_liftoff.types import AudioClip, Segment, Transcriber, Word
 
 RATE = 16000
 START = datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
+
+
+class _FakeArray:
+    """Enough of a numpy array for the transcriber: the samples, ``astype`` and a division."""
+
+    def __init__(self, samples, dtype="float32"):
+        self.samples, self.dtype = list(samples), dtype
+
+    def astype(self, dtype):
+        return _FakeArray(self.samples, dtype)
+
+    def __truediv__(self, divisor):
+        return _FakeArray([x / divisor for x in self.samples], self.dtype)
+
+    def __len__(self):
+        return len(self.samples)
+
+
+def _fake_numpy():
+    return types.SimpleNamespace(
+        float32=float,
+        frombuffer=lambda pcm, dtype: _FakeArray(struct.unpack(f"<{len(pcm) // 2}h", pcm), dtype),
+    )
+
+
+@pytest.fixture(autouse=True)
+def numpy_or_a_stand_in(monkeypatch):
+    """The ``whisper`` extra brings numpy; the default install has none. With none, the
+    tests use a small stand-in, so the transcriber's own logic is tested in both installs."""
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        monkeypatch.setitem(sys.modules, "numpy", _fake_numpy())
 
 
 def wav_clip(seconds: float, *, encoding: str = "wav") -> AudioClip:
@@ -52,8 +86,7 @@ class FakeModel:
         self.calls = []  # (audio seconds, keyword arguments)
 
     def transcribe(self, audio, **kwargs):
-        with wave.open(audio, "rb") as wav:
-            seconds = wav.getnframes() / wav.getframerate()
+        seconds = len(audio) / RATE  # the transcriber gives an array of 16 kHz samples
         self.calls.append((seconds, kwargs))
         segments = self.scripts.pop(0) if self.scripts else []
         # faster-whisper returns a lazy generator and a second value, the info.
