@@ -14,7 +14,6 @@ audio step failed; the witness goes on. A witness thread never touches the Djang
 from __future__ import annotations
 
 import logging
-import re
 import threading
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
@@ -22,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Pulse
 from launch_liftoff.engine.registry import WitnessFactory
-from launch_liftoff.engine.speech_read import HeardWord, SpeechReader
+from launch_liftoff.engine.speech_read import HeardWord, SpeechReader, token
 from launch_liftoff.engine.witness import Emit, Witness
 from launch_liftoff.errors import StreamEnded
 from launch_liftoff.phrases import speech_triggers
@@ -70,14 +69,10 @@ _TIME_UNITS = frozenset(
 _TRIGGERS_IGNORED = frozenset({"liftoff"})  # a liftoff phrase starts no read: P5 drops its answer
 
 
-def _token(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", text.lower())
-
-
-def _number(token: str) -> int | None:
-    if token.isdigit() and len(token) <= 2:
-        return int(token)
-    return _NUMBERS.get(token)
+def _number(text: str) -> int | None:
+    if text.isdigit() and len(text) <= 2:
+        return int(text)
+    return _NUMBERS.get(text)
 
 
 def find_countdowns(words: Sequence[HeardWord]) -> list[list[tuple[int, HeardWord]]]:
@@ -89,7 +84,7 @@ def find_countdowns(words: Sequence[HeardWord]) -> list[list[tuple[int, HeardWor
     words ("ten") or digits ("10"). A word that is not a number ends the run. Each run is a list
     of ``(number, word)`` and may be longer than three.
     """
-    tokens = [_token(w.text) for w in words]
+    tokens = [token(w.text) for w in words]
     runs: list[list[tuple[int, HeardWord]]] = []
     run: list[tuple[int, HeardWord]] = []
 
@@ -287,7 +282,12 @@ class SpeechWitness(Witness):
             self._in_flight = True
             self._last_read = now
             words = list(self._words)
-        self._spawn(lambda: self._read(emit, words, now))
+        try:
+            self._spawn(lambda: self._read(emit, words, now))
+        except Exception:
+            with self._lock:
+                self._in_flight = False
+            raise
 
     def _read(self, emit: Emit, words: list[HeardWord], now: datetime) -> None:
         try:

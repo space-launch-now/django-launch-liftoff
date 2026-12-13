@@ -27,6 +27,7 @@ __all__ = [
     "HeardWord",
     "SpeechReader",
     "find_quote",
+    "token",
     "transcript_lines",
 ]
 
@@ -53,7 +54,7 @@ class HeardWord:
     text: str
 
 
-def _token(text: str) -> str:
+def token(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
@@ -86,9 +87,9 @@ def find_quote(words: Sequence[HeardWord], quote: str) -> datetime | None:
     Case, punctuation and spaces do not count. When the whole quote is not found, its first
     four words are tried.
     """
-    heard = [(i, _token(w.text)) for i, w in enumerate(words)]
+    heard = [(i, token(w.text)) for i, w in enumerate(words)]
     heard = [(i, t) for i, t in heard if t]
-    wanted = [t for t in (_token(part) for part in quote.split()) if t]
+    wanted = [t for t in (token(part) for part in quote.split()) if t]
     for length in dict.fromkeys((len(wanted), min(_QUOTE_HEAD, len(wanted)))):
         if length == 0:
             return None

@@ -470,3 +470,21 @@ def test_the_modules_import_no_django_and_read_no_wall_clock_outside_the_default
             roots.add(node.module.split(".")[0])
     assert "django" not in roots
     assert "time" not in roots  # a wait is stop.wait, never time.sleep
+
+
+def test_a_spawn_that_fails_does_not_block_later_reads():
+    vision = RecordedVision([json_reply(hold=True, hold_quote="on hold")])
+    calls = []
+
+    def spawn(task):
+        calls.append(task)
+        if len(calls) == 1:
+            raise RuntimeError("no thread")
+        task()
+
+    script = Script(say("on hold", 95, 0.5), say("on hold", 120, 0.5))
+    witness, out, clock = make(script, vision, spawn=spawn)
+    with pytest.raises(RuntimeError):
+        step(witness, out)
+    step(witness, out, clock, 20)
+    assert kinds(out) == ["read"]
