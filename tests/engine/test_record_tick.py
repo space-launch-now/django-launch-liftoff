@@ -114,6 +114,16 @@ def test_a_naive_clock_is_refused():
         RecordSampler().sample(spec(), NET.replace(tzinfo=None))
 
 
+def test_a_naive_clock_loses_no_change():
+    sampler = RecordSampler()
+    sampler.sample(spec(status=GO_FOR_LAUNCH), at(-60))
+    with pytest.raises(ValueError):
+        sampler.sample(spec(status=HOLD), at(-50).replace(tzinfo=None))
+    out = sampler.sample(spec(status=HOLD), at(-49))
+    assert kinds(out) == ["record.status"]
+    assert out[0].value["old"] == GO_FOR_LAUNCH
+
+
 def test_record_pulses_stamp_and_round_trip():
     sampler = RecordSampler()
     sequencer = Sequencer()

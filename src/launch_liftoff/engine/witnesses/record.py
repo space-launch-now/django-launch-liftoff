@@ -38,8 +38,10 @@ class RecordSampler:
         ``record.status`` (``from_record`` is always true: it is the host's status, not a
         witness's), a ``record.net`` (``old``, ``new`` and ``delta_s``, ``new`` minus
         ``old``) and a ``record.open``, in that order. ``frame_at`` and ``arrived_at`` are
-        ``now``. Raises ValueError for a naive ``now``.
+        ``now``. Raises ValueError for a naive ``now`` and then keeps its last values.
         """
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be a timezone-aware time, got a naive one")
         previous, self._last = self._last, spec
         if previous is None:
             return [
