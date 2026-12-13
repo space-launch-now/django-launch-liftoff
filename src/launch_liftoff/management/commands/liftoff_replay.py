@@ -65,8 +65,16 @@ class _Counting:
         self.tokens_out = 0
         self.cost = Decimal(0)
 
-    def ask(self, image: bytes, prompt: str, tier: Tier) -> VisionReply:
-        reply = self.inner.ask(image, prompt, tier)
+    def ask(
+        self,
+        image: bytes,
+        prompt: str,
+        tier: Tier,
+        max_tokens: int | None = None,
+        thinking: dict[str, Any] | None = None,
+    ) -> VisionReply:
+        options = {"max_tokens": max_tokens, "thinking": thinking}
+        reply = self.inner.ask(image, prompt, tier, **{k: v for k, v in options.items() if v})
         self.calls[tier] += 1
         self.tokens_in += reply.tokens_in
         self.tokens_out += reply.tokens_out

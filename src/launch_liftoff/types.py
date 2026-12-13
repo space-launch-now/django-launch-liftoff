@@ -252,7 +252,14 @@ class FrameSource(Protocol):
 
 @runtime_checkable
 class VisionBackend(Protocol):
-    def ask(self, image: bytes, prompt: str, tier: Tier) -> VisionReply: ...
+    def ask(
+        self,
+        image: bytes,
+        prompt: str,
+        tier: Tier,
+        max_tokens: int | None = None,
+        thinking: dict[str, Any] | None = None,
+    ) -> VisionReply: ...
 
 
 @runtime_checkable

@@ -1,8 +1,19 @@
+import json
+import os
+import subprocess
+import sys
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from launch_liftoff.backends.anthropic import AnthropicVision
+from launch_liftoff.backends.anthropic import (
+    DEFAULT_STRONG_MODEL,
+    FROZEN_LOOK_MAX_TOKENS,
+    FROZEN_LOOK_THINKING,
+    AnthropicVision,
+)
+from launch_liftoff.backends.claude_cli import ENV_ALLOWLIST, ClaudeCliVision, read_rule
 from launch_liftoff.errors import StreamEnded, VisionError
 from launch_liftoff.testing import (
     FakeFrameSource,
@@ -196,3 +207,259 @@ def test_anthropic_vision_default_max_tokens_fits_a_full_sheet_reply():
     client = client_for(response("{}"))
     AnthropicVision(client=client).ask(b"", "p", "fast")
     assert client.messages.calls[0]["max_tokens"] >= 4096
+
+
+# --- U5: frozen look settings -------------------------------------------------------------
+
+
+def test_anthropic_vision_sends_per_call_max_tokens_and_thinking():
+    client = client_for(response(model="claude-sonnet-5-5"))
+    AnthropicVision(client=client).ask(
+        b"x", "p", "strong", max_tokens=600, thinking={"type": "between_tools"}
+    )
+    sent = client.messages.calls[0]
+    assert sent["max_tokens"] == 600
+    assert sent["thinking"] == {"type": "between_tools"}
+    assert sent["model"] == "claude-sonnet-5-5"
+
+
+def test_anthropic_vision_constructor_thinking_is_the_default_and_a_call_overrides_it():
+    client = client_for(response())
+    vision = AnthropicVision(client=client, thinking=FROZEN_LOOK_THINKING)
+    vision.ask(b"x", "p", "strong")
+    vision.ask(b"x", "p", "strong", thinking={"type": "adaptive"})
+    assert client.messages.calls[0]["thinking"] == {"type": "between_tools"}
+    assert client.messages.calls[1]["thinking"] == {"type": "adaptive"}
+
+
+def test_anthropic_vision_old_defaults_when_the_options_are_not_set():
+    client = client_for(response())
+    AnthropicVision(client=client).ask(b"x", "p", "fast")
+    sent = client.messages.calls[0]
+    assert sent["max_tokens"] == 8192
+    assert "thinking" not in sent
+    assert set(sent) == {"model", "max_tokens", "messages"}
+
+
+def test_frozen_look_constants():
+    assert FROZEN_LOOK_MAX_TOKENS == 600
+    assert FROZEN_LOOK_THINKING == {"type": "between_tools"}
+    assert DEFAULT_STRONG_MODEL == "claude-sonnet-5-5"
+
+
+# --- U5: the claude command backend ---------------------------------------------------------
+
+STAND_IN = """
+import json, os, subprocess, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+mode = open(os.path.join(here, "mode.txt")).read().strip()
+with open(os.path.join(here, "record.json"), "w") as fh:
+    json.dump({
+        "argv": sys.argv[1:],
+        "env": sorted(os.environ),
+        "cwd": os.getcwd(),
+        "files": sorted(os.listdir(os.getcwd())),
+    }, fh)
+if mode == "fail":
+    sys.stderr.write("not signed in, key sk-abcdefghijklmnop")
+    sys.exit(3)
+if mode == "garbage":
+    print("this is not json")
+elif mode == "is_error":
+    print(json.dumps({"type": "result", "is_error": True, "result": "Not logged in"}))
+elif mode == "empty":
+    print(json.dumps({"type": "result", "is_error": False, "result": "  "}))
+elif mode == "fenced_result":
+    print(json.dumps({"type": "result", "is_error": False,
+                      "result": "```json\\n{\\"climbing\\": true}\\n```"}))
+elif mode == "fenced_output":
+    body = json.dumps({"type": "result", "is_error": False, "result": "{\\"climbing\\": false}"})
+    print("```json\\n" + body + "\\n```")
+elif mode == "list":
+    print(json.dumps([{"type": "result", "is_error": False, "result": "from a list"}]))
+elif mode == "grandchild":
+    # A grandchild keeps the pipes open and outlives the parent unless the whole tree is killed.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    with open(os.path.join(here, "grandchild.pid"), "w") as fh:
+        fh.write(str(child.pid))
+    time.sleep(60)
+else:
+    print(json.dumps({"type": "result", "is_error": False, "result": "{\\"climbing\\": true}"}))
+"""
+
+
+@pytest.fixture
+def stand_in(tmp_path):
+    script = tmp_path / "stand_in_cli.py"
+    script.write_text(STAND_IN)
+
+    def build(mode="ok", **kwargs):
+        (tmp_path / "mode.txt").write_text(mode)
+        return ClaudeCliVision(command=[sys.executable, str(script)], **kwargs)
+
+    build.record = lambda: json.loads((tmp_path / "record.json").read_text())
+    build.dir = tmp_path
+    return build
+
+
+def pid_alive(pid):
+    if sys.platform == "win32":
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True
+        ).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def test_claude_cli_vision_runs_the_documented_command_scoped_and_locked_down(stand_in):
+    vision = stand_in()
+    assert isinstance(vision, VisionBackend)
+    reply = vision.ask(stub_jpeg(), "is it climbing", "strong", max_tokens=600)
+    assert reply == VisionReply(
+        text='{"climbing": true}', tokens_in=0, tokens_out=0, model="sonnet"
+    )
+    seen = stand_in.record()
+    argv = seen["argv"]
+    assert argv[0] == "-p"
+    assert argv[argv.index("--model") + 1] == "sonnet"
+    assert argv[argv.index("--output-format") + 1] == "json"
+    assert argv[argv.index("--tools") + 1] == "Read"
+    rule = argv[argv.index("--allowedTools") + 1]
+    assert rule == read_rule(seen["cwd"])  # Read of the temporary folder only
+    assert rule.startswith("Read(//") and rule.endswith("/**)")
+    denied = argv[argv.index("--disallowedTools") + 1 :]
+    for tool in ("Bash", "Edit", "Write", "WebFetch", "mcp__*"):
+        assert tool in denied[: denied.index("--permission-mode")]
+    assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+    assert argv[argv.index("--permission-prompts") + 1] == "none"
+    for flag in ("--restricted", "--strict-mcp-config", "--no-session-persistence"):
+        assert flag in argv
+    assert "--mcp-config" not in argv
+    assert "--dangerously-skip-permissions" not in argv
+    assert argv[-2] == "--"  # the prompt is the last argument, after the flag guard
+    assert argv[-1].startswith("is it climbing")
+
+
+def test_claude_cli_vision_prompt_that_starts_with_a_dash_stays_after_the_guard(stand_in):
+    stand_in().ask(b"", "--dangerously-skip-permissions", "strong")
+    argv = stand_in.record()["argv"]
+    assert argv[-2:] == ["--", "--dangerously-skip-permissions"]
+    assert argv.count("--dangerously-skip-permissions") == 1
+
+
+@pytest.mark.parametrize("name", ["claude.cmd", "C:/x/claude.BAT"])
+def test_claude_cli_vision_refuses_cmd_and_bat_files(name):
+    with pytest.raises(VisionError, match=r"\.cmd or \.bat"):
+        ClaudeCliVision(command=name)
+
+
+def test_read_rule_is_posix_and_absolute(tmp_path):
+    rule = read_rule(str(tmp_path))
+    assert "\\" not in rule and rule.startswith("Read(//") and rule.endswith("/**)")
+    if sys.platform == "win32":
+        assert rule[len("Read(//")].islower() and rule[len("Read(//") + 1] == "/"
+
+
+def test_claude_cli_vision_puts_the_image_in_a_temporary_folder(stand_in):
+    vision = stand_in()
+    vision.ask(stub_jpeg(), "p", "strong")
+    seen = stand_in.record()
+    assert seen["files"] == ["image.jpg"]
+    assert os.path.join(seen["cwd"], "image.jpg") in seen["argv"][-1]
+    assert not os.path.exists(seen["cwd"])  # removed after the call
+    vision.ask(b"", "text only", "strong")
+    assert stand_in.record()["files"] == []
+    assert stand_in.record()["argv"][-1] == "text only"
+
+
+def test_claude_cli_child_environment_is_an_allowlist(stand_in, monkeypatch):
+    secrets = {
+        "ANTHROPIC_API_KEY": "sk-test-not-real",
+        "ANTHROPIC_AUTH_TOKEN": "tok-test-not-real",
+        "ANTHROPIC_BASE_URL": "https://example.invalid",
+        "CLAUDE_CODE_USE_BEDROCK": "1",
+        "CLAUDE_CODE_USE_VERTEX": "1",
+        "MADE_UP_SECRET": "hunter2",
+        "AWS_SECRET_ACCESS_KEY": "nope",
+    }
+    for name, value in secrets.items():
+        monkeypatch.setenv(name, value)
+    stand_in().ask(stub_jpeg(), "p", "fast")
+    child = {name.upper() for name in stand_in.record()["env"]}
+    assert child.isdisjoint(secrets)
+    assert "PATH" in child
+    # the stand-in's own interpreter and the OS may add a few of their own
+    extra = {n for n in child - ENV_ALLOWLIST if not n.startswith(("PYTHON", "UV_", "__"))}
+    assert extra <= {"SYSTEMROOT"}
+    for name, value in secrets.items():  # the parent keeps its own
+        assert os.environ[name] == value
+
+
+@pytest.mark.parametrize("mode", ["fail", "garbage", "is_error", "empty"])
+def test_claude_cli_vision_maps_every_failure_to_vision_error(stand_in, mode):
+    with pytest.raises(VisionError):
+        stand_in(mode).ask(stub_jpeg(), "p", "strong")
+
+
+@pytest.mark.parametrize("mode", ["fail", "is_error"])
+def test_claude_cli_vision_error_text_holds_no_child_output(stand_in, mode, caplog):
+    with caplog.at_level("DEBUG", logger="launch_liftoff.backends.claude_cli"):
+        with pytest.raises(VisionError) as caught:
+            stand_in(mode).ask(b"", "p", "strong")
+    message = str(caught.value)
+    assert "signed in," in message or "reported an error" in message
+    assert "sk-abc" not in message and "Not logged in" not in message
+    assert "sk-abcdefghijklmnop" not in caplog.text  # the debug log is scrubbed
+    if mode == "fail":
+        assert "exit 3" in message
+        assert "not signed in" in caplog.text
+
+
+def test_claude_cli_vision_reads_json_in_a_code_fence(stand_in):
+    assert '"climbing": true' in stand_in("fenced_result").ask(b"", "p", "strong").text
+    assert stand_in("fenced_output").ask(b"", "p", "strong").text == '{"climbing": false}'
+    assert stand_in("list").ask(b"", "p", "strong").text == "from a list"
+
+
+def test_claude_cli_vision_missing_command_is_a_vision_error(tmp_path):
+    with pytest.raises(VisionError, match="could not start"):
+        ClaudeCliVision(command=[str(tmp_path / "no-such-tool")]).ask(b"", "p", "strong")
+
+
+def test_claude_cli_vision_timeout_kills_the_whole_process_tree(stand_in):
+    started = time.monotonic()
+    with pytest.raises(VisionError, match="timed out"):
+        stand_in("grandchild", timeout=2.0).ask(b"", "p", "fast")
+    assert time.monotonic() - started < 15  # no hang on the pipes the grandchild holds
+    pid = int((stand_in.dir / "grandchild.pid").read_text())
+    deadline = time.monotonic() + 5
+    while pid_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not pid_alive(pid)
+
+
+@pytest.mark.django_db
+def test_every_fake_accepts_the_new_ask_keywords():
+    from launch_liftoff.management.commands.liftoff_replay import _Counting
+
+    kwargs = {"max_tokens": 600, "thinking": {"type": "between_tools"}}
+    assert RecordedVision(["a"]).ask(b"x", "p", "strong", **kwargs).text == "a"
+    counting = _Counting(RecordedVision(["b"]))
+    assert counting.ask(b"x", "p", "strong", **kwargs).text == "b"
+    assert counting.calls["strong"] == 1
+    client = client_for(response())
+    _Counting(AnthropicVision(client=client)).ask(b"x", "p", "strong", **kwargs)
+    assert client.messages.calls[0]["max_tokens"] == 600
+    assert client.messages.calls[0]["thinking"] == {"type": "between_tools"}
+
+
+def test_conftest_refuses_to_start_a_real_claude(tmp_path):
+    for name in ("claude", "claude.exe", str(tmp_path / "Claude.EXE")):
+        with pytest.raises(AssertionError, match="Subprocess in a test"):
+            subprocess.Popen([name, "-p", "x"])
+    with pytest.raises(AssertionError, match="Subprocess in a test"):
+        ClaudeCliVision().ask(b"", "p", "strong")

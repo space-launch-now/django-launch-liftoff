@@ -11,7 +11,7 @@ NET = datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
 
 @pytest.fixture(autouse=True)
 def no_network_or_tools(monkeypatch):
-    """Fail any socket connect, and any subprocess that starts yt-dlp or ffmpeg."""
+    """Fail any socket connect, and any subprocess that starts yt-dlp, ffmpeg or claude."""
 
     def refuse_connect(self, *args, **kwargs):
         raise AssertionError(f"Network call in a test: {args}")
@@ -28,7 +28,7 @@ def no_network_or_tools(monkeypatch):
         def __init__(self, args, *a, **kw):
             first = args if isinstance(args, str) else (args[0] if args else "")
             name = str(first).replace("\\", "/").rsplit("/", 1)[-1].lower()
-            if name.startswith(("yt-dlp", "ffmpeg", "ffprobe")):
+            if name.startswith(("yt-dlp", "ffmpeg", "ffprobe", "claude")):
                 raise AssertionError(f"Subprocess in a test: {first}")
             super().__init__(args, *a, **kw)
 
