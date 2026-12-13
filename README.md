@@ -275,9 +275,17 @@ second, on one thread. That thread is the only one that touches the database:
   looks in a row give one `liftoff` call. The row ends `liftoff`, the one notice goes out, and
   the liftoff time on it is the frame time of the second yes. Two minutes after the NET with no
   call, the mode goes back to `PRE_LAUNCH`.
-- `HOLD`: a hold signal (today only a Hold status in the record; the other witnesses are not built) moves the
-  watch here from either mode; the look stops. A `record.net` pulse ends the watch with the
-  outcome `net_moved`. A hold or a scrub call is logged and sends no notice yet.
+- `HOLD`: a hold signal (the clock stopped, a hold read of the speech, a hold card of the text,
+  or a Hold status in the record) moves the watch here from either mode. The call writes one
+  `LiftoffEvent` (kind `hold`, `first_seen_at` = the frame time of the call) and sends one
+  `hold` notice; a second hold in one watch is a second row. A hold that only the record gave
+  carries the signal `from the record`. Leaving `HOLD` sets `resolved_at`. In `HOLD` the strong
+  look is replaced by the slow look (`look_slow`, one look each `hold_look_every_s`); a slow yes
+  moves the watch back to `COUNTDOWN`, where the fast look runs again. A scrub read of the
+  speech (with a scrub card on the screen: level `high`, else `medium`) ends the row with the
+  outcome `scrub`; the one notice shows the level (as the confidence) and the signals. A
+  `record.net` pulse ends the watch with the outcome `net_moved`. A `climb_out_of_span` call is
+  logged and never a notice.
 - `EndWatch` ends the row with an outcome the module has (`net_moved`, `stream_ended`,
   `timeout`, `host_closed`, `window_closed`; an unknown reason gives `window_closed`).
 
@@ -295,8 +303,11 @@ contract is logged once for each message; after 100 events in a row the watch en
 `vision_failed`. The engine saves `progress["extra"]["engine"]` (name, mode, event number)
 every 15 s; after a restart the watch enters the saved mode with an empty window.
 
-Not built yet: the notices for hold and scrub, and the witnesses for the clock, speech, text,
-light and motion (the mode table names them; the group skips a name with no factory).
+The default witnesses are the look, the slow look, the clock, the text witness (they need a
+frame feed) and the speech witness (it needs `stream.audio` and `Deps.transcriber`; the
+`whisper` extra is optional). A witness that the stream or the host cannot give is skipped with
+one warning and the watch goes on. Not built yet: the witnesses for the live check, light and
+motion (the mode table names them; the group skips a name with no factory).
 
 The host chooses the engine for each call; nothing in the database selects it.
 

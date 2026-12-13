@@ -116,9 +116,9 @@ DEFAULT_ROWS: tuple[ModeRow, ...] = (
     ),
     ModeRow(
         HOLD,
-        # Section 7.4 pulses: the clock (D21), speech (D18), on-screen text (D18). The slow look
-        # of P24 is left out: its rate is open (O9) and the task lists three witnesses.
-        ("clock", "speech", "text"),
+        # Section 7.4 pulses: the clock (D21), speech (D18), on-screen text (D18), and the slow
+        # look (P24, D36: one look each 10 s; it catches a climb when nobody announces it).
+        ("look_slow", "clock", "speech", "text"),
         "hold",
         (
             ModeExit(SCRUBBED, ("D18", "D24")),
