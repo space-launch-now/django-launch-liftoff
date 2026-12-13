@@ -119,11 +119,11 @@ def test_a_row_that_is_not_final_needs_a_tree():
 
 
 def test_row_rejects_bad_fields():
-    with pytest.raises(ModeError):
+    with pytest.raises(ValueError):
         ModeRow("", (), None, (), final=True)
     with pytest.raises(ModeError, match="twice"):
         ModeRow("X", ("clock", "clock"), "t", (), final=False)
-    with pytest.raises(ModeError):
+    with pytest.raises(ValueError):
         ModeRow("X", ("",), "t", (), final=False)
     with pytest.raises(ModeError, match="itself"):
         ModeRow("X", (), "t", (ModeExit("X", ("D1",)),), final=False)
@@ -259,7 +259,7 @@ def test_registry_works_as_a_decorator_and_refuses_a_repeat():
         registry.register("hold", hold_tree)
     with pytest.raises(ModeError):
         registry.get("missing")
-    with pytest.raises(ModeError):
+    with pytest.raises(ValueError):
         registry.register("", hold_tree)
 
 
@@ -349,8 +349,8 @@ def test_actions_drive_the_switcher():
     switcher.enter(PRE_LAUNCH)
     assert switcher.apply(EnterMode(COUNTDOWN)) == COUNTDOWN
     assert switcher.current == COUNTDOWN
-    call = Call("liftoff", BASE, ("look",), {}, False)
-    assert switcher.apply(call) is None  # a call alone changes no mode
+    with pytest.raises(TypeError):  # a call goes to the record, not to the switcher
+        switcher.apply(Call("liftoff", BASE, ("look",), {}, False))
     assert switcher.current == COUNTDOWN
     assert switcher.apply(EndWatch("time limit")) == ENDED  # P30
     assert group.running == set()

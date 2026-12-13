@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from launch_liftoff.engine.actions import require_text
 from launch_liftoff.errors import LiftoffError
 
 __all__ = [
@@ -36,14 +37,8 @@ SCRUBBED = "SCRUBBED"
 ENDED = "ENDED"
 
 
-class ModeError(LiftoffError):
+class ModeError(LiftoffError, ValueError):
     """A bad row, a bad table, an unknown mode or a move the table does not allow."""
-
-
-def _name(what: str, value: object) -> str:
-    if not isinstance(value, str) or not value:
-        raise ModeError(f"{what} must be a non-empty str, got {value!r}")
-    return value
 
 
 @dataclass(frozen=True)
@@ -54,7 +49,7 @@ class ModeExit:
     design: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        _name("exit target", self.to)
+        require_text("exit target", self.to)
         object.__setattr__(self, "design", tuple(self.design))
 
 
@@ -72,10 +67,10 @@ class ModeRow:
     final: bool = False
 
     def __post_init__(self) -> None:
-        _name("mode name", self.name)
+        require_text("mode name", self.name)
         witnesses = tuple(self.witnesses)
         for witness in witnesses:
-            _name(f"{self.name}: witness name", witness)
+            require_text(f"{self.name}: witness name", witness)
         if len(set(witnesses)) != len(witnesses):
             raise ModeError(f"{self.name}: a witness is named twice")
         exits = tuple(self.exits)
@@ -86,7 +81,7 @@ class ModeRow:
         if not self.final and self.tree is None:
             raise ModeError(f"{self.name}: a mode that is not final needs a tree")
         if self.tree is not None:
-            _name(f"{self.name}: tree name", self.tree)
+            require_text(f"{self.name}: tree name", self.tree)
         object.__setattr__(self, "witnesses", witnesses)
         object.__setattr__(self, "exits", exits)
 

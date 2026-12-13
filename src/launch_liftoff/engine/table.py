@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Collection, Container, Iterable
 from typing import Any, Protocol
 
-from launch_liftoff.engine.actions import Action, Call, EndWatch, EnterMode
+from launch_liftoff.engine.actions import Action, EndWatch, EnterMode, require_text
 from launch_liftoff.engine.modes import ENDED, PRE_LAUNCH, ModeError, ModeRow
 
 __all__ = ["ModeSwitcher", "ModeTable", "TreeRegistry", "WitnessControl"]
@@ -27,8 +27,7 @@ class TreeRegistry:
         """Register ``tree`` under ``name``. With no tree, return a decorator that does it."""
         if tree is None:
             return lambda func: self.register(name, func)
-        if not isinstance(name, str) or not name:
-            raise ModeError(f"a tree name must be a non-empty str, got {name!r}")
+        require_text("tree name", name)
         if name in self._trees:
             raise ModeError(f"tree {name!r} is registered twice")
         self._trees[name] = tree
@@ -136,15 +135,15 @@ class ModeSwitcher:
             self._running = (*self._running, *start)
         self._current = mode
 
-    def apply(self, action: Action) -> str | None:
-        """Carry out an action. ``EnterMode`` and ``EndWatch`` move the mode and return the new
-        one (``EndWatch`` enters ``ENDED``, P30); a ``Call`` changes no mode and returns None."""
+    def apply(self, action: Action) -> str:
+        """Carry out ``EnterMode`` or ``EndWatch`` (it enters ``ENDED``, P30); give the new mode.
+
+        A ``Call`` is not for the switcher: it goes to the record, so it raises TypeError here."""
         if isinstance(action, EnterMode):
-            self.enter(action.mode)
+            mode = action.mode
         elif isinstance(action, EndWatch):
-            self.enter(ENDED)
-        elif isinstance(action, Call):
-            return None
+            mode = ENDED
         else:
             raise TypeError(f"not an action: {action!r}")
-        return self._current
+        self.enter(mode)
+        return mode

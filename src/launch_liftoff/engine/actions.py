@@ -14,10 +14,10 @@ from typing import Any
 
 from launch_liftoff.timeutil import to_utc
 
-__all__ = ["Action", "Call", "EndWatch", "EnterMode"]
+__all__ = ["Action", "Call", "EndWatch", "EnterMode", "require_text"]
 
 
-def _text(name: str, value: object) -> str:
+def require_text(name: str, value: object) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{name} must be a non-empty str, got {value!r}")
     return value
@@ -30,7 +30,7 @@ class EnterMode:
     mode: str
 
     def __post_init__(self) -> None:
-        _text("mode", self.mode)
+        require_text("mode", self.mode)
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,7 @@ class EndWatch:
     reason: str
 
     def __post_init__(self) -> None:
-        _text("reason", self.reason)
+        require_text("reason", self.reason)
 
 
 @dataclass(frozen=True)
@@ -60,7 +60,7 @@ class Call:
     from_record: bool = False
 
     def __post_init__(self) -> None:
-        _text("kind", self.kind)
+        require_text("kind", self.kind)
         if not isinstance(self.at, datetime):
             raise TypeError(f"at must be a datetime, got {type(self.at).__name__}")
         if self.at.tzinfo is None or self.at.utcoffset() is None:
@@ -68,7 +68,7 @@ class Call:
         object.__setattr__(self, "at", to_utc(self.at))
         signals = tuple(self.signals)
         for signal in signals:
-            _text("signal", signal)
+            require_text("signal", signal)
         object.__setattr__(self, "signals", signals)
         if not isinstance(self.detail, dict):
             raise TypeError("detail must be a dict")
