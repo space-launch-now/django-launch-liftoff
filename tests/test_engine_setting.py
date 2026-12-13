@@ -181,8 +181,6 @@ def test_due_watches_with_an_explicit_engine_ignores_the_setting():
 NOT_PARAMS = {
     "EVENT_LOG_DAYS": "read by the event log unit (U32)",
     "TRUTH_TAIL_S": "read by the truth tracker unit (U33)",
-    "PRELAUNCH_LIVE_CHECK_EVERY_S": "no engine reads it yet",
-    "SPEECH_CHUNK_S": "no engine reads it yet",
 }
 
 
