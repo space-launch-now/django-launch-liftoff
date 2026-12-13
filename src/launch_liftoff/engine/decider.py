@@ -116,9 +116,11 @@ class Decider:
         late_limit_s: float = LATE_LIMIT_S,
         keep_latest: Collection[str] = (),
     ) -> None:
-        if isinstance(late_limit_s, bool) or not isinstance(late_limit_s, Real):
-            raise ValueError(f"late_limit_s must be a positive number, got {late_limit_s!r}")
-        if not late_limit_s > 0:
+        if (
+            isinstance(late_limit_s, bool)
+            or not isinstance(late_limit_s, Real)
+            or not late_limit_s > 0
+        ):
             raise ValueError(f"late_limit_s must be a positive number, got {late_limit_s!r}")
         for row in table.rows:
             if row.tree is not None and row.tree not in trees:
