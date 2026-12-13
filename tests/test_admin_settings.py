@@ -10,6 +10,7 @@ from django.core.exceptions import ValidationError
 from django.test import RequestFactory
 
 from launch_liftoff import conf
+from launch_liftoff.admin import ENGINE_FIELDS
 from launch_liftoff.models import LiftoffAdminSettings, LiftoffDetection
 from launch_liftoff.services import watch_launch
 from tests.scenario import Rig, timeline
@@ -153,6 +154,7 @@ def full_data(**overrides):
         "transcriber": "faster_whisper",
         "prices": '{"m": {"input": "0.10", "output": "0.50"}}',
     }
+    data.update({name: str(getattr(row, name)) for name in ENGINE_FIELDS})
     data.update(overrides)
     return data
 
@@ -187,10 +189,46 @@ def test_the_admin_form_saves_a_good_row(model_admin, request_for_superuser):
     assert conf.get("PRICES") == {"m": {"input": Decimal("0.10"), "output": Decimal("0.50")}}
 
 
-def test_the_form_has_the_five_groups_and_all_twenty_one_fields(model_admin, request_for_superuser):
+def test_the_form_has_the_six_groups_and_every_setting_field(model_admin, request_for_superuser):
     titles = [title for title, _ in model_admin.get_fieldsets(request_for_superuser)]
-    assert titles == ["Switches", "Timing", "Limits", "Sites", "Pricing and advanced"]
-    assert len(model_admin.get_form(request_for_superuser).base_fields) == 21
+    assert titles == ["Switches", "Timing", "Limits", "Engine", "Sites", "Pricing and advanced"]
+    fields = model_admin.get_form(request_for_superuser).base_fields
+    assert sorted(fields) == sorted(LiftoffAdminSettings.setting_fields())
+    assert len(fields) == 42
+
+
+ENGINE_NUMBERS = [name for name in ENGINE_FIELDS if name != "engine"]
+
+
+def test_the_engine_group_holds_the_engine_and_twenty_numbers(model_admin, request_for_superuser):
+    groups = dict(model_admin.get_fieldsets(request_for_superuser))
+    assert tuple(groups["Engine"]["fields"]) == ENGINE_FIELDS
+    assert len(ENGINE_NUMBERS) == 20
+
+
+@pytest.mark.parametrize("name", ENGINE_NUMBERS)
+@pytest.mark.parametrize("kind", ["zero", "above_ten_times"])
+def test_the_form_refuses_zero_and_above_ten_times_the_default(
+    model_admin, request_for_superuser, name, kind
+):
+    default = conf.DEFAULTS[name.upper()]
+    value = 0 if kind == "zero" else default * 10 + 1
+    form = form_for(model_admin, request_for_superuser, **full_data(**{name: str(value)}))
+    assert not form.is_valid()
+    assert name in form.errors
+
+
+@pytest.mark.parametrize("name", ENGINE_NUMBERS)
+def test_the_form_accepts_ten_times_the_default(model_admin, request_for_superuser, name):
+    value = conf.DEFAULTS[name.upper()] * 10
+    form = form_for(model_admin, request_for_superuser, **full_data(**{name: str(value)}))
+    assert form.is_valid(), form.errors
+
+
+def test_the_form_refuses_an_engine_that_is_not_listed(model_admin, request_for_superuser):
+    form = form_for(model_admin, request_for_superuser, **full_data(engine="fast"))
+    assert not form.is_valid()
+    assert "engine" in form.errors
 
 
 def test_the_admin_has_no_add_and_no_delete_permission(model_admin, request_for_superuser):

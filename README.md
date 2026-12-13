@@ -186,6 +186,33 @@ of model names, each with an `input` and an `output` price of zero or more.
 | `MAX_COST_USD` | `1.00` | yes | Model cost cap for one watch, in US dollars. |
 | `TRANSCRIBER` | `"faster_whisper"` | yes | Name of the transcriber. |
 | `PRICES` | Haiku and Sonnet | yes | USD per million tokens, by model name. Stored as JSON with each price as a string, for example `{"model": {"input": "0.10", "output": "0.50"}}`. |
+| `ENGINE` | `rules` | yes | `rules` or `modes`: which engine decides a new watch. A `modes` watch needs the runner registered (`register_modes_engine`). |
+| `COUNTDOWN_OPENS_S` | 30 seconds | yes | `PRE_LAUNCH` turns to `COUNTDOWN` when NET is this near. |
+| `NET_MOVE_EXIT_S` | 30 seconds | yes | `COUNTDOWN` turns to `PRE_LAUNCH` when NET moves more than this. |
+| `CLIMB_BEFORE_S` | 120 seconds | yes | A climb counts from this long before NET. |
+| `CLIMB_AFTER_S` | 120 seconds | yes | A climb counts until this long after NET. |
+| `WATCH_START_BEFORE_S` | 300 seconds | yes | A `modes` watch starts when NET is less than this far away. |
+| `CLOCK_STILL_S` | 3 seconds | yes | A clock must stand still this long to be stopped. |
+| `LOOK_EVERY_S` | 1 second | yes | Time between looks. |
+| `LOOK_FRAMES` | 4 frames | yes | Frames in one look. |
+| `LOOK_FRAME_STEP_S` | 1 second | yes | Time between the frames of one look. |
+| `HOLD_LOOK_EVERY_S` | 10 seconds | yes | Time between looks in `HOLD`. |
+| `SPEECH_WINDOW_S` | 60 seconds | yes | The speech read covers this much time. |
+| `CLOCK_READ_EVERY_S` | 2 seconds | yes | Time between clock reads. |
+| `TEXT_READ_EVERY_S` | 5 seconds | yes | Time between on-screen text reads. |
+| `MAX_LOOKS_IN_FLIGHT` | 4 looks | yes | Looks that may be in flight at once. |
+| `IN_FLIGHT_LIMIT_S` | 60 seconds | yes | The loop runs this long after In Flight with no liftoff call. |
+| `PRELAUNCH_LIVE_CHECK_EVERY_S` | 30 seconds | yes | Time between live checks in `PRE_LAUNCH`. Not read by an engine yet. |
+| `SPEECH_CHUNK_S` | 5 seconds | yes | Length of one speech chunk. Not read by an engine yet. |
+| `PRELAUNCH_NET_MOVE_END_S` | 300 seconds | yes | In `PRE_LAUNCH` a NET move beyond this ends the watch. Not read by an engine yet. |
+| `EVENT_LOG_DAYS` | 90 days | yes | Days to keep the event log. Not read by an engine yet. |
+| `TRUTH_TAIL_S` | 600 seconds | yes | The truth tracker goes on this long after a liftoff call. Not read by an engine yet. |
+
+`ENGINE` and the numbers after it sit in the **Engine** group of the form. `watch_launch` and
+`due_watches` read `ENGINE` when the caller gives no `engine`; a caller that names one wins. The
+numbers become the `EngineParams` of a `modes` watch once, when the watch starts, so a change
+applies to the next watch and not to one in progress. The default engine is `rules`: with an
+untouched row nothing changes. The last five numbers are stored but no engine reads them yet.
 
 The Anthropic key and the webhook URL stay in the host's secret store; the admin never holds a
 secret or a prompt.

@@ -10,6 +10,30 @@ from launch_liftoff.models import (
     LiftoffSwitch,
 )
 
+ENGINE_FIELDS = (
+    "engine",
+    "countdown_opens_s",
+    "net_move_exit_s",
+    "climb_before_s",
+    "climb_after_s",
+    "watch_start_before_s",
+    "clock_still_s",
+    "look_every_s",
+    "look_frames",
+    "look_frame_step_s",
+    "hold_look_every_s",
+    "speech_window_s",
+    "clock_read_every_s",
+    "text_read_every_s",
+    "max_looks_in_flight",
+    "in_flight_limit_s",
+    "prelaunch_live_check_every_s",
+    "speech_chunk_s",
+    "prelaunch_net_move_end_s",
+    "event_log_days",
+    "truth_tail_s",
+)
+
 
 class LiftoffEventInline(admin.TabularInline):
     model = LiftoffEvent
@@ -122,6 +146,16 @@ class LiftoffAdminSettingsAdmin(admin.ModelAdmin):
                     "evidence_days",
                     "max_cost_usd",
                 )
+            },
+        ),
+        (
+            "Engine",
+            {
+                "description": (
+                    "ENGINE picks the detector for a new watch. The numbers are read once, when "
+                    "a watch starts: a change applies to the next watch, not to one in progress."
+                ),
+                "fields": ENGINE_FIELDS,
             },
         ),
         ("Sites", {"fields": ("sites",)}),
