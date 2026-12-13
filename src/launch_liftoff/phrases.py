@@ -20,6 +20,10 @@ SCRUB_PHRASES: tuple[str, ...] = (
     "called off",
     "try again tomorrow",
     "stand down for today",
+    "abort",
+    "aborted",
+    "aborting",
+    "window tomorrow",
 )
 
 # A hold is a pause, not a scrub. These never start a scrub check; they start a hold check.
@@ -38,6 +42,11 @@ HOLD_PHRASES: tuple[str, ...] = (
     "countdown is holding",
     "hold hold",
 )
+
+# A hold said with a gap in the words: "a call from the launch director to hold". Each one is a
+# regular expression. At most 5 words may stand inside the gap, and no full stop, question mark
+# or exclamation mark: "the call is go. Ready to hold the vehicle" is no hold.
+HOLD_PATTERNS: tuple[str, ...] = (r"\bcall\b(?:[^\w.!?]+\w+){0,5}?[^\w.!?]+to[^\w.!?]+hold\b",)
 
 # The count goes on after a hold.
 RESUME_PHRASES: tuple[str, ...] = (
@@ -68,7 +77,11 @@ LIFTOFF_PHRASES: tuple[str, ...] = (
     "t-plus",
 )
 
-_HOLD_RE = re.compile("|".join(re.escape(p) for p in sorted(HOLD_PHRASES, key=len, reverse=True)))
+_HOLD_RE = re.compile(
+    "|".join(
+        [re.escape(p) for p in sorted(HOLD_PHRASES, key=len, reverse=True)] + list(HOLD_PATTERNS)
+    )
+)
 _SCRUB_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in SCRUB_PHRASES) + r")\b")
 _RESUME_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in RESUME_PHRASES) + r")\b")
 _LIFTOFF_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in LIFTOFF_PHRASES) + r")\b")
