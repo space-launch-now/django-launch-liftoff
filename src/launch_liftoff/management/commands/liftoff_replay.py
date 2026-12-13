@@ -112,42 +112,36 @@ class _Counting:
     ) -> VisionReply:
         options = {"max_tokens": max_tokens, "thinking": thinking}
         reply = self.inner.ask(image, prompt, tier, **{k: v for k, v in options.items() if v})
+        self._count(tier, reply)
+        return reply
+
+    def _count(self, tier: Tier, reply: VisionReply) -> None:
         self.calls[tier] += 1
         self.tokens_in += reply.tokens_in
         self.tokens_out += reply.tokens_out
-        self.cost += model_price(reply)
-        return reply
+        self.cost += self._price(reply)
+
+    @staticmethod
+    def _price(reply: VisionReply) -> Decimal:
+        return model_price(reply)
 
 
-class _Tally:
-    """Count the calls and tokens of a backend that look threads call. It never reads settings
-    or the database (``_Counting`` prices each reply, and a pool thread must not touch the
-    database). The cost is the one the runner's meter saved in the row: ``cost`` is set after the
-    run."""
+class _Tally(_Counting):
+    """``_Counting`` for a backend that look threads call. It prices no reply, because pricing
+    reads settings and a pool thread must not touch the database; the cost is the one the
+    runner's meter saved in the row (``cost`` is set after the run). The counters take a lock."""
 
     def __init__(self, inner: Any):
-        self.inner = inner
-        self.calls = {"fast": 0, "strong": 0}
-        self.tokens_in = 0
-        self.tokens_out = 0
-        self.cost = Decimal(0)
+        super().__init__(inner)
         self._lock = threading.Lock()
 
-    def ask(
-        self,
-        image: bytes,
-        prompt: str,
-        tier: Tier,
-        max_tokens: int | None = None,
-        thinking: dict[str, Any] | None = None,
-    ) -> VisionReply:
-        options = {"max_tokens": max_tokens, "thinking": thinking}
-        reply = self.inner.ask(image, prompt, tier, **{k: v for k, v in options.items() if v})
+    def _count(self, tier: Tier, reply: VisionReply) -> None:
         with self._lock:
-            self.calls[tier] += 1
-            self.tokens_in += reply.tokens_in
-            self.tokens_out += reply.tokens_out
-        return reply
+            super()._count(tier, reply)
+
+    @staticmethod
+    def _price(reply: VisionReply) -> Decimal:
+        return Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -432,15 +426,6 @@ class Command(BaseCommand):
         if not hasattr(backend, "ask"):
             backend = backend(directory)
         counting = _Counting(backend)
-        notices: list[Notification] = []
-
-        def notifier(notification: Notification) -> None:
-            notices.append(notification)
-            self.stdout.write(
-                f"notification: {notification.kind} {notification.launch_name} "
-                f"{notification.lag_note} {notification.detail}".strip()
-            )
-
         spec = _spec(options, rec)
         stop_at = window_end + conf.get("GRACE") + timedelta(minutes=5)
 
@@ -467,7 +452,7 @@ class Command(BaseCommand):
             vision=counting,
             clock=clock,
             transcriber=transcriber,
-            notifier=notifier,
+            notifier=self._stub_notifier(),
         )
         override = {
             **(getattr(settings, "LAUNCH_LIFTOFF", None) or {}),
