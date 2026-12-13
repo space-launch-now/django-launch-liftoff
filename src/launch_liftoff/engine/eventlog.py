@@ -38,10 +38,11 @@ import logging
 import queue
 import threading
 import time
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO
+from typing import IO, Self
 
 from launch_liftoff.engine.actions import Call
 from launch_liftoff.engine.decider import Decider
@@ -105,7 +106,7 @@ def _open_append(path: Path) -> IO[str]:
     return stream
 
 
-class _BatchWriter:
+class _BatchWriter(ABC):
     """The shared part of the writers: a bounded queue and a thread of its own.
 
     A subclass gives ``_deliver(batch)`` (raise when the batch is not stored), ``_reset()`` (drop
@@ -160,7 +161,7 @@ class _BatchWriter:
 
     # -- the loop thread's side -------------------------------------------------------------
 
-    def start(self):
+    def start(self) -> Self:
         if self._thread is not None:
             raise RuntimeError("the writer is already started")
         self._thread = threading.Thread(target=self._run, name=self._thread_name, daemon=True)
@@ -197,7 +198,7 @@ class _BatchWriter:
             return False
         return True
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         return self.start() if self._thread is None else self
 
     def __exit__(self, *exc_info: object) -> None:
@@ -276,12 +277,15 @@ class _BatchWriter:
                 self._written += len(batch)
             return
 
+    @abstractmethod
     def _deliver(self, batch: list[Event]) -> None:
-        raise NotImplementedError
+        """Store the batch or raise."""
 
+    @abstractmethod
     def _reset(self) -> None:
         """Called after a failed delivery; the next one starts clean."""
 
+    @abstractmethod
     def _finish(self) -> None:
         """Called on the writer thread when it ends."""
 
