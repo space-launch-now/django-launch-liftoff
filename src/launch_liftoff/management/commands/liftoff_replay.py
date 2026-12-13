@@ -437,7 +437,6 @@ class Command(BaseCommand):
     def _replay(self, options):
         rec = self._recording(options)
         directory, frames, net = rec.directory, rec.frames, rec.net
-        window_end = rec.window_end
         clock_state = {"now": _when(options["start"]) if options["start"] else frames[0].taken_at}
 
         def clock() -> datetime:
