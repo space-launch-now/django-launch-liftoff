@@ -11,6 +11,10 @@ One signal is enough (P19). There are four:
 * the text witness gives a ``text`` pulse with ``hold_card`` true (P33);
 * the launch record turns to a Hold status (D26). This signal is marked ``from_record`` (P28).
 
+It also holds the status exit (build unit U28; design D33, A10): ``status_exit`` ends the
+watch when the launch record turns to Success, Failure, Partial Failure, TBD or TBC. The runner
+joins it in front of the hold rule and in front of the ``HOLD`` tree.
+
 The names below are what this module reads from the witnesses. The witnesses are other units;
 the coordinator checks each name against them.
 """
@@ -21,15 +25,26 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 
-from launch_liftoff.engine.actions import Action, Call, EnterMode
+from launch_liftoff.engine.actions import Action, Call, EndWatch, EnterMode
 from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import HOLD
-from launch_liftoff.engine.pulses import Event
+from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.pulses import Event, Pulse
+from launch_liftoff.engine.statuses import (
+    FAILURE,
+    IN_FLIGHT,
+    PARTIAL_FAILURE,
+    SUCCESS,
+    TBC,
+    TBD,
+    launch_status_name,
+)
 from launch_liftoff.engine.statuses import HOLD as HOLD_STATUS
-from launch_liftoff.engine.statuses import launch_status_name
 
 __all__ = [
     "CALL_HOLD",
+    "END_STATUSES",
+    "STATUS_EXIT_REASON",
     "SAME_SECOND_S",
     "SIGNAL_CLOCK",
     "SIGNAL_RECORD",
@@ -38,6 +53,10 @@ __all__ = [
     "HoldSignal",
     "find_hold_signals",
     "hold_exit",
+    "in_flight_seen",
+    "status_exit",
+    "status_exit_reason",
+    "status_of_reason",
 ]
 
 # What a hold call is named, and the names of its signals (the witness names).
@@ -64,6 +83,12 @@ RECORD_STATUS_KIND = "record.status"
 RECORD_STATUS_KEY = "new"
 RECORD_BASELINE_KIND = "record.baseline"
 RECORD_BASELINE_STATUS_KEY = "status"
+
+# D33 and A10: these statuses end the watch. Hold and Go for Launch end nothing; In Flight starts
+# the limit of D34 (the runner reads it with ``in_flight_seen``).
+END_STATUSES = frozenset({SUCCESS, FAILURE, PARTIAL_FAILURE, TBD, TBC})
+# The reason of the ``EndWatch`` that a status exit gives: ``status_exit:<status>``.
+STATUS_EXIT_REASON = "status_exit"
 
 # Signals this close in time are one hold and give one call. A guess: the issue says "within one
 # second" and the design fixes no number.
@@ -140,3 +165,46 @@ def hold_exit(window: Iterable[Event], mode: ModeState) -> list[Action]:
     names = tuple(dict.fromkeys(s.name for s in same))
     call = Call(CALL_HOLD, first.at, names, from_record=names == (SIGNAL_RECORD,))
     return [call, EnterMode(HOLD)]
+
+
+def status_exit_reason(status: str) -> str:
+    """The ``EndWatch`` reason for an end status: ``status_exit:Success`` for example."""
+    return f"{STATUS_EXIT_REASON}:{status}"
+
+
+def status_of_reason(reason: str) -> str | None:
+    """The status in a ``status_exit`` reason, or None when ``reason`` is not one."""
+    head, sep, status = reason.partition(":")
+    return status if head == STATUS_EXIT_REASON and sep and status else None
+
+
+def _record_status(pulse: Pulse) -> str | None:
+    """The engine's name for the status in a ``record.status`` pulse, or None."""
+    if pulse.witness != RECORD_WITNESS or pulse.kind != RECORD_STATUS_KIND:
+        return None
+    raw = pulse.value.get(RECORD_STATUS_KEY)
+    return launch_status_name(raw) if isinstance(raw, str) else None
+
+
+def in_flight_seen(pulse: Pulse) -> bool:
+    """True when ``pulse`` is a ``record.status`` pulse that turns the launch to In Flight."""
+    return _record_status(pulse) == IN_FLIGHT
+
+
+def status_exit(
+    window: Iterable[Event], mode: ModeState, params: EngineParams | None = None
+) -> list[Action]:
+    """``[EndWatch("status_exit:<status>")]`` for the oldest end status in the window, else ``[]``.
+
+    It is a tree-shaped rule for ``PRE_LAUNCH``, ``COUNTDOWN`` and ``HOLD`` (D33): the status of
+    the record turned to Success, Failure, Partial Failure (A10), TBD or TBC. Hold and Go for
+    Launch give nothing. The mode and the params are not read; the shape lets ``compose`` join it.
+    """
+    found = []
+    for event in window:
+        status = _record_status(event.pulse)
+        if status in END_STATUSES:
+            found.append((event.pulse.frame_at, event.seq, status))
+    if not found:
+        return []
+    return [EndWatch(status_exit_reason(min(found)[2]))]
