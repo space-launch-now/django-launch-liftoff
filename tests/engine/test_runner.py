@@ -552,6 +552,18 @@ def test_the_row_is_saved_every_15_seconds_with_the_engine_state(live):
     assert engine["name"] == "modes" and engine["seq"] > 0
 
 
+def test_a_liftoff_call_beats_a_limit_error_in_the_same_batch(live, tmp_path):
+    rows = looks((1, True), (2, True)) + [(2, "look_error", {"error": "BudgetExceeded"})]
+    harness = Harness(-60, rows=rows)
+    path = tmp_path / "events.jsonl"
+
+    result = harness.run(event_path=path)
+
+    assert result.outcome == "liftoff"
+    assert [n.kind for n in harness.sent] == ["liftoff"]
+    assert any(e.pulse.kind == "look_error" for e in read_events(path).events)  # still written
+
+
 # --- A restart ---------------------------------------------------------------------------------
 
 

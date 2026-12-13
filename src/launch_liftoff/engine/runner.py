@@ -267,6 +267,7 @@ class _Watch:
         self._tree_errors = 0
         self._tree_messages: set[str] = set()
         self._done_logged = False
+        self._is_shut = False
 
     # -- set up and shut down -------------------------------------------------------------
 
@@ -293,6 +294,9 @@ class _Watch:
         return build(None)
 
     def _shutdown(self) -> None:
+        if self._is_shut:
+            return
+        self._is_shut = True
         alive = self._group.stop_all()
         if alive:
             logger.warning("witnesses still alive after the stop: %s", ", ".join(alive))
@@ -428,18 +432,19 @@ class _Watch:
         liftoff: Call | None = None
         end: EndWatch | None = None
         changed = False
+        failure: _Ending | None = None  # a limit or a tree failure; a liftoff call beats it
         for event in self._intake.drain():
             if self._writer is not None:
                 self._writer.put(event)
-            ending = self._account(event)
-            if ending is not None:
-                return ending
+            if liftoff is not None or failure is not None:
+                continue  # the watch is ending: the event only goes to the file
+            failure = self._account(event)
+            if failure is not None:
+                continue
             try:
                 actions = self._decider.feed(event)
             except Exception as exc:
-                ending = self._tree_failed(exc)
-                if ending is not None:
-                    return ending
+                failure = self._tree_failed(exc)
                 continue
             self._tree_errors = 0
             for action in actions:
@@ -466,6 +471,8 @@ class _Watch:
             self._checkpoint(self._clock())
         if liftoff is not None:
             return _Ending("liftoff", ", ".join(liftoff.signals), liftoff)
+        if failure is not None:
+            return failure
         if end is not None:
             return _Ending(outcome_for_end(end.reason), end.reason)
         if self._decider.done and not self._done_logged:

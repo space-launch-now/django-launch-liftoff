@@ -28,6 +28,7 @@ from launch_liftoff.services import (
     LEASED,
     _acquire,
     _Ctx,
+    _globally_enabled,
     _latest_rows,
     _live_check_only,
     _may_start_attempt,
@@ -42,7 +43,6 @@ from launch_liftoff.store import (
     _money,
     _new_row,
     _release,
-    _streams,
 )
 from launch_liftoff.timeutil import iso, parse_iso
 from launch_liftoff.types import Deps, LaunchSpec, LiveStream, Progress, WatchResult
@@ -97,12 +97,7 @@ class WatchRow:
                 # only sends when the first run died between the row and the notice.
                 finish_and_notify(latest, deps)
                 return Refused("liftoff", "already done")
-        off = (
-            not bool(conf.get("ENABLED"))
-            or not spec.enabled
-            or LiftoffSwitch.objects.filter(launch_key=spec.key, enabled=False).exists()
-        )
-        if off:
+        if self.switched_off(spec):
             return self._ended(_end_row(latest, spec.key, "disabled", now, deps, "switched off"))
         if not spec.open:
             host = "the host closed the launch"
@@ -184,7 +179,7 @@ class WatchRow:
     def switched_off(self, spec: LaunchSpec) -> bool:
         """True when the global switch, the spec or the per-launch switch turned the watch off."""
         return (
-            not bool(conf.get("ENABLED"))
+            not _globally_enabled()
             or not spec.enabled
             or LiftoffSwitch.objects.filter(launch_key=spec.key, enabled=False).exists()
         )
@@ -197,15 +192,6 @@ class WatchRow:
         self._ctx.now = now
         found = _acquire(self._ctx)
         return Acquired(found.stream, found.wait_s, found.outcome, found.detail)
-
-    def drop_stream(self) -> None:
-        """Close the open stream (the loop saw that it ended)."""
-        cur = _streams(self._deps).pop(self._spec.key, None)
-        if cur is not None:
-            try:
-                cur[1].close()
-            except Exception:  # noqa: S110  a close error must not hide the result
-                pass
 
     # -- saving -------------------------------------------------------------------------------
 
