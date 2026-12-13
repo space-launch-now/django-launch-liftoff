@@ -97,6 +97,14 @@ class LiftoffEvent(models.Model):
         return f"{self.kind} {self.clock_value} ({self.detection_id})"
 
 
+class CallKind(models.TextChoices):
+    """The kinds of a call, shared by ``LiftoffCall`` and ``LiftoffScore``."""
+
+    LIFTOFF = "liftoff", "Liftoff"
+    HOLD = "hold", "Hold"
+    SCRUB = "scrub", "Scrub"
+
+
 class LiftoffWitnessEvent(models.Model):
     """One pulse of the event log, one row each (build plan section 3.5, T1).
 
@@ -130,11 +138,6 @@ class LiftoffWitnessEvent(models.Model):
 class LiftoffCall(models.Model):
     """One call of one decider (build plan section 3.5, T2). Kept; never pruned."""
 
-    class Kind(models.TextChoices):
-        LIFTOFF = "liftoff", "Liftoff"
-        HOLD = "hold", "Hold"
-        SCRUB = "scrub", "Scrub"
-
     class Level(models.TextChoices):
         MEDIUM = "medium", "Medium"
         HIGH = "high", "High"
@@ -143,7 +146,7 @@ class LiftoffCall(models.Model):
         LiftoffDetection, on_delete=models.CASCADE, related_name="calls_made"
     )
     decider = models.CharField(max_length=32)
-    kind = models.CharField(max_length=16, choices=Kind.choices)
+    kind = models.CharField(max_length=16, choices=CallKind.choices)
     called_at = models.DateTimeField()
     decided_at = models.DateTimeField()
     decided_seq = models.PositiveIntegerField()
@@ -226,11 +229,6 @@ class LiftoffTruth(models.Model):
 class LiftoffScore(models.Model):
     """One call or one unpaired change, scored by one version of the rule (T4). Kept."""
 
-    class Kind(models.TextChoices):
-        LIFTOFF = "liftoff", "Liftoff"
-        HOLD = "hold", "Hold"
-        SCRUB = "scrub", "Scrub"
-
     class Label(models.TextChoices):
         MATCHED = "matched", "Matched"
         NOT_MATCHED = "not_matched", "Not matched"
@@ -247,7 +245,7 @@ class LiftoffScore(models.Model):
         LiftoffTruth, on_delete=models.SET_NULL, null=True, blank=True, related_name="scores"
     )
     rule = models.CharField(max_length=16)
-    kind = models.CharField(max_length=16, choices=Kind.choices)
+    kind = models.CharField(max_length=16, choices=CallKind.choices)
     label = models.CharField(max_length=16, choices=Label.choices)
     gap_s = models.FloatField(null=True, blank=True)
     gap_from_prev_s = models.FloatField(null=True, blank=True)
