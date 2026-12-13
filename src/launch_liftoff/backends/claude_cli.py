@@ -12,7 +12,10 @@ The picture comes from a live stream, so it is untrusted: text in a frame may as
 read other files. The child is therefore locked down. Only the ``Read`` tool exists, a rule lets it
 read only the temporary folder, the mode denies whatever would ask, no MCP server and no user or
 project settings load, and the child environment is built from an allowlist (no ``ANTHROPIC_*``
-or ``CLAUDE_CODE_USE_*`` variable, no other secret). The parent's environment is never changed.
+or ``CLAUDE_CODE_USE_*`` variable, no other secret). One secret name may reach the child:
+``CLAUDE_CODE_OAUTH_TOKEN``, the owner's subscription token, when the parent has it set. Its value
+is never logged, never put in an error and never stored; ``_scrub`` also removes it from any
+child text that is logged. The parent's environment is never changed.
 
 On Windows ``command`` must be a real executable (``claude.exe``), never a ``.cmd`` or ``.bat``
 file: those run through ``cmd.exe``, which would parse the prompt.
@@ -57,6 +60,8 @@ ENV_ALLOWLIST = frozenset(
         "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH",
     }
 )  # fmt: skip
+# The one secret that may reach the child: the subscription token of the ``claude`` command.
+TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 # The flags both backends share: no write or run tool, nothing asks, no MCP server, no session.
 LOCKDOWN_ARGS = (
     "--disallowedTools", "Bash", "PowerShell", "Edit", "Write", "NotebookEdit",
@@ -71,9 +76,13 @@ _KEY_LIKE = re.compile(r"sk-[A-Za-z0-9_\-]{8,}|[A-Za-z0-9_\-]{32,}")
 
 
 def child_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The allowlisted part of ``source`` (default ``os.environ``). A new dict every call."""
+    """The allowlisted part of ``source`` (default ``os.environ``) plus ``TOKEN_ENV`` when it is
+    set and not empty. A new dict every call."""
     source = os.environ if source is None else source
-    return {k: v for k, v in source.items() if k.upper() in ENV_ALLOWLIST}
+    passed = ENV_ALLOWLIST | {TOKEN_ENV}
+    return {
+        k: v for k, v in source.items() if k.upper() in passed and (v or k.upper() != TOKEN_ENV)
+    }
 
 
 def read_rule(folder: str) -> str:
@@ -89,6 +98,9 @@ def read_rule(folder: str) -> str:
 
 
 def _scrub(text: str) -> str:
+    token = os.environ.get(TOKEN_ENV)
+    if token:
+        text = text.replace(token, "<removed>")
     return _KEY_LIKE.sub("<removed>", text)
 
 
@@ -326,7 +338,8 @@ class ClaudeCliPool:
     ``max_tokens`` and ``thinking`` are accepted for the common ``ask`` call and ignored.
 
     The child environment is ``child_environment()`` (no ``ANTHROPIC_*`` name, no
-    ``CLAUDE_CODE_USE_*``) plus ``POOL_FIXED_ENV``. A process that fails, times out or ends is
+    ``CLAUDE_CODE_USE_*``; ``CLAUDE_CODE_OAUTH_TOKEN`` only when the parent has it) plus
+    ``POOL_FIXED_ENV``. A process that fails, times out or ends is
     killed and not given back; the next look starts a fresh one. A process is also dropped after
     ``recycle_after`` looks. If no process is free, a call waits up to ``wait_s`` and then raises
     ``VisionError``. A plan limit raises ``LimitReached`` and a missing sign-in ``NotLoggedIn``;
@@ -522,6 +535,9 @@ class ClaudeCliPool:
             if head.startswith("You've hit your"):
                 raise LimitReached("The plan behind the claude command is out of room")
             if head.startswith("Not logged in") or "/login" in head:
-                raise NotLoggedIn("The claude command is not signed in; sign it in on this host")
+                raise NotLoggedIn(
+                    f"The claude command is not signed in; sign it in on this host "
+                    f"or set {TOKEN_ENV}"
+                )
             raise VisionError("The claude command reported an error; run it by hand to see why")
         return text
