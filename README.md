@@ -92,8 +92,9 @@ that starts "You've hit your") and `NotLoggedIn` (no sign-in) are `VisionError`s
 retried. No error message or log line holds what the child printed.
 
 A host names the backend in code: it builds the pool and passes it where `AnthropicVision` goes.
-For `liftoff_replay`, `--backend` takes a dotted path to a function that builds the backend (the
-command calls a function that has no `ask`), for example one that returns `ClaudeCliPool(...)`.
+For `liftoff_replay`, `--backend` takes a dotted path (see "Replay through the modes engine" for
+the three forms and which one the command closes), for example a function that returns
+`ClaudeCliPool(...)`; the modes replay closes that pool at the end.
 
 ## Run a watch
 
@@ -285,9 +286,18 @@ sleeps, one second at a time, so the run sleeps no real time. After each second 
 waits (in real time) until every look it started has answered, so a slow backend only makes the
 run longer and the result does not change from run to run.
 
-`--backend` is a dotted path to an object with `ask`, to a class that takes no arguments (such
-as `ClaudeCliVision`, the `claude` command) or to a function that takes the recording path. There
-is no default. The notifier is a stub: nothing is sent or posted, and `--notify live` only prints
+`--backend` is a dotted path to one of three things. A class is called with no arguments (such
+as `ClaudeCliVision`, the `claude` command). A function (an object with no `ask`) is called with
+the recording path and returns the backend. Both are built by the command, so the command calls
+their `close()` (if they have one, as `ClaudeCliPool` has) once at the end of the run, also after
+an error. A ready object with `ask` is used as it is and is never closed: whoever made it closes
+it. There is no default.
+
+The delay is what a live watch would see. The simulated clock does not move while a look waits
+for the model, so the command times each backend call in real (wall) time and adds it to the
+`arrived_at` of that look's pulse in the event file (`frame_at` and the calls do not change).
+`delay_s` is the detection time minus the first climbing frame, plus the wait of the look that
+brought the call, in seconds with one decimal; `detected_at` includes it. The notifier is a stub: nothing is sent or posted, and `--notify live` only prints
 the notice it would send. The rows roll back unless you pass `--keep`.
 
 The output has one line for each call (`call: liftoff at <frame time> (+62.0 s in the recording)
