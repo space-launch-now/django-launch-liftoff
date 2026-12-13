@@ -7,9 +7,9 @@ NET of the newest record pulse (D28); a pair outside that span gives no call and
 ``Call`` of kind ``CALL_OUT_OF_SPAN``, so the decider gives it once). The call has no level (O8).
 Light, motion and speech take no part (P4, P5).
 
-Exits to ``PRE_LAUNCH``: a NET move of more than ``net_move_exit_s`` in a record pulse after the
-mode was entered (P15), and ``climb_after_s`` after the NET with no wire on (D17, P17), counted
-from the entry when the mode was entered later than that (P16).
+Exits to ``PRE_LAUNCH``: a record NET pulse after the entry that leaves the NET more than
+``net_move_exit_s`` ahead of the newest tick (P15), and ``climb_after_s`` after the NET with no
+wire on (D17, P17), counted from the entry when the mode was entered later than that (P16).
 
 The tree runs again on every event with the whole window, so it returns the mode change together
 with the call: the decider then stops at the final mode and the call comes once.
@@ -26,7 +26,7 @@ from launch_liftoff.engine.modes import LIFTOFF_CONFIRMED, PRE_LAUNCH
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event
 from launch_liftoff.engine.table import TreeRegistry
-from launch_liftoff.timeutil import parse_iso
+from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, latest_net, now_of
 
 __all__ = [
     "BASELINE_KIND",
@@ -38,8 +38,6 @@ __all__ = [
     "LOOK_WITNESS",
     "NET_KIND",
     "RECORD_WITNESS",
-    "TICK_KIND",
-    "TICK_WITNESS",
     "TREE_NAME",
     "YES_KEY",
     "countdown_tree",
@@ -58,17 +56,11 @@ YES_KEY = "yes"
 RECORD_WITNESS = "record"
 BASELINE_KIND = "record.baseline"
 NET_KIND = "record.net"
-NET_KEY_BASELINE = "net"
-NET_KEY_MOVE = "new"
-DELTA_KEY = "delta_s"
 
 # The runner passes these to ``Decider(keep_latest=...)``: the record speaks only on a change, so
 # without it the 30 s window would forget the NET.
-KEEP_LATEST_KINDS = (BASELINE_KIND, NET_KIND)
+KEEP_LATEST_KINDS = KEEP_LATEST
 
-# The clock tick (U8): its frame time is the tree's "now" for the two-minute exit.
-TICK_WITNESS = "tick"
-TICK_KIND = "tick"
 
 # The kinds of what the tree returns. ``CALL_OUT_OF_SPAN`` is a note, not a detector call: it
 # names a climb that was refused because of its distance from the NET.
@@ -90,8 +82,8 @@ def countdown_tree(
 ) -> Iterator[Action]:
     if not window:
         return
-    net = _latest_net(window)
-    now = _latest_tick(window)
+    net = latest_net(window)
+    now = now_of(window)
     if net is not None:
         pairs = _yes_pairs(window, params.look_every_s * LOOK_GAP_FACTOR)
         inside = [t for t in pairs if _in_span(t, net, params)]
@@ -101,7 +93,9 @@ def countdown_tree(
             return
         if pairs:
             yield _call(CALL_OUT_OF_SPAN, pairs[0], net)
-    if _net_moved(window, mode, params) or _no_wire_deadline_passed(net, now, mode, params):
+    if _net_moved(window, net, now, mode, params) or _no_wire_deadline_passed(
+        net, now, mode, params
+    ):
         yield EnterMode(PRE_LAUNCH)
 
 
@@ -112,27 +106,6 @@ def _call(kind: str, at: datetime, net: datetime) -> Call:
         signals=(LOOK_WITNESS,),
         detail={"net": net.isoformat(), "seconds_from_net": (at - net).total_seconds()},
     )
-
-
-def _latest_tick(window: tuple[Event, ...]) -> datetime | None:
-    """The frame time of the newest tick pulse, the only clock the tree has."""
-    for event in reversed(window):
-        if event.pulse.witness == TICK_WITNESS and event.pulse.kind == TICK_KIND:
-            return event.pulse.frame_at
-    return None
-
-
-def _latest_net(window: tuple[Event, ...]) -> datetime | None:
-    """The NET of the newest record pulse that carries one (the window is in frame order)."""
-    for event in reversed(window):
-        pulse = event.pulse
-        if pulse.witness != RECORD_WITNESS:
-            continue
-        if pulse.kind == NET_KIND:
-            return parse_iso(pulse.value[NET_KEY_MOVE])
-        if pulse.kind == BASELINE_KIND:
-            return parse_iso(pulse.value[NET_KEY_BASELINE])
-    return None
 
 
 def _yes_pairs(window: tuple[Event, ...], max_gap_s: float) -> list[datetime]:
@@ -154,18 +127,30 @@ def _in_span(at: datetime, net: datetime, params: EngineParams) -> bool:
     return -params.climb_before_s <= offset <= params.climb_after_s
 
 
-def _net_moved(window: tuple[Event, ...], mode: ModeState, params: EngineParams) -> bool:
-    """P15: a record pulse after the entry moved the NET by more than ``net_move_exit_s``.
+def _net_moved(
+    window: tuple[Event, ...],
+    net: datetime | None,
+    now: datetime | None,
+    mode: ModeState,
+    params: EngineParams,
+) -> bool:
+    """P15: a record NET pulse came after the entry and the newest NET is now more than
+    ``net_move_exit_s`` ahead of the newest tick. With no tick or no NET there is no exit.
 
-    A move at or before the entry does not count: a NET that was already far away when the mode
-    opened does not close it.
+    The distance is from "now", not the size of the move: it is the exact opposite of the
+    ``PRE_LAUNCH`` time rule (it opens at 30 s or less), so the two trees cannot loop. A NET that
+    was already far away at the entry has no pulse after it, so it does not close the mode. A NET
+    moved into the past is the two-minute exit below.
     """
+    if net is None or now is None:
+        return False
+    if (net - now).total_seconds() <= params.net_move_exit_s:
+        return False
     return any(
-        abs(e.pulse.value[DELTA_KEY]) > params.net_move_exit_s
-        for e in window
-        if e.pulse.witness == RECORD_WITNESS
+        e.pulse.witness == RECORD_WITNESS
         and e.pulse.kind == NET_KIND
         and (mode.entered_at is None or e.pulse.frame_at > mode.entered_at)
+        for e in window
     )
 
 

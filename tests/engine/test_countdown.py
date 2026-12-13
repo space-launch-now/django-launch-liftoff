@@ -20,7 +20,7 @@ from launch_liftoff.engine.modes import (
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Pulse, Sequencer
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
-from launch_liftoff.engine.trees import countdown
+from launch_liftoff.engine.trees import countdown, prelaunch
 from launch_liftoff.engine.trees.countdown import (
     CALL_LIFTOFF,
     CALL_OUT_OF_SPAN,
@@ -300,29 +300,51 @@ def test_without_a_record_pulse_no_pair_is_judged():
 # --- exits to PRE_LAUNCH (P15, D17, P16, P17) -----------------------------------------------
 
 
+# "Now" in the next tests is NET (a tick at 0), so the size of the move and the distance of the
+# new NET from now are the same number: +45 s gives PRE_LAUNCH, +20 s keeps COUNTDOWN.
+
+
 def test_a_net_move_of_plus_45_seconds_gives_pre_launch():
     decider = make_decider()
-    out = feed_all(decider, [baseline(), net_move(-10, 45)])
+    out = feed_all(decider, [baseline(), net_move(-1, 45), tick(0)])
     assert out == [EnterMode(PRE_LAUNCH)]
-    assert decider.mode == PRE_LAUNCH
-
-
-def test_a_net_move_of_minus_45_seconds_gives_pre_launch():
-    decider = make_decider()
-    feed_all(decider, [baseline(), net_move(-10, -45)])
     assert decider.mode == PRE_LAUNCH
 
 
 def test_a_net_move_of_plus_20_seconds_keeps_countdown():
     decider = make_decider()
-    out = feed_all(decider, [baseline(), net_move(-10, 20), tick(-9)])
+    out = feed_all(decider, [baseline(), net_move(-1, 20), tick(0)])
     assert out == []
     assert decider.mode == COUNTDOWN
 
 
-def test_a_net_move_of_exactly_30_seconds_keeps_countdown():
+def test_a_net_move_of_exactly_30_seconds_ahead_keeps_countdown():
     decider = make_decider()
-    feed_all(decider, [baseline(), net_move(-10, 30)])
+    feed_all(decider, [baseline(), net_move(-1, 30), tick(0)])
+    assert decider.mode == COUNTDOWN
+
+
+def test_a_net_move_with_no_tick_gives_no_exit():
+    decider = make_decider()
+    feed_all(decider, [baseline(), net_move(-1, 45)])
+    assert decider.mode == COUNTDOWN
+
+
+def test_a_net_moved_into_the_past_is_left_to_the_two_minute_rule():
+    decider = make_decider()
+    feed_all(decider, [baseline(), net_move(-1, -45), tick(0)])
+    assert decider.mode == COUNTDOWN
+    feed_all(decider, [tick(74)], first_seq=10)
+    assert decider.mode == COUNTDOWN
+    feed_all(decider, [tick(75)], first_seq=11)  # NET - 45 s + 120 s
+    assert decider.mode == PRE_LAUNCH
+
+
+def test_an_unreadable_record_value_gives_no_net_and_no_error():
+    decider = make_decider()
+    bad = pulse("record", "record.net", {"new": "not a time", "delta_s": 99.0}, at(-1))
+    out = feed_all(decider, [baseline(), bad, tick(0), look(1, True), look(2, True)])
+    assert out == []
     assert decider.mode == COUNTDOWN
 
 
@@ -335,13 +357,13 @@ def test_a_net_move_before_the_entry_does_not_close_countdown():
 
 def test_a_net_move_in_the_entry_instant_does_not_close_countdown():
     decider = make_decider(start=PRE_LAUNCH)
-    feed_all(decider, [baseline(-300), net_move(-100, 45), open_countdown(-100)])
+    feed_all(decider, [baseline(-300), net_move(-100, 45), open_countdown(-100), tick(-99)])
     assert decider.mode == COUNTDOWN
 
 
 def test_a_net_move_after_the_entry_closes_a_heard_countdown():
     decider = make_decider(start=PRE_LAUNCH)
-    feed_all(decider, [baseline(-300), open_countdown(-100), net_move(-90, 45)])
+    feed_all(decider, [baseline(-300), open_countdown(-100), net_move(-90, 45), tick(-90)])
     assert decider.mode == PRE_LAUNCH
 
 
@@ -476,27 +498,67 @@ def test_the_tree_package_init_is_empty():
     assert Path(trees.__file__).stat().st_size == 0
 
 
-def test_countdown_and_a_pre_launch_rule_that_meets_it_never_loop():
-    # The PRE_LAUNCH rule of unit U16, as a stand-in: open within 30 s of the NET and while
-    # fewer than climb_after_s after it. Ticks from NET - 31 s to NET + 180 s, no yes.
-    def pre_launch(window, mode, params):
-        ticks = [e.pulse.frame_at for e in window if e.pulse.kind == "tick"]
-        nets = [e.pulse for e in window if e.pulse.kind == "record.baseline"]
-        if not ticks or not nets:
-            return []
-        seconds_to_net = (NET - ticks[-1]).total_seconds()
-        if -params.climb_after_s < seconds_to_net <= 30:
-            return [EnterMode(COUNTDOWN)]
-        return []
+# --- with the real PRE_LAUNCH tree (unit U16) ------------------------------------------------
 
-    decider = make_decider(start=PRE_LAUNCH, pre_launch=pre_launch)
-    modes = []
-    pulses = [baseline(-300), *(tick(sec) for sec in range(-31, 181))]
+
+def make_real_decider() -> Decider:
+    trees = TreeRegistry()
+    register(trees)
+    prelaunch.register(trees)
+    trees.register("hold", lambda window, mode, params: [])
+    table = ModeTable(DEFAULT_ROWS, trees)
+    return Decider(table, trees, EngineParams(), keep_latest=KEEP_LATEST_KINDS)
+
+
+def run(decider, pulses):
+    """Feed the pulses; return the mode after each one."""
     sequencer = Sequencer()
+    modes = []
     for p in pulses:
         decider.feed(sequencer.stamp(p))
         modes.append(decider.mode)
+    return modes
+
+
+def ticks(first, last):
+    return [tick(sec) for sec in range(first, last + 1)]
+
+
+def test_a_move_that_leaves_the_new_net_10_s_ahead_stays_in_countdown_and_calls_liftoff():
+    decider = make_real_decider()
+    modes = run(decider, [baseline(-300), *ticks(-31, 60), net_move(60, 70), tick(61)])
+    assert modes[-1] == COUNTDOWN  # no TreeError, no loop
+    run_more = feed_all(decider, [tick(79), look(80, True), look(81, True)], first_seq=1000)
+    assert [type(a) for a in run_more] == [Call, EnterMode]
+    (call,) = decider.calls
+    assert call.at == at(81)
+    assert call.detail["seconds_from_net"] == 11.0  # against the new NET, at 70 s
+
+
+def test_a_move_that_leaves_the_new_net_45_s_ahead_gives_pre_launch_and_reopens_at_minus_30():
+    decider = make_real_decider()
+    pulses = [baseline(-300), *ticks(-31, 60), net_move(60, 105), *ticks(61, 80)]
+    modes = run(decider, pulses)
+    moved = 1 + len(range(-31, 61))  # index of the move pulse: now 60 s, new NET 105 s
+    after = {sec: modes[moved + 1 + sec - 61] for sec in range(61, 81)}
+    assert modes[moved - 1] == COUNTDOWN
+    assert modes[moved] == PRE_LAUNCH  # 45 s ahead
+    assert after[74] == PRE_LAUNCH  # 31 s ahead
+    assert after[75] == COUNTDOWN  # 30 s ahead: new NET - 30 s
+    assert modes[-1] == COUNTDOWN
+
+
+def test_a_move_that_leaves_the_new_net_20_s_ahead_keeps_countdown():
+    decider = make_real_decider()
+    modes = run(decider, [baseline(-300), *ticks(-31, 60), net_move(60, 80), tick(61)])
+    assert modes[-1] == COUNTDOWN
+
+
+def test_ticks_from_31_s_before_to_180_s_after_the_net_never_loop_and_end_in_pre_launch():
+    decider = make_real_decider()
+    modes = run(decider, [baseline(-300), *ticks(-31, 180)])
     assert modes[1] == PRE_LAUNCH  # NET - 31 s
-    assert COUNTDOWN in modes
-    assert decider.mode == PRE_LAUNCH
-    assert modes[modes.index(COUNTDOWN) :].count(COUNTDOWN) == 150  # NET - 30 s to NET + 119 s
+    assert modes[2] == COUNTDOWN  # NET - 30 s
+    assert modes.count(COUNTDOWN) == 150  # NET - 30 s to NET + 119 s
+    assert modes[-1] == PRE_LAUNCH
+    assert decider.calls == ()
