@@ -56,7 +56,8 @@ class ScriptedWitness(Witness):
 
     name = "look"
 
-    def __init__(self, rows, born):
+    def __init__(self, rows, born, lag_s=0.0):
+        self._lag = timedelta(seconds=lag_s)
         self._rows = sorted(rows, key=lambda r: r[0])
         self._born = born
         self._emitted = 0
@@ -79,7 +80,7 @@ class ScriptedWitness(Witness):
         while self._emitted < len(self._rows):
             offset, kind, value = self._rows[self._emitted]
             frame = sec(offset)
-            if frame > now:
+            if frame + self._lag > now:
                 return
             self._emitted += 1
             if frame <= self._born:
@@ -104,7 +105,9 @@ class Harness:
         spec_over=None,
         live_checks=(LIVE,),
         on_sleep=None,
+        lag_s=0.0,
     ):
+        self.lag_s = lag_s
         self.now = sec(start_s)
         self.rows = list(rows)
         self.stop_after = stop_after
@@ -153,7 +156,7 @@ class Harness:
         self.meter = ctx.meter
 
         def make():
-            witness = ScriptedWitness(self.rows, self.now)
+            witness = ScriptedWitness(self.rows, self.now, self.lag_s)
             self.instances.append(witness)
             return witness
 
@@ -219,11 +222,12 @@ def test_prelaunch_then_countdown_then_two_yes_looks_gives_one_liftoff_notice(li
 
 
 def test_the_liftoff_time_is_the_frame_time_of_the_second_yes(live):
-    harness = Harness(-60, rows=looks((1, True), (2, True)))
+    harness = Harness(-60, rows=looks((1, True), (2, True)), lag_s=3)  # the loop sees it late
 
     harness.run()
 
     row = harness.row()
+    assert row.ended_at == sec(5)
     assert row.event_seen_at == sec(2)
     assert harness.sent[0].event_seen_at == sec(2)
     assert row.progress["signals"] == ["look"]
@@ -307,9 +311,7 @@ def test_a_stream_that_ends_gives_stream_ended(live):
 
 def test_a_closed_launch_ends_host_closed_and_a_dropped_spec_too(live):
     harness = Harness(-60)
-    harness.spec_over = lambda spec, now: (
-        None if now >= sec(-50) else spec
-    )
+    harness.spec_over = lambda spec, now: None if now >= sec(-50) else spec
 
     assert harness.run().outcome == "host_closed"
 
@@ -322,6 +324,16 @@ def test_a_switched_off_launch_does_not_run(live):
 
     assert result.outcome == "disabled"
     assert harness.instances == []
+
+
+def test_a_host_look_rate_of_one_each_two_seconds_still_calls_a_liftoff(live):
+    params = EngineParams(look_every_s=2.0, max_looks_in_flight=2)
+    harness = Harness(-60, rows=looks((-5, False), (1, True), (3, True)))
+
+    result = harness.run(params=params)
+
+    assert result.outcome == "liftoff"
+    assert harness.row().event_seen_at == sec(3)
 
 
 # --- The real trees, scripted pulses ----------------------------------------------------------
@@ -626,7 +638,9 @@ def test_default_witnesses_builds_the_look_over_a_file_feed():
     stream = FileFrameSource(frames, lambda: now).open(REF)
     from launch_liftoff.engine.spend import SpendMeter
 
-    ctx = WitnessContext(stream, Deps([], object(), lambda: now), EngineParams(), SpendMeter({}, 1), lambda: now)
+    ctx = WitnessContext(
+        stream, Deps([], object(), lambda: now), EngineParams(), SpendMeter({}, 1), lambda: now
+    )
 
     built = default_witnesses(ctx)
 
@@ -639,7 +653,11 @@ def test_default_witnesses_with_no_frame_feed_gives_none_and_says_so(caplog):
     from launch_liftoff.engine.spend import SpendMeter
 
     ctx = WitnessContext(
-        FakeStream(), Deps([], object(), lambda: NET), EngineParams(), SpendMeter({}, 1), lambda: NET
+        FakeStream(),
+        Deps([], object(), lambda: NET),
+        EngineParams(),
+        SpendMeter({}, 1),
+        lambda: NET,
     )
 
     with caplog.at_level(logging.WARNING):
@@ -672,3 +690,12 @@ def test_the_decider_keeps_the_table_start_with_no_start_mode():
     parts = engine_parts()
 
     assert Decider(parts.table, parts.trees, parts.params).mode == "PRE_LAUNCH"
+
+
+def test_the_replay_command_default_engine_is_the_real_engine():
+    from launch_liftoff.management.commands.liftoff_replay_events import default_engine
+
+    parts = default_engine()
+
+    assert set(parts.trees.names()) == {"pre_launch", "countdown", "hold"}
+    assert parts.keep_latest == engine_parts().keep_latest
