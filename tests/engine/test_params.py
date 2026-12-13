@@ -40,6 +40,7 @@ def test_every_field_is_pinned_by_the_test_above():
         "look_every_s",
         "look_frames",
         "look_frame_step_s",
+        "hold_look_every_s",
         "speech_window_s",
         "clock_read_every_s",
         "text_read_every_s",

@@ -9,7 +9,7 @@ carries ``frame_at`` of the newest frame of its look (P7), never the time of the
 Pulses (witness ``look``):
 
 - ``look``: ``{"yes": true | false | None, "confidence": float | None, "why": str}``. ``yes`` is
-  None when the reply was not readable.
+  None when the reply was not readable. The slow witness of ``HOLD`` adds ``"slow": true``.
 - ``look_error``: ``{"error": <name>, "message": str}``. ``error`` is ``BudgetExceeded`` once
   the cost cap stops the calls (one pulse, then silence), or the type name of a failed call.
 
@@ -43,6 +43,7 @@ __all__ = [
     "FRAME_SLACK_S",
     "LOOK_ERROR",
     "QUEUE_FACTOR",
+    "SLOW_KEY",
     "LOOK_KIND",
     "WITNESS",
     "LookWitness",
@@ -54,6 +55,7 @@ logger = logging.getLogger(__name__)
 WITNESS = "look"
 LOOK_KIND = "look"
 LOOK_ERROR = "look_error"
+SLOW_KEY = "slow"  # in the value of a look of the slow witness (U23)
 QUEUE_FACTOR = 4  # looks held in all (running and waiting) = this many times the pool size
 FRAME_SLACK_S = 0.1  # a live frame is stamped when it leaves the pipe: gaps are 0.97 s, 1.03 s
 _MESSAGE_LIMIT = 200
@@ -87,6 +89,12 @@ class LookWitness(Witness):
     ``feed`` is read only through ``subscribe``. The witness keeps the frames it was given, so
     the picture never holds a frame newer than the one that started the look, even when a replay
     feed hands out several frames in one go. ``now`` gives the wall time for ``arrived_at``.
+
+    ``slow`` makes the slow look of ``HOLD`` (U23, P24, D36): one look each
+    ``params.hold_look_every_s`` instead of each ``params.look_every_s``, and ``"slow": true`` in
+    the value of each ``look`` pulse, so the ``HOLD`` tree can tell it from a look of ``COUNTDOWN``.
+    The witness does not know the mode: the runner builds the slow one for ``HOLD`` and the normal
+    one for ``COUNTDOWN`` (two registry names) and starts and stops them with the mode.
     """
 
     name = WITNESS
@@ -98,12 +106,16 @@ class LookWitness(Witness):
         meter: SpendMeter,
         params: EngineParams | None = None,
         now: Callable[[], datetime] | None = None,
+        *,
+        slow: bool = False,
     ) -> None:
         self._feed = feed
         self._backend = backend
         self._meter = meter
         self._params = params or EngineParams()
         self._now = now or (lambda: datetime.now(UTC))
+        self._slow = slow
+        self._every_s = self._params.hold_look_every_s if slow else self._params.look_every_s
         self._prompt = look_prompt(self._params.look_frames)
         self._frames: deque[Frame] = deque()
         self._last_look: datetime | None = None
@@ -149,8 +161,7 @@ class LookWitness(Witness):
             self._frames.popleft()
         if (
             self._last_look is not None
-            and (frame.taken_at - self._last_look).total_seconds()
-            < params.look_every_s - FRAME_SLACK_S
+            and (frame.taken_at - self._last_look).total_seconds() < self._every_s - FRAME_SLACK_S
         ):
             return None
         self._last_look = frame.taken_at
@@ -204,7 +215,10 @@ class LookWitness(Witness):
             )
         self._meter.end(reply)
         yes, confidence, why = read_look(reply.text)
-        return self._pulse(LOOK_KIND, {"yes": yes, "confidence": confidence, "why": why}, newest)
+        value: dict[str, Any] = {"yes": yes, "confidence": confidence, "why": why}
+        if self._slow:
+            value[SLOW_KEY] = True
+        return self._pulse(LOOK_KIND, value, newest)
 
     def _budget_pulse(self, newest: datetime) -> Pulse | None:
         with self._budget_lock:

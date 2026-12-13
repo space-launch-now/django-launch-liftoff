@@ -246,6 +246,58 @@ repository: the material is not ours.
   ("the modes engine is not built"), so a host cannot select it by mistake.
 - Any other name raises `ValueError`.
 
+### The modes engine
+
+The runner is `launch_liftoff.engine.runner.run_modes_watch`. The host registers it once, for
+example in `AppConfig.ready`, and then passes `engine="modes"`:
+
+```python
+from launch_liftoff.engine.runner import register_modes_engine
+
+register_modes_engine()  # options: params=EngineParams(...), event_dir="/var/log/liftoff"
+```
+
+`params` is the `EngineParams` of the design, passed on unchanged (a host that runs the look
+slower sets `look_every_s` and `max_looks_in_flight`, and the `COUNTDOWN` tree reads the same
+number when it pairs two yes looks). `event_dir` is optional: no setting names a folder for the event logs, so the host that wants them
+gives one here. The runner writes one file for each launch and attempt,
+`<event_dir>/<key>-a<attempt>.jsonl` (the key keeps `A-Z a-z 0-9 . _ -`; any other character
+becomes `_`, so a key never leaves the folder), for `liftoff_replay_events`. A restart of the same
+attempt appends to the same file and goes on from the last event number.
+
+A watch makes or takes the `LiftoffDetection` row and its lease as the old engine does, finds a
+stream with the same search (live check, dead list, site breaker), and then runs one loop, each
+second, on one thread. That thread is the only one that touches the database:
+
+- `PRE_LAUNCH` (the start): the record and the tick run. At NET - 30 s the time rule opens
+  `COUNTDOWN`.
+- `COUNTDOWN`: the strong-look witness runs, one look each second on the newest frames. Two yes
+  looks in a row give one `liftoff` call. The row ends `liftoff`, the one notice goes out, and
+  the liftoff time on it is the frame time of the second yes. Two minutes after the NET with no
+  call, the mode goes back to `PRE_LAUNCH`.
+- `HOLD`: a hold signal (today only a Hold status in the record; the other witnesses are not built) moves the
+  watch here from either mode; the look stops. A `record.net` pulse ends the watch with the
+  outcome `net_moved`. A hold or a scrub call is logged and sends no notice yet.
+- `EndWatch` ends the row with an outcome the module has (`net_moved`, `stream_ended`,
+  `timeout`, `host_closed`, `window_closed`; an unknown reason gives `window_closed`).
+
+The stream is searched for only while none is bound. The live check sleeps 30 s, and a second
+check near the NET would stop the loop in the countdown, so a bound stream is not checked again
+by the loop: a stream that dies shows as an ended frame feed (`stream_ended`) and as look errors
+(`VISION_ERRORS_MAX`). The periodic live check moves to the `stream_live` witness on its own
+thread (a later unit).
+
+The limits are the old ones: `MAX_WATCH_H`, `MAX_COST_USD` (the cost of the look calls, from the
+reply tokens and `PRICES`), `VISION_ERRORS_MAX` (look errors in a row) and the stream failures
+and the breaker. The `claude` command backend reports 0 tokens, so `MAX_COST_USD` never stops
+a watch that uses it; `MAX_WATCH_H` is then the only limit. A decision tree that breaks its
+contract is logged once for each message; after 100 events in a row the watch ends as
+`vision_failed`. The engine saves `progress["extra"]["engine"]` (name, mode, event number)
+every 15 s; after a restart the watch enters the saved mode with an empty window.
+
+Not built yet: the notices for hold and scrub, and the witnesses for the clock, speech, text,
+light and motion (the mode table names them; the group skips a name with no factory).
+
 The host chooses the engine for each call; nothing in the database selects it.
 
 ## Tests
