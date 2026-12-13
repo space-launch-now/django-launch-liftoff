@@ -1,0 +1,71 @@
+"""The Launch Library status names that the liftoff engine tests."""
+
+from __future__ import annotations
+
+__all__ = [
+    "FAILURE",
+    "GO_FOR_LAUNCH",
+    "HOLD",
+    "IN_FLIGHT",
+    "LAUNCH_STATUSES",
+    "PARTIAL_FAILURE",
+    "SUCCESS",
+    "TBC",
+    "TBD",
+    "is_go_for_launch",
+    "launch_status_name",
+]
+
+GO_FOR_LAUNCH = "Go for Launch"
+TBD = "TBD"
+TBC = "TBC"
+HOLD = "Hold"
+IN_FLIGHT = "In Flight"
+SUCCESS = "Success"
+FAILURE = "Failure"
+PARTIAL_FAILURE = "Partial Failure"
+
+LAUNCH_STATUSES: tuple[str, ...] = (
+    GO_FOR_LAUNCH,
+    TBD,
+    TBC,
+    HOLD,
+    IN_FLIGHT,
+    SUCCESS,
+    FAILURE,
+    PARTIAL_FAILURE,
+)
+
+# Launch Library gives each status an abbreviation and a full name; the host may pass either.
+# Checked in the Terminus source (fixtures and tests): the abbreviations of ids 1 to 8, and the
+# full names "Go for Launch", "To Be Determined", "To Be Confirmed", "On Hold", "Launch in Flight"
+# and "Launch Successful". NOT found there: "Launch Failure" and "Launch was a Partial Failure"
+# (written from memory of Launch Library); the abbreviations "Failure" and "Partial Failure" work
+# in any case.
+_ALIASES: dict[str, str] = {
+    "go": GO_FOR_LAUNCH,
+    "to be determined": TBD,
+    "to be confirmed": TBC,
+    "on hold": HOLD,
+    "launch in flight": IN_FLIGHT,
+    "launch successful": SUCCESS,
+    "launch failure": FAILURE,
+    "launch was a partial failure": PARTIAL_FAILURE,
+    **{name.lower(): name for name in LAUNCH_STATUSES},
+}
+
+
+def launch_status_name(raw: str | None) -> str | None:
+    """Return the engine's name for a Launch Library status.
+
+    Reads the abbreviation or the full name, ignoring case and outer spaces. ``None`` means "not
+    one of the eight statuses the engine tests". A real Launch Library status such as "Payload
+    Deployed" also gives ``None``, so a caller cannot tell it from an unknown string.
+    """
+    if not raw:
+        return None
+    return _ALIASES.get(raw.strip().lower())
+
+
+def is_go_for_launch(raw: str | None) -> bool:
+    return launch_status_name(raw) == GO_FOR_LAUNCH

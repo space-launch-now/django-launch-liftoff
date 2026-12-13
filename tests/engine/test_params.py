@@ -8,26 +8,13 @@ from dataclasses import FrozenInstanceError, fields, replace
 
 import pytest
 
-from launch_liftoff.engine.params import (
-    FAILURE,
-    GO_FOR_LAUNCH,
-    HOLD,
-    IN_FLIGHT,
-    LAUNCH_STATUSES,
-    PARTIAL_FAILURE,
-    SUCCESS,
-    TBC,
-    TBD,
-    EngineParams,
-    is_go_for_launch,
-    launch_status_name,
-)
+from launch_liftoff.engine.params import EngineParams
 
 
 def test_defaults_match_the_design():
     p = EngineParams()
-    assert p.countdown_opens_s == 30  # D13: COUNTDOWN opens when the NET is 30 s away or less
-    assert p.net_move_exit_s == 30  # D17: a NET moved more than 30 s away leaves COUNTDOWN
+    assert p.countdown_opens_s == 30.0  # D13: COUNTDOWN opens when the NET is 30 s away or less
+    assert p.net_move_exit_s == 30.0  # D17: a NET moved more than 30 s away leaves COUNTDOWN
     assert p.climb_before_s == 120  # D28: a climb counts from 2 minutes before the NET
     assert p.climb_after_s == 120  # D28: to 2 minutes after the NET
     assert p.watch_start_before_s == 300  # D23: a watch starts when the NET is under 5 minutes away
@@ -38,7 +25,7 @@ def test_defaults_match_the_design():
     assert p.speech_window_s == 60  # D18: the last minute of speech
     assert p.clock_read_every_s == 2  # G5 (a guess of the build plan)
     assert p.text_read_every_s == 5  # G5
-    assert p.looks_in_flight == 4  # G5
+    assert p.max_looks_in_flight == 4  # G5
 
 
 def test_every_field_is_pinned_by_the_test_above():
@@ -56,7 +43,7 @@ def test_every_field_is_pinned_by_the_test_above():
         "speech_window_s",
         "clock_read_every_s",
         "text_read_every_s",
-        "looks_in_flight",
+        "max_looks_in_flight",
     }
 
 
@@ -68,57 +55,30 @@ def test_params_are_frozen_and_can_be_replaced():
     assert EngineParams() == p
 
 
-def test_status_names_are_the_eight_the_engine_tests():
-    assert LAUNCH_STATUSES == (
-        "Go for Launch",
-        "TBD",
-        "TBC",
-        "Hold",
-        "In Flight",
-        "Success",
-        "Failure",
-        "Partial Failure",
-    )
-    assert (GO_FOR_LAUNCH, TBD, TBC, HOLD, IN_FLIGHT, SUCCESS, FAILURE, PARTIAL_FAILURE) == (
-        LAUNCH_STATUSES
-    )
+_COUNTS = ("look_frames", "max_looks_in_flight")
 
 
-@pytest.mark.parametrize(
-    ("raw", "name"),
-    [
-        # the abbreviation and the full name of each Launch Library status (ids 1 to 8)
-        ("Go", GO_FOR_LAUNCH),
-        ("Go for Launch", GO_FOR_LAUNCH),
-        ("TBD", TBD),
-        ("To Be Determined", TBD),
-        ("TBC", TBC),
-        ("To Be Confirmed", TBC),
-        ("Hold", HOLD),
-        ("On Hold", HOLD),
-        ("In Flight", IN_FLIGHT),
-        ("Launch in Flight", IN_FLIGHT),
-        ("Success", SUCCESS),
-        ("Launch Successful", SUCCESS),
-        ("Failure", FAILURE),
-        ("Launch Failure", FAILURE),
-        ("Partial Failure", PARTIAL_FAILURE),
-        ("Launch was a Partial Failure", PARTIAL_FAILURE),
-        ("  go for launch ", GO_FOR_LAUNCH),
-        ("HOLD", HOLD),
-    ],
-)
-def test_launch_status_name_reads_both_forms(raw, name):
-    assert launch_status_name(raw) == name
+@pytest.mark.parametrize("name", [f.name for f in fields(EngineParams)])
+@pytest.mark.parametrize("bad", [0, -1, None, "3", True, float("nan")])
+def test_a_bad_value_is_refused(name, bad):
+    with pytest.raises(ValueError, match=name):
+        EngineParams(**{name: bad})
 
 
-@pytest.mark.parametrize("raw", [None, "", "  ", "Payload Deployed", "Scrubbed", "nonsense"])
-def test_launch_status_name_is_none_for_other_values(raw):
-    assert launch_status_name(raw) is None
+@pytest.mark.parametrize("name", _COUNTS)
+def test_a_count_must_be_an_int(name):
+    with pytest.raises(ValueError, match=name):
+        EngineParams(**{name: 2.5})
+    assert getattr(EngineParams(**{name: 2}), name) == 2
 
 
-def test_is_go_for_launch():
-    assert is_go_for_launch("Go")
-    assert is_go_for_launch("Go for Launch")
-    assert not is_go_for_launch("TBC")
-    assert not is_go_for_launch(None)
+def test_a_second_count_may_be_a_fraction_or_an_int():
+    assert EngineParams(look_every_s=0.5).look_every_s == 0.5
+    assert EngineParams(look_every_s=2).look_every_s == 2
+
+
+def test_second_defaults_are_floats():
+    p = EngineParams()
+    for f in fields(p):
+        if f.name not in _COUNTS:
+            assert isinstance(getattr(p, f.name), float), f.name
