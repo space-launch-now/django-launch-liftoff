@@ -308,3 +308,11 @@ frame feed) and the speech witness (it needs `stream.audio` and `Deps.transcribe
 `whisper` extra is optional). A witness that the stream or the host cannot give is skipped with
 one warning and the watch goes on. Not built yet: the witnesses for the live check, light and
 motion (the mode table names them; the group skips a name with no factory).
+
+The host chooses the engine for each call; nothing in the database selects it.
+
+## Tests
+
+`uv run pytest`. No test opens a network connection or starts `yt-dlp` or `ffmpeg`.
+
+Licence: Apache 2.0.

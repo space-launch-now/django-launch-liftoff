@@ -223,6 +223,19 @@ def test_a_hold_then_a_scrub_read_gives_hold_then_scrub(live):
     assert row.evidence[-1]["call"]["kind"] == "scrub"
 
 
+def test_a_second_run_after_a_scrub_sends_nothing_more(live):
+    script = {"clock": [stopped(-40)], "speech": [called_off(-20)]}
+    first = Launch(-60, script)
+    first.run()
+
+    second = Launch(-60, script, sent=first.sent)
+    result = second.run()
+
+    assert result.outcome == "scrub"
+    assert first.kinds() == ["hold", "scrub"]
+    assert second.started == []
+
+
 def test_a_scrub_card_in_the_same_minute_lifts_the_level_to_high(live):
     script = {"clock": [stopped(-40)], "speech": [called_off(-20)], "text": [scrub_card(-21)]}
     launch = Launch(-60, script)
