@@ -22,8 +22,8 @@ from django.db import IntegrityError, transaction
 from launch_liftoff import conf
 from launch_liftoff.engine.actions import Call
 from launch_liftoff.engine.hook import MODES
-from launch_liftoff.models import LiftoffDetection, LiftoffSwitch
-from launch_liftoff.notify import finish_and_notify
+from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSwitch
+from launch_liftoff.notify import _notify_event, finish_and_notify
 from launch_liftoff.services import (
     LEASED,
     _acquire,
@@ -52,6 +52,12 @@ __all__ = ["Acquired", "Refused", "WatchRow"]
 logger = logging.getLogger(__name__)
 
 ENGINE_NAME = MODES
+
+# The signal a hold carries when only the launch record gave it (P28). The tree names it
+# ``record``; the notice says what it means.
+FROM_THE_RECORD = "from the record"
+# The levels of a scrub call (D18). The row keeps the level as its confidence.
+SCRUB_LEVELS = ("medium", "high")
 
 
 @dataclass(frozen=True)
@@ -92,11 +98,11 @@ class WatchRow:
         spec, deps = self._spec, self._deps
         latest = _latest_rows([spec.key]).get(spec.key)
         if latest is not None and latest.state == LiftoffDetection.State.DONE:
-            if latest.outcome == "liftoff":
+            if latest.outcome in ("liftoff", "scrub"):
                 # A restart after the call. The claim makes this send nothing a second time; it
                 # only sends when the first run died between the row and the notice.
                 finish_and_notify(latest, deps)
-                return Refused("liftoff", "already done")
+                return Refused(latest.outcome, "already done")
         if self.switched_off(spec):
             return self._ended(_end_row(latest, spec.key, "disabled", now, deps, "switched off"))
         if not spec.open:
@@ -198,6 +204,32 @@ class WatchRow:
         found = _acquire(self._ctx)
         return Acquired(found.stream, found.wait_s, found.outcome, found.detail)
 
+    # -- holds --------------------------------------------------------------------------------
+
+    def open_hold(self, call: Call) -> bool:
+        """Write the event row of a hold call and send its one notice. True when this call sent it.
+
+        The row is found by the frame time of the call, so a replay of the same call makes no
+        second row; a second hold at another time makes a second row. The claim sends the notice
+        once, so a restart that finds the row sends nothing more (and sends the notice that the
+        first run never sent, if it died between the row and the notice).
+        """
+        row = self._row
+        assert row is not None
+        event, _ = LiftoffEvent.objects.get_or_create(
+            detection=row, kind=LiftoffEvent.Kind.HOLD, first_seen_at=call.at
+        )
+        signals = (FROM_THE_RECORD,) if call.from_record else tuple(call.signals)
+        return _notify_event(event.pk, self._deps, signals=signals, detection=row)
+
+    def close_holds(self, now: datetime) -> None:
+        """The watch left ``HOLD``: every open hold of this row is resolved."""
+        row = self._row
+        assert row is not None
+        row.events.filter(kind=LiftoffEvent.Kind.HOLD, resolved_at__isnull=True).update(
+            resolved_at=now
+        )
+
     # -- saving -------------------------------------------------------------------------------
 
     def checkpoint(self, now: datetime, engine: dict[str, Any], cost: Decimal) -> None:
@@ -228,8 +260,9 @@ class WatchRow:
     ) -> bool:
         """End the row with ``outcome`` and send its one notice. True when this call sent it.
 
-        ``call`` is the liftoff call: its frame time becomes ``event_seen_at``, the time that
-        the notice shows, and its signals go to the notice.
+        ``call`` is the liftoff or the scrub call: its frame time becomes ``event_seen_at``, the
+        time that the notice shows, and its signals go to the notice. The level of a scrub call
+        (``medium`` or ``high``) is kept as the confidence of the row, so the notice shows it.
         """
         row, ctx = self._row, self._ctx
         assert row is not None and ctx is not None
@@ -249,6 +282,9 @@ class WatchRow:
             }
             fields["event_seen_at"] = call.at
             fields["lag_s"] = ctx.svc.get("lag_s")
+            level = call.detail.get("level")
+            if call.kind == "scrub" and level in SCRUB_LEVELS:
+                fields["confidence"] = level
         fields["progress"] = progress.to_dict()
         fields["evidence"] = [*list(row.evidence or []), entry][-EVIDENCE_KEEP:]
         stream = ctx.svc.get("stream")

@@ -69,7 +69,7 @@ def test_witnesses_by_mode():
     table = make_table()
     assert table.row(PRE_LAUNCH).witnesses == ("stream_live", "speech", "clock")
     assert table.row(COUNTDOWN).witnesses == ("look", "light", "motion", "clock", "speech")
-    assert table.row(HOLD).witnesses == ("clock", "speech", "text")
+    assert table.row(HOLD).witnesses == ("look_slow", "clock", "speech", "text")
     for name in (LIFTOFF_CONFIRMED, SCRUBBED, ENDED):
         assert table.row(name).witnesses == ()
 
@@ -293,7 +293,7 @@ def test_entering_a_mode_stops_the_others_and_keeps_the_shared_ones():
         ("start", ("look", "light", "motion")),
     ]
     switcher.enter(HOLD)
-    assert group.running == {"clock", "speech", "text"}
+    assert group.running == {"look_slow", "clock", "speech", "text"}
     switcher.enter(COUNTDOWN)
     assert group.running == {"look", "light", "motion", "clock", "speech"}
 

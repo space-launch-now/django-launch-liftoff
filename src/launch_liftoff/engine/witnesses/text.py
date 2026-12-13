@@ -29,7 +29,7 @@ from launch_liftoff.engine.registry import WitnessFactory, WitnessRegistry
 from launch_liftoff.engine.witness import ERROR_KIND, Emit, Witness
 from launch_liftoff.errors import VisionError
 from launch_liftoff.parse import extract_json, parse_frame
-from launch_liftoff.types import Frame, VisionBackend
+from launch_liftoff.types import Frame, VisionBackend, VisionReply
 
 __all__ = ["KIND", "NAME", "TextWitness", "register_text_witness", "text_witness_factory"]
 
@@ -53,7 +53,8 @@ class TextWitness(Witness):
     """Reads the newest frame each ``every_s`` seconds. One thread; no Django.
 
     ``clock`` is injected (default: the UTC wall clock) so a test never sleeps. ``every_s``
-    defaults to ``EngineParams().text_read_every_s``.
+    defaults to ``EngineParams().text_read_every_s``. ``on_reply`` gets each model reply that
+    came back (parsed or not), so the runner's spend meter counts the cost.
     """
 
     name = NAME
@@ -65,6 +66,7 @@ class TextWitness(Witness):
         every_s: float | None = None,
         *,
         clock: Callable[[], datetime] | None = None,
+        on_reply: Callable[[VisionReply], object] | None = None,
     ) -> None:
         if every_s is None:
             every_s = EngineParams().text_read_every_s
@@ -74,6 +76,7 @@ class TextWitness(Witness):
         self._feed = feed
         self._vision = vision
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._on_reply = on_reply
         self._last_frame_at: datetime | None = None
 
     def run(self, emit: Emit, stop: threading.Event) -> None:
@@ -107,6 +110,8 @@ class TextWitness(Witness):
 
     def _read(self, frame: Frame) -> Pulse:
         reply = self._vision.ask(frame.jpeg, text_frame_prompt(), "fast", max_tokens=MAX_TOKENS)
+        if self._on_reply is not None:
+            self._on_reply(reply)
         reading = parse_frame(reply.text, frame.taken_at)
         hold, scrub = reading.hold_card, reading.scrub_card
         if _same_day_new_time(reply.text):
@@ -137,9 +142,10 @@ def text_witness_factory(
     every_s: float | None = None,
     *,
     clock: Callable[[], datetime] | None = None,
+    on_reply: Callable[[VisionReply], object] | None = None,
 ) -> WitnessFactory:
     """A zero-argument factory for the registry."""
-    return partial(TextWitness, feed, vision, every_s, clock=clock)
+    return partial(TextWitness, feed, vision, every_s, clock=clock, on_reply=on_reply)
 
 
 def register_text_witness(
@@ -149,10 +155,13 @@ def register_text_witness(
     every_s: float | None = None,
     *,
     clock: Callable[[], datetime] | None = None,
+    on_reply: Callable[[VisionReply], object] | None = None,
     replace: bool = False,
 ) -> None:
     """Register the witness under ``"text"``. The runner calls this once for each watch, with
     the feed and the vision backend of that watch."""
     registry.register(
-        NAME, text_witness_factory(feed, vision, every_s, clock=clock), replace=replace
+        NAME,
+        text_witness_factory(feed, vision, every_s, clock=clock, on_reply=on_reply),
+        replace=replace,
     )

@@ -430,10 +430,11 @@ def test_a_hold_status_moves_to_hold_and_a_moved_net_ends_the_watch(live, caplog
     row = harness.row()
     assert result.outcome == "net_moved"
     assert (row.state, row.outcome) == ("done", "net_moved")
-    assert harness.sent == []  # net_moved sends no notice
+    # net_moved sends no notice; the hold itself sent one (unit U20), from the record
+    assert [(n.kind, tuple(n.signals)) for n in harness.sent] == [("hold", ("from the record",))]
     assert "call hold" in caplog.text
     assert "mode HOLD" in caplog.text
-    assert harness.instances[0].stopped  # the look witness stopped when the hold began
+    assert harness.instances[0].stopped  # the fast look stopped when the hold began
     assert row.progress["extra"]["engine"]["mode"] == "ENDED"
 
 
@@ -442,11 +443,7 @@ def test_a_hold_status_moves_to_hold_and_a_moved_net_ends_the_watch(live, caplog
 
 def note_tree(window, mode, params):
     at = window[-1].pulse.frame_at
-    return [
-        Call("hold", at, ("clock",)),
-        Call("scrub", at, ("speech",)),
-        Call("climb_out_of_span", at, ("look",)),
-    ]
+    return [Call("climb_out_of_span", at, ("look",))]
 
 
 def parts_with(tree):
@@ -457,7 +454,9 @@ def parts_with(tree):
     return EngineParts(ModeTable(DEFAULT_ROWS, trees), trees, EngineParams())
 
 
-def test_hold_scrub_and_climb_note_calls_are_logged_and_send_no_notice(live, caplog):
+def test_a_climb_out_of_span_call_is_logged_and_sends_no_notice(live, caplog):
+    # Changed in U20: this test also pinned "hold and scrub send no notice"; they now send
+    # (see test_end_to_end.py), so only the climb note is left here.
     harness = Harness(-60, stop_after=5)
 
     with caplog.at_level(logging.INFO):
@@ -468,8 +467,7 @@ def test_hold_scrub_and_climb_note_calls_are_logged_and_send_no_notice(live, cap
     assert (row.state, row.outcome) == ("watching", None)
     assert harness.sent == []
     assert row.evidence == []
-    for kind in ("hold", "scrub", "climb_out_of_span"):
-        assert f"call {kind}" in caplog.text
+    assert "call climb_out_of_span" in caplog.text
 
 
 # --- A tree that breaks its contract -----------------------------------------------------------
@@ -561,10 +559,32 @@ def test_a_good_look_resets_the_look_error_count(live):
 
 
 def test_max_watch_hours_ends_the_watch_as_timeout(live):
-    live(MAX_WATCH_H=0.01)  # 36 s
-    harness = Harness(-60)
+    # MAX_WATCH_H is a whole number of hours in the settings row (0.01 would be stored as 0 and
+    # end the watch on its first step). One hour from the start is before the window closes.
+    live(MAX_WATCH_H=1)
+    start = sec(-60)
+    limit = timedelta(hours=1)
+    ticks = []
+    harness = Harness(-60, on_sleep=lambda h: ticks.append(h.now))
 
-    assert harness.run().outcome == "timeout"
+    result = harness.run()
+
+    # The row and the simulated clock share one time base, so only the limit ends this watch.
+    assert harness.row().started_at == start
+    assert result.outcome == "timeout"
+    assert ticks[0] - start < limit  # the watch ran before the limit
+    assert len(ticks) > 100  # for many steps, not one
+    assert limit < harness.now - start < limit + timedelta(minutes=1)  # and ended just after it
+
+
+def test_a_watch_inside_max_watch_hours_does_not_time_out(live):
+    live(MAX_WATCH_H=1)
+    harness = Harness(-60, stop_after=500)
+
+    result = harness.run()
+
+    assert result.outcome is None and result.stopped is True
+    assert harness.now - sec(-60) < timedelta(hours=1)
 
 
 def test_the_window_closing_ends_the_watch_as_window_closed(live):
@@ -753,9 +773,44 @@ def test_default_witnesses_builds_the_look_over_a_file_feed():
 
     built = default_witnesses(ctx)
 
-    assert set(built.factories) == {"look"}
+    # The look, the slow look, the clock and the text witness; no speech (no transcriber).
+    assert set(built.factories) == {"look", "look_slow", "clock", "text"}
     assert built.feed is not None
     assert built.factories["look"]().name == "look"
+    assert built.factories["look_slow"]()._slow is True
+    assert built.factories["clock"]().name == "clock"
+    assert built.factories["text"]().name == "text"
+
+
+def test_default_witnesses_adds_speech_when_the_host_has_a_transcriber():
+    from launch_liftoff.engine.spend import SpendMeter
+    from launch_liftoff.testing import FakeTranscriber
+
+    deps = Deps([], object(), lambda: NET, transcriber=FakeTranscriber())
+    ctx = WitnessContext(FakeStream(), deps, EngineParams(), SpendMeter({}, 1), lambda: NET)
+
+    built = default_witnesses(ctx)
+
+    assert set(built.factories) == {"speech"}  # FakeStream has audio but no frame feed
+    assert built.factories["speech"]().name == "speech"
+
+
+def test_default_witnesses_skips_speech_with_one_warning_when_there_is_no_transcriber(caplog):
+    from launch_liftoff.engine.spend import SpendMeter
+
+    ctx = WitnessContext(
+        FakeStream(),
+        Deps([], object(), lambda: NET),
+        EngineParams(),
+        SpendMeter({}, 1),
+        lambda: NET,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        built = default_witnesses(ctx)
+
+    assert "speech" not in built.factories
+    assert caplog.text.count("no transcriber") == 1
 
 
 def test_default_witnesses_with_no_frame_feed_gives_none_and_says_so(caplog):
@@ -774,6 +829,35 @@ def test_default_witnesses_with_no_frame_feed_gives_none_and_says_so(caplog):
 
     assert built.factories == {} and built.feed is None
     assert "no frame feed" in caplog.text
+
+
+def test_the_text_witness_charges_the_spend_meter_and_the_cost_reaches_the_row(live):
+    from launch_liftoff.testing import RecordedVision
+
+    frames = [stub_frame(sec(s)) for s in range(-70, -60)]
+    vision = RecordedVision([("{}", 100_000, 0)])  # one read, $0.01 at the haiku price
+    texts = []
+    live(GRACE=timedelta(seconds=5))
+    harness = Harness(
+        -60, spec_over=lambda spec, now: replace(spec, window_end=NET - timedelta(seconds=50))
+    )
+
+    def build(ctx):
+        stream = FileFrameSource(frames, ctx.clock).open(REF)
+        deps = replace(ctx.deps, vision=vision)
+        built = default_witnesses(replace(ctx, stream=stream, deps=deps))
+        text = built.factories["text"]()
+        text.run = lambda emit, stop: stop.wait(5.0)  # the test reads by hand, on the loop thread
+        texts.append(text)
+        return Witnesses({"text": lambda: text}, built.feed)
+
+    harness.witnesses = build
+    harness.on_sleep = lambda h: texts[0].read_once(lambda pulse: None)
+
+    result = harness.run()
+
+    assert result.outcome == "window_closed"  # the watch ended, and the row has the cost
+    assert harness.row().cost_usd == Decimal("0.01")
 
 
 # --- Decider(start_mode=...) -------------------------------------------------------------------

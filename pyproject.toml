@@ -24,12 +24,15 @@ classifiers = [
 anthropic = ["anthropic>=0.40"]
 ytdlp = ["yt-dlp"]
 whisper = ["faster-whisper>=1.1"]
+wires = ["numpy>=2.1", "opencv-python-headless>=4.10"]
 
 [dependency-groups]
 dev = [
     "pytest>=8",
     "pytest-django>=4.9",
     "ruff>=0.8",
+    "numpy>=2.1",
+    "opencv-python-headless>=4.10",
 ]
 
 [tool.hatch.build.targets.wheel]
