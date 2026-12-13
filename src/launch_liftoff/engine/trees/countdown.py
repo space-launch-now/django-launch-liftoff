@@ -19,7 +19,7 @@ with the call: the decider then stops at the final mode and the call comes once.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta
 
 from launch_liftoff.engine.actions import Action, Call, EnterMode
@@ -29,6 +29,7 @@ from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.engine.table import TreeRegistry
 from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, latest_net, now_of
+from launch_liftoff.engine.witnesses.wires import LIGHT_NAME, MOTION_NAME
 
 __all__ = [
     "BASELINE_KIND",
@@ -45,6 +46,7 @@ __all__ = [
     "TREE_NAME",
     "YES_KEY",
     "countdown_tree",
+    "newest_wire_pulse",
     "register",
 ]
 
@@ -61,7 +63,7 @@ RECORD_WITNESS = "record"
 BASELINE_KIND = "record.baseline"
 NET_KIND = "record.net"
 # The wire witnesses (U22) pulse ``light`` / ``light`` and ``motion`` / ``motion`` with ``on``.
-WIRE_NAMES = ("light", "motion")
+WIRE_NAMES = (LIGHT_NAME, MOTION_NAME)
 WIRE_ON_KEY = "on"
 
 # The runner passes these to ``Decider(keep_latest=...)``: the record speaks only on a change, so
@@ -161,17 +163,15 @@ def _net_moved(
     )
 
 
+def newest_wire_pulse(pulses: Iterable[Pulse], name: str) -> Pulse | None:
+    """The pulse of wire ``name`` with the newest frame time, or None."""
+    wire = [p for p in pulses if p.witness == name and p.kind == name]
+    return max(wire, key=lambda p: p.frame_at, default=None)
+
+
 def _wire_on(window: tuple[Event, ...], name: str) -> bool:
     """True when the newest pulse of wire ``name`` in the window says ``on``; no pulse is off."""
-    newest: Pulse | None = None
-    for e in window:
-        p = e.pulse
-        if (
-            p.witness == name
-            and p.kind == name
-            and (newest is None or p.frame_at >= newest.frame_at)
-        ):
-            newest = p
+    newest = newest_wire_pulse((e.pulse for e in window), name)
     return newest is not None and newest.value.get(WIRE_ON_KEY) is True
 
 

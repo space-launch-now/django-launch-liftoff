@@ -194,9 +194,10 @@ class _WireLog:
         None when it has none (the witness did not run, or had not pulsed yet)."""
         state: dict[str, bool | None] = {}
         for name, pulses in self._seen.items():
-            before = [p for p in pulses if p.frame_at <= when]
-            newest = max(before, key=lambda p: p.frame_at, default=None)
-            state[name] = None if newest is None else newest.value.get("on") is True
+            newest = countdown.newest_wire_pulse((p for p in pulses if p.frame_at <= when), name)
+            state[name] = (
+                None if newest is None else newest.value.get(countdown.WIRE_ON_KEY) is True
+            )
         return state
 
 
