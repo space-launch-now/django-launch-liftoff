@@ -102,6 +102,10 @@ class Decider:
     older than the late limit. A source that pulses only on a change (the launch record, U8)
     needs it, or a tree would lose the last NET after 30 s. It is empty by default.
 
+    ``start_mode`` makes the decider begin in another mode than the table's start mode, with an
+    empty window (a watch that restarts enters the mode it saved). It must be a mode of the
+    table and not a final one.
+
     A mode change inside ``feed`` takes effect at once: the tree of the new mode runs on the
     same window before ``feed`` returns, so one event can bring a mode change and the call that
     follows it. A final mode stops the decider: it takes no more events.
@@ -115,6 +119,7 @@ class Decider:
         *,
         late_limit_s: float = LATE_LIMIT_S,
         keep_latest: Collection[str] = (),
+        start_mode: str | None = None,
     ) -> None:
         if (
             isinstance(late_limit_s, bool)
@@ -130,7 +135,11 @@ class Decider:
         self._params = params
         self._late = timedelta(seconds=late_limit_s)
         self._keep_latest = frozenset(keep_latest)
-        self._mode = ModeState(table.start)
+        if start_mode is not None and (
+            start_mode not in {row.name for row in table.rows} or table.row(start_mode).final
+        ):
+            raise ModeError(f"start_mode {start_mode!r} is unknown or final")
+        self._mode = ModeState(table.start if start_mode is None else start_mode)
         self._window: list[Event] = []
         self._issued: set[tuple] = set()
         self._calls: list[Call] = []
