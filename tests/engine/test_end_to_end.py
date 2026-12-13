@@ -311,6 +311,48 @@ def test_notify_log_sends_nothing_and_writes_log_only(live):
     assert launch.row().notify_error == "log_only"
 
 
+# --- A hold is resolved however the watch ends ------------------------------------------------
+
+
+def test_a_hold_is_resolved_when_the_net_moves_and_the_watch_ends(live):
+    def spec_over(spec, now):
+        if now >= sec(-30):
+            spec = replace(spec, net=NET + timedelta(minutes=10))
+        return replace(spec, status="Hold") if now >= sec(-40) else spec
+
+    launch = Launch(-60, {}, spec_over=spec_over)
+
+    result = launch.run()
+
+    assert result.outcome == "net_moved"
+    assert launch.kinds() == ["hold"]
+    assert LiftoffEvent.objects.get().resolved_at is not None
+
+
+def test_a_hold_is_resolved_when_a_scrub_ends_the_watch_and_no_end_record_says_called(live):
+    launch = Launch(-60, {"clock": [stopped(-40)], "speech": [called_off(-20)]})
+
+    launch.run()
+
+    assert LiftoffEvent.objects.get().resolved_at is not None
+    assert "end" not in launch.row().progress["extra"]["engine"]  # a scrub is not a liftoff
+
+
+def test_a_hold_is_resolved_when_a_success_status_ends_the_watch(live):
+    def spec_over(spec, now):
+        if now >= sec(-20):
+            return replace(spec, status="Launch Successful")
+        return replace(spec, status="Hold") if now >= sec(-40) else spec
+
+    launch = Launch(-60, {}, spec_over=spec_over)
+
+    result = launch.run()
+
+    assert result.outcome == "host_closed"
+    assert launch.kinds() == ["hold"]
+    assert LiftoffEvent.objects.get().resolved_at is not None
+
+
 # --- The slow look of HOLD ---------------------------------------------------------------------
 
 
