@@ -327,9 +327,12 @@ def test_the_defaults_equal_the_engine_params_where_a_field_of_that_name_exists(
             column = LiftoffAdminSettings._meta.get_field(field.name)
             assert column.default == getattr(params, field.name), field.name
             assert type(column.default) is type(getattr(params, field.name)), field.name
-    # Every number of EngineParams has a column; the other two columns are settings of
+    # Every number of EngineParams but one has a column; the other two columns are settings of
     # section 3.5 that EngineParams does not hold.
-    assert sorted(matched) == sorted(f.name for f in dataclasses.fields(EngineParams))
+    # ``max_model_calls`` is a code default with no column (Tasks#1919).
+    assert sorted(matched) == sorted(
+        f.name for f in dataclasses.fields(EngineParams) if f.name != "max_model_calls"
+    )
     assert set(NUMBER_COLUMNS) - set(matched) == {
         "event_log_days",
         "truth_tail_s",

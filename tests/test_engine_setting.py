@@ -145,7 +145,10 @@ def test_from_settings_reads_every_field_from_its_upper_case_name():
         return EngineParams.__dataclass_fields__[name.lower()].default
 
     assert EngineParams.from_settings(get) == EngineParams()
-    assert sorted(seen) == sorted(f.name.upper() for f in fields(EngineParams))
+    # ``max_model_calls`` is a code default with no setting (Tasks#1919).
+    assert sorted(seen) == sorted(
+        f.name.upper() for f in fields(EngineParams) if f.name != "max_model_calls"
+    )
 
 
 # --- due_watches reads the setting too -------------------------------------------------------
@@ -188,7 +191,8 @@ def test_the_engine_params_and_the_settings_have_the_same_names():
     from launch_liftoff import admin
 
     numbers = {name.upper() for name in admin.ENGINE_FIELDS if name != "engine"}
-    params = {f.name.upper() for f in fields(EngineParams)}
+    # ``max_model_calls`` is a code default with no setting (Tasks#1919).
+    params = {f.name.upper() for f in fields(EngineParams) if f.name != "max_model_calls"}
     assert params <= set(conf.DEFAULTS), params - set(conf.DEFAULTS)  # a field with no setting
     assert numbers - params == set(NOT_PARAMS), numbers - params  # a setting with no field
 

@@ -54,10 +54,11 @@ from __future__ import annotations
 import importlib.util
 import logging
 import re
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -145,6 +146,7 @@ STORE_CLOSE_S = 5.0  # how long the end of a watch waits for the stored log to d
 SCORE_RULE = "d37-v1"  # the rule version of the scorer (D37)
 STREAM_LOST_OUTCOME = "stream_ended"  # the outcome of the old engine for a stream that ends
 DECIDER_NAME = "modes"  # the name of the decider whose calls go to the notifier (T2 ``decider``)
+MODEL_CALLS_KEY = "model_calls"  # ``progress["extra"]["engine"]`` holds the model calls so far
 _WIRE_KEEP = 120  # pulses kept for each wire: about two minutes at one pulse a second
 
 
@@ -393,6 +395,49 @@ class _Limits:
     vision_errors_max: int
 
 
+class _ModelCalls:
+    """The model calls that the witnesses of one watch have started. Thread-safe: the look pool,
+    the clock, the text witness and the speech witness each ask from a thread of their own."""
+
+    def __init__(self, start: int = 0) -> None:
+        self._lock = threading.Lock()
+        self._count = start
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return self._count
+
+    def add(self) -> None:
+        with self._lock:
+            self._count += 1
+
+
+class _CountedVision:
+    """The vision backend of the host, with one count for each ``ask``.
+
+    The count is taken when the call starts, so a call that fails still counts, and so does a
+    reply that has no cost (the ``claude`` command backend gives 0 tokens). Every witness reads
+    ``deps.vision``, so one wrapper counts them all (Tasks#1919)."""
+
+    def __init__(self, inner: Any, calls: _ModelCalls) -> None:
+        self._inner = inner
+        self._calls = calls
+
+    def ask(self, *args: Any, **kwargs: Any) -> Any:
+        self._calls.add()
+        return self._inner.ask(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _saved_model_calls(saved: Mapping[str, Any]) -> int:
+    """The count that an earlier run of this watch saved (0 when none, or when it is no count)."""
+    raw = saved.get(MODEL_CALLS_KEY)
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else 0
+
+
 def _read_limits() -> _Limits:
     return _Limits(
         max_watch=timedelta(hours=float(conf.get("MAX_WATCH_H"))),
@@ -425,7 +470,6 @@ class _Watch:
         store_events: bool = True,
     ) -> None:
         self._spec_for = spec_for
-        self._deps = deps
         self._row = row
         self._clock = clock
         self._sleep = sleep
@@ -437,6 +481,8 @@ class _Watch:
             conf.get("PRICES"), conf.get("MAX_COST_USD"), initial=row.base_cost
         )
         saved = row.saved_engine if row.saved_engine.get("name") == hook.MODES else {}
+        self._model_calls = _ModelCalls(_saved_model_calls(saved))
+        self._deps = replace(deps, vision=_CountedVision(deps.vision, self._model_calls))
         saved_seq = saved.get("seq") if isinstance(saved.get("seq"), int) else 0
         self._table = parts.table
         self._decider = self._make_decider(parts, saved.get("mode"))
@@ -629,6 +675,12 @@ class _Watch:
             return _Ending(IN_FLIGHT_LIMIT_OUTCOME, IN_FLIGHT_LIMIT_DETAIL)
         if self._meter.cost >= lim.max_cost:
             return _Ending("budget", "MAX_COST_USD reached")
+        if self._model_calls.count >= self._params.max_model_calls:
+            return _Ending(
+                "budget",
+                f"max_model_calls reached: {self._model_calls.count} of "
+                f"{self._params.max_model_calls} model calls",
+            )
         net0 = self._row.net0
         if spec.net > net0 and (
             spec.net - net0 > lim.long_delay or to_utc(spec.net).date() != to_utc(net0).date()
@@ -841,6 +893,7 @@ class _Watch:
             "mode": self._decider.mode,
             "seq": self._intake.last_seq,
             "at": iso(now),
+            MODEL_CALLS_KEY: self._model_calls.count,
         }
         if self._in_flight_at is not None:
             state["in_flight_at"] = iso(self._in_flight_at)
