@@ -1,0 +1,311 @@
+"""The speech witness (build unit U13). No Django import.
+
+It listens to the audio of the stream and puts out two kinds of pulse (witness ``speech``):
+
+- ``countdown``: a count of single seconds was heard, such as "ten, nine, eight" (D19). A
+  T-minus phrase never counts.
+- ``read``: the strong model's read of the last minute of speech found a ``hold``, a
+  ``resumed`` or a ``called_off`` (P31, see ``speech_read``). Speech never calls a liftoff (P5).
+
+It decides nothing. ``read_error`` and ``audio_error`` pulses say that a model read or the
+audio step failed; the witness goes on. A witness thread never touches the Django database.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
+
+from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.pulses import Pulse
+from launch_liftoff.engine.registry import WitnessFactory
+from launch_liftoff.engine.speech_read import HeardWord, SpeechReader, token
+from launch_liftoff.engine.witness import Emit, Witness
+from launch_liftoff.errors import StreamEnded
+from launch_liftoff.phrases import speech_triggers
+from launch_liftoff.types import AudioClip, Segment, Transcriber, VisionBackend
+
+__all__ = [
+    "AUDIO_ERROR_KIND",
+    "COUNTDOWN_KIND",
+    "COUNT_GAP_S",
+    "COUNT_MAX_START",
+    "COUNT_MIN_RUN",
+    "READ_GAP_S",
+    "SPEECH",
+    "SpeechWitness",
+    "find_countdowns",
+    "speech_factory",
+    "words_from_segments",
+]
+
+logger = logging.getLogger(__name__)
+
+SPEECH = "speech"
+COUNTDOWN_KIND = "countdown"
+AUDIO_ERROR_KIND = "audio_error"
+
+COUNT_MIN_RUN = 3  # D19: three numbers in a row
+COUNT_MAX_START = 10  # D19: from ten or less
+COUNT_GAP_S = 4.0  # D19: each number within 4 s of the one before
+# Guess G5 of the build plan: at most one model read each 10 s.
+READ_GAP_S = 10.0
+# Guess G8: ask for the newest 30 s of audio each 5 s (the transcriber cuts its own windows).
+CLIP_S = 30.0
+LISTEN_EVERY_S = 5.0
+# A word whose end is not this much later than the newest stored end is a repeat from an
+# overlapping clip.
+_REPEAT_S = 0.3
+
+_NUMBERS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}  # fmt: skip
+_TIME_UNITS = frozenset(
+    {"second", "seconds", "sec", "secs", "minute", "minutes", "min", "mins", "hour", "hours"}
+)
+_TRIGGERS_IGNORED = frozenset({"liftoff"})  # a liftoff phrase starts no read: P5 drops its answer
+
+
+def _number(text: str) -> int | None:
+    if text.isdigit() and len(text) <= 2:
+        return int(text)
+    return _NUMBERS.get(text)
+
+
+def find_countdowns(words: Sequence[HeardWord]) -> list[list[tuple[int, HeardWord]]]:
+    """The counts in ``words``: runs of at least three numbers, each one less than the one
+    before, the first ten or less, each word within 4 s of the one before (D19).
+
+    A number does not count when "minus" comes just before it ("T minus nine minutes", "T-minus
+    10") or a unit of time comes just after it ("ten seconds", "nine minutes"). Numbers are
+    words ("ten") or digits ("10"). A word that is not a number ends the run. Each run is a list
+    of ``(number, word)`` and may be longer than three.
+    """
+    tokens = [token(w.text) for w in words]
+    runs: list[list[tuple[int, HeardWord]]] = []
+    run: list[tuple[int, HeardWord]] = []
+
+    def close() -> None:
+        if len(run) >= COUNT_MIN_RUN:
+            runs.append(list(run))
+        run.clear()
+
+    for i, word in enumerate(words):
+        number = _number(tokens[i])
+        before = tokens[i - 1] if i else ""
+        after = tokens[i + 1] if i + 1 < len(tokens) else ""
+        if number is None or before.endswith("minus") or after in _TIME_UNITS:
+            close()
+            continue
+        in_row = (
+            run
+            and number == run[-1][0] - 1
+            and (word.start - run[-1][1].start).total_seconds() <= COUNT_GAP_S
+        )
+        if not in_row:
+            close()
+            if number > COUNT_MAX_START:
+                continue
+        run.append((number, word))
+    close()
+    return runs
+
+
+def words_from_segments(clip: AudioClip, segments: Sequence[Segment]) -> list[HeardWord]:
+    """The words of a transcript as aware times: the clip start plus each offset.
+
+    A segment with word times gives each word its own times. A segment with none gives its
+    words spread evenly over the segment. Empty words are dropped.
+    """
+    words: list[HeardWord] = []
+    for seg in segments:
+        if seg.words:
+            timed = [(w.start_s, w.end_s, w.text) for w in seg.words]
+        else:
+            parts = seg.text.split()
+            step = (seg.end_s - seg.start_s) / len(parts) if parts else 0.0
+            timed = [
+                (seg.start_s + k * step, seg.start_s + (k + 1) * step, part)
+                for k, part in enumerate(parts)
+            ]
+        for start_s, end_s, text in timed:
+            if text.strip():
+                words.append(
+                    HeardWord(
+                        start=clip.started_at + timedelta(seconds=start_s),
+                        end=clip.started_at + timedelta(seconds=end_s),
+                        text=text.strip(),
+                    )
+                )
+    return words
+
+
+def _spawn(task: Callable[[], None]) -> None:
+    thread = threading.Thread(target=task, name="liftoff-speech-read", daemon=True)
+    thread.start()
+
+
+class SpeechWitness(Witness):
+    """Listens, hears counts, and starts model reads.
+
+    ``audio(seconds)`` gives the newest audio or None (``LiveStream.audio`` fits).
+    ``transcriber`` turns a clip into segments (``Deps.transcriber`` fits). ``vision`` is the
+    model for the read; only its strong tier is used and no picture is sent. ``now`` is the
+    clock (inject it in tests). ``spawn`` runs a model read: the default starts a daemon thread
+    so a slow model does not stop the listening; a test passes ``lambda task: task()``.
+    ``read_gap_s`` is the least time between the starts of two reads.
+
+    A read starts when new words hold a hold, scrub or resume phrase (``speech_triggers``; a
+    liftoff phrase does not start one). A trigger that comes while a read is in flight, or
+    inside the gap, waits and starts the next read when both allow it.
+    """
+
+    name = SPEECH
+
+    def __init__(
+        self,
+        audio: Callable[[float], AudioClip | None],
+        transcriber: Transcriber,
+        vision: VisionBackend,
+        *,
+        params: EngineParams | None = None,
+        now: Callable[[], datetime] | None = None,
+        spawn: Callable[[Callable[[], None]], object] = _spawn,
+        read_gap_s: float = READ_GAP_S,
+        clip_s: float = CLIP_S,
+        listen_every_s: float = LISTEN_EVERY_S,
+    ) -> None:
+        params = params or EngineParams()
+        self._audio = audio
+        self._transcriber = transcriber
+        self._now = now or (lambda: datetime.now(UTC))
+        self._spawn = spawn
+        self._read_gap = timedelta(seconds=read_gap_s)
+        self._clip_s = clip_s
+        self._listen_every_s = listen_every_s
+        self._keep = timedelta(seconds=params.speech_window_s)
+        self._reader = SpeechReader(vision, window_s=params.speech_window_s)
+        self._lock = threading.Lock()
+        self._words: list[HeardWord] = []
+        self._counted_to: datetime | None = None
+        self._pending = False
+        self._in_flight = False
+        self._last_read: datetime | None = None
+
+    def run(self, emit: Emit, stop: threading.Event) -> None:
+        while not stop.is_set():
+            try:
+                self.step(emit)
+            except StreamEnded:
+                return
+            stop.wait(self._listen_every_s)
+
+    def step(self, emit: Emit) -> None:
+        """One listen: fetch audio, hear counts, start a read when one is due.
+
+        Raises ``StreamEnded`` when the audio source says so. Any other failure of the audio
+        or the transcriber gives one ``audio_error`` pulse.
+        """
+        try:
+            clip = self._audio(self._clip_s)
+            heard = words_from_segments(clip, self._transcriber.transcribe(clip)) if clip else []
+            new = self._remember(heard)
+        except StreamEnded:
+            raise
+        except Exception as exc:
+            logger.warning("speech listen failed: %s", type(exc).__name__)
+            at = self._now()
+            emit(
+                Pulse(
+                    witness=SPEECH,
+                    kind=AUDIO_ERROR_KIND,
+                    value={"error": type(exc).__name__, "message": str(exc)[:200]},
+                    frame_at=at,
+                    arrived_at=at,
+                )
+            )
+            return
+        now = self._now()
+        self._emit_countdowns(emit, now)
+        kinds = speech_triggers(" ".join(w.text for w in new)) - _TRIGGERS_IGNORED
+        self._start_read_if_due(emit, now, triggered=bool(kinds))
+
+    def _remember(self, heard: list[HeardWord]) -> list[HeardWord]:
+        """Store the words that an earlier clip did not give. Return them."""
+        with self._lock:
+            newest = self._words[-1].end if self._words else None
+            new = [
+                w for w in heard if newest is None or (w.end - newest).total_seconds() > _REPEAT_S
+            ]
+            self._words.extend(new)
+            if self._words:
+                cutoff = self._words[-1].end - self._keep
+                self._words = [w for w in self._words if w.end >= cutoff]
+        return new
+
+    def _emit_countdowns(self, emit: Emit, now: datetime) -> None:
+        with self._lock:
+            words = list(self._words)
+        for run in find_countdowns(words):
+            third = run[COUNT_MIN_RUN - 1][1]
+            if self._counted_to is not None and third.start <= self._counted_to:
+                continue
+            self._counted_to = third.start
+            heard = run[:COUNT_MIN_RUN]
+            emit(
+                Pulse(
+                    witness=SPEECH,
+                    kind=COUNTDOWN_KIND,
+                    value={
+                        "numbers": [n for n, _ in heard],
+                        "quote": " ".join(w.text for _, w in heard),
+                    },
+                    frame_at=third.start,
+                    arrived_at=now,
+                )
+            )
+
+    def _start_read_if_due(self, emit: Emit, now: datetime, *, triggered: bool) -> None:
+        with self._lock:
+            self._pending = self._pending or triggered
+            due = (
+                self._pending
+                and not self._in_flight
+                and (self._last_read is None or now - self._last_read >= self._read_gap)
+            )
+            if not due:
+                return
+            self._pending = False
+            self._in_flight = True
+            self._last_read = now
+            words = list(self._words)
+        try:
+            self._spawn(lambda: self._read(emit, words, now))
+        except Exception:
+            with self._lock:
+                self._in_flight = False
+            raise
+
+    def _read(self, emit: Emit, words: list[HeardWord], now: datetime) -> None:
+        try:
+            for pulse in self._reader.read(words, now):
+                emit(pulse)
+        finally:
+            with self._lock:
+                self._in_flight = False
+
+
+def speech_factory(
+    audio: Callable[[float], AudioClip | None],
+    transcriber: Transcriber,
+    vision: VisionBackend,
+    **kwargs,
+) -> WitnessFactory:
+    """A zero-argument factory for ``WitnessRegistry.register(SPEECH, ...)``.
+
+    ``kwargs`` go to ``SpeechWitness``. Each call builds a new witness with empty buffers.
+    """
+    return lambda: SpeechWitness(audio, transcriber, vision, **kwargs)
