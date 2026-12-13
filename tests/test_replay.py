@@ -149,3 +149,11 @@ def test_replay_needs_a_backend_and_a_real_one(recording, tmp_path):
     empty.mkdir()
     with pytest.raises(CommandError, match="No JPEG frames"):
         run(empty, "--backend", BACKEND)
+
+
+def test_replay_engine_rules_is_the_old_path_and_prints_no_modes_line(recording):
+    directory, _, _ = recording
+    text = run(directory, "--backend", BACKEND, "--engine", "rules")
+    assert field(text, "outcome") == "liftoff (medium)"
+    assert "engine: modes" not in text
+    assert "call:" not in text

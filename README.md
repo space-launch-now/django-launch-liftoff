@@ -262,6 +262,33 @@ used `faster-whisper` (model `small`, int8, on the CPU, language found from the 
 of each clip, voice-activity filter on). Keep recordings and transcripts of a webcast out of a
 repository: the material is not ours.
 
+### Replay through the modes engine
+
+```
+python manage.py liftoff_replay RECORDING_DIR --net 2026-12-20T14:00:00Z --engine modes \
+    --backend launch_liftoff.backends.claude_cli.ClaudeCliVision --events-out run1.jsonl
+```
+
+`--engine modes` runs the recording through `run_modes_watch` (the default is `--engine rules`,
+the path above, unchanged). The frames come from the file feed of `sources.file`: a frame is
+visible only at or before the simulated now, and the clock moves only by the runner's own
+sleeps, one second at a time, so the run sleeps no real time. After each second the command
+waits (in real time) until every look it started has answered, so a slow backend only makes the
+run longer and the result does not change from run to run.
+
+`--backend` is a dotted path to an object with `ask`, to a class that takes no arguments (such
+as `ClaudeCliVision`, the `claude` command) or to a function that takes the recording path. There
+is no default. The notifier is a stub: nothing is sent or posted, and `--notify live` only prints
+the notice it would send. The rows roll back unless you pass `--keep`.
+
+The output has one line for each call (`call: liftoff at <frame time> (+62.0 s in the recording)
+signals=look seq=N`; hold, scrub and `climb_out_of_span` calls too) and then the lines of the old
+path (outcome, delay, calls, tokens, cost). The calls come from the event log replayed through a
+fresh decider, so they are the live calls. `--events-out FILE` keeps that log (a new file or an
+empty one) for `liftoff_replay_events`. `--status` sets the Launch Library status of the record
+(default `Go for Launch`). `--transcript` is refused: the modes engine reads no speech yet.
+Only the look witnesses run in a replay (`look`, and the slow `look_slow` of `HOLD`): the clock, text and speech witnesses wait on a real-time timer and call the backend, so a replay that runs faster than real time cannot drive them. The command prints the list it replays.
+
 ## Engines
 
 `watch_launch(..., engine=None)` picks the detector for one watch.
