@@ -135,7 +135,7 @@ def test_prices_come_back_as_decimals_from_json_strings(settings):
 def test_the_model_and_the_defaults_name_the_same_settings():
     fields = {f.name for f in LiftoffAdminSettings._meta.get_fields() if f.name != "id"}
     assert fields == {name.lower() for name in conf.DEFAULTS}
-    assert len(fields) == 21
+    assert len(fields) == 42
 
 
 def test_no_field_can_be_null():

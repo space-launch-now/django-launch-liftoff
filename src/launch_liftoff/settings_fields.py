@@ -2,7 +2,6 @@
 
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
@@ -10,34 +9,6 @@ from django.db import models
 
 from launch_liftoff import conf
 from launch_liftoff.conf import DEFAULTS, SITES
-
-# Defaults of the settings that ``conf.DEFAULTS`` does not hold: the engine numbers of build plan
-# section 3.5. Nothing reads them through ``conf`` yet; the row column is the only home.
-ENGINE_DEFAULTS: dict[str, Any] = {
-    "ENGINE": "rules",
-    "COUNTDOWN_OPENS_S": 30.0,
-    "NET_MOVE_EXIT_S": 30.0,
-    "CLIMB_BEFORE_S": 120.0,
-    "CLIMB_AFTER_S": 120.0,
-    "WATCH_START_BEFORE_S": 300.0,
-    "CLOCK_STILL_S": 3.0,
-    "LOOK_EVERY_S": 1.0,
-    "LOOK_FRAMES": 4,
-    "LOOK_FRAME_STEP_S": 1.0,
-    "SPEECH_WINDOW_S": 60.0,
-    "CLOCK_READ_EVERY_S": 2.0,
-    "TEXT_READ_EVERY_S": 5.0,
-    "MAX_LOOKS_IN_FLIGHT": 4,
-    "PRELAUNCH_LIVE_CHECK_EVERY_S": 30.0,
-    "SPEECH_CHUNK_S": 5.0,
-    "PRELAUNCH_NET_MOVE_END_S": 300.0,
-    "IN_FLIGHT_LIMIT_S": 60.0,
-    "HOLD_LOOK_EVERY_S": 10.0,
-    "EVENT_LOG_DAYS": 90,
-    "TRUTH_TAIL_S": 600.0,
-}
-
-ENGINE_NAMES = ("rules", "modes")
 
 
 def positive(value) -> None:
@@ -80,22 +51,17 @@ def default_prices() -> dict[str, dict[str, str]]:
     return conf.to_stored("PRICES", DEFAULTS["PRICES"])
 
 
-def _default(name: str) -> Any:
-    """The default of a setting: ``conf.DEFAULTS``, else ``ENGINE_DEFAULTS``."""
-    return DEFAULTS[name] if name in DEFAULTS else ENGINE_DEFAULTS[name]
-
-
 def _help(name: str, unit: str, text: str) -> str:
     """Help text that names the default (from ``conf.DEFAULTS``) and the unit."""
-    default = conf.to_stored(name, _default(name))
+    default = conf.to_stored(name, DEFAULTS[name])
     return f"{text} Unit: {unit}. Default: {default}."
 
 
 def _count(name: str, text: str, unit: str = "count") -> models.PositiveIntegerField:
     """A whole number from 1 to ten times the default."""
     return models.PositiveIntegerField(
-        default=_default(name),
-        validators=[MinValueValidator(1), MaxValueValidator(_default(name) * 10)],
+        default=DEFAULTS[name],
+        validators=[MinValueValidator(1), MaxValueValidator(DEFAULTS[name] * 10)],
         help_text=_help(name, unit, text),
     )
 
@@ -103,8 +69,8 @@ def _count(name: str, text: str, unit: str = "count") -> models.PositiveIntegerF
 def _seconds(name: str, text: str) -> models.FloatField:
     """A float in seconds, above zero, up to ten times the default."""
     return models.FloatField(
-        default=_default(name),
-        validators=[positive, MaxValueValidator(_default(name) * 10)],
+        default=DEFAULTS[name],
+        validators=[positive, MaxValueValidator(DEFAULTS[name] * 10)],
         help_text=_help(name, "seconds", text),
     )
 
@@ -112,7 +78,7 @@ def _seconds(name: str, text: str) -> models.FloatField:
 def _duration(name: str, text: str) -> models.DurationField:
     """A duration above zero, up to ten times the default."""
     return models.DurationField(
-        default=_default(name),
-        validators=[positive, MaxValueValidator(_default(name) * 10)],
+        default=DEFAULTS[name],
+        validators=[positive, MaxValueValidator(DEFAULTS[name] * 10)],
         help_text=_help(name, "duration, hh:mm:ss", text),
     )

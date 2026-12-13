@@ -7,10 +7,8 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 
 from launch_liftoff import conf
-from launch_liftoff.conf import DEFAULTS, NOTIFY_MODES
+from launch_liftoff.conf import DEFAULTS, ENGINE_NAMES, NOTIFY_MODES
 from launch_liftoff.settings_fields import (
-    ENGINE_DEFAULTS,
-    ENGINE_NAMES,
     _count,
     _duration,
     _help,
@@ -105,7 +103,7 @@ class LiftoffAdminSettings(SingletonModel):
     # The engine switch and the engine numbers (build plan section 3.5). Nothing reads them yet.
     engine = models.CharField(
         max_length=8,
-        default=ENGINE_DEFAULTS["ENGINE"],
+        default=DEFAULTS["ENGINE"],
         choices=[(name, name.capitalize()) for name in ENGINE_NAMES],
         help_text=_help("ENGINE", "mode", "Which engine decides a watch: rules or modes."),
     )
@@ -160,15 +158,10 @@ class LiftoffAdminSettings(SingletonModel):
 
     @classmethod
     def seed(cls) -> dict[str, Any]:
-        """The first values of a new row: the host dict over ``conf.DEFAULTS``.
-
-        A field that ``conf.DEFAULTS`` does not name (the engine settings) is left out, so the
-        row takes the default of the field.
-        """
+        """The first values of a new row: the host dict over ``conf.DEFAULTS``."""
         return {
             name: conf.to_stored(name.upper(), conf.host_value(name.upper()))
             for name in cls.setting_fields()
-            if name.upper() in DEFAULTS
         }
 
     @classmethod
