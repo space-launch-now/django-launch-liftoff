@@ -6,8 +6,10 @@ pulses and deciders"). Nothing here reads Django or a clock.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, fields
 from numbers import Real
+from typing import Any
 
 __all__ = ["EngineParams"]
 
@@ -51,6 +53,13 @@ class EngineParams:
     speech_chunk_s: float = 5.0
     # D34: the loop runs on this long after the record turns to In Flight with no liftoff call.
     in_flight_limit_s: float = 60.0
+
+    @classmethod
+    def from_settings(cls, get: Callable[[str], Any]) -> EngineParams:
+        """Build the numbers from the module settings, one read each: ``COUNTDOWN_OPENS_S`` fills
+        ``countdown_opens_s``. ``get`` is ``conf.get``; it is a parameter so that this file reads
+        no Django. The result is frozen: a later change of a setting does not reach it."""
+        return cls(**{f.name: get(f.name.upper()) for f in fields(cls)})
 
     def __post_init__(self) -> None:
         for f in fields(self):

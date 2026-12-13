@@ -829,7 +829,11 @@ def make_runner(
 
     ``event_dir`` is the hook for the event files: no setting names one today, so the host that
     wants them passes a folder here. Each launch and attempt gets its own file in it.
+
+    ``params`` is the fallback. A ``params`` that ``watch_launch`` passes to the runner (built from
+    the settings when the watch starts) wins over it.
     """
+    bound_params = params
 
     def runner(
         spec_for: Callable[[], LaunchSpec | None],
@@ -838,6 +842,7 @@ def make_runner(
         clock: Callable[[], datetime],
         sleep: Callable[[float], None],
         stop: Any,
+        params: EngineParams | None = None,
     ) -> WatchResult:
         return run_modes_watch(
             spec_for,
@@ -845,7 +850,7 @@ def make_runner(
             clock=clock,
             sleep=sleep,
             stop=stop,
-            params=params,
+            params=params if params is not None else bound_params,
             witnesses=witnesses,
             event_dir=event_dir,
         )

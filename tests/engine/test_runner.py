@@ -931,6 +931,30 @@ def test_the_decider_keeps_the_table_start_with_no_start_mode():
     assert Decider(parts.table, parts.trees, parts.params).mode == "PRE_LAUNCH"
 
 
+def test_the_settings_numbers_reach_the_params_of_a_watch_through_the_real_runner(live):
+    from launch_liftoff.models import LiftoffAdminSettings
+
+    seen = []
+    harness = Harness(-60, rows=(), stop_after=3)
+
+    def build(ctx):
+        seen.append(ctx.params)
+        return harness.witnesses(ctx)
+
+    row = LiftoffAdminSettings.load()
+    row.engine, row.countdown_opens_s = "modes", 45.0
+    row.save()
+    register_modes_engine(witnesses=build)
+
+    watch_launch(
+        harness.spec, harness.deps, clock=harness.clock, sleep=harness.sleep, stop=harness.stop
+    )
+
+    assert seen
+    assert seen[0].countdown_opens_s == 45.0
+    assert seen[0].look_frames == EngineParams().look_frames
+
+
 def test_the_replay_command_default_engine_is_the_real_engine():
     from launch_liftoff.management.commands.liftoff_replay_events import default_engine
 
