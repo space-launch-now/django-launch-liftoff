@@ -21,6 +21,7 @@ from typing import Any
 from django.conf import settings
 
 NOTIFY_MODES = ("off", "log", "live")
+ENGINE_NAMES = ("rules", "modes")
 SITES = ("youtube", "x")
 
 _admin_ignored: ContextVar[bool] = ContextVar("launch_liftoff_admin_ignored", default=False)
@@ -52,6 +53,28 @@ DEFAULTS: dict[str, Any] = {
     "VISION_ERRORS_MAX": 10,
     # Days to keep a confirming sheet.
     "EVIDENCE_DAYS": 30,
+    # The engine switch and the engine numbers (build plan section 3.5).
+    "ENGINE": "rules",
+    "COUNTDOWN_OPENS_S": 30.0,
+    "NET_MOVE_EXIT_S": 30.0,
+    "CLIMB_BEFORE_S": 120.0,
+    "CLIMB_AFTER_S": 120.0,
+    "WATCH_START_BEFORE_S": 300.0,
+    "CLOCK_STILL_S": 3.0,
+    "LOOK_EVERY_S": 1.0,
+    "LOOK_FRAMES": 4,
+    "LOOK_FRAME_STEP_S": 1.0,
+    "SPEECH_WINDOW_S": 60.0,
+    "CLOCK_READ_EVERY_S": 2.0,
+    "TEXT_READ_EVERY_S": 5.0,
+    "MAX_LOOKS_IN_FLIGHT": 4,
+    "PRELAUNCH_LIVE_CHECK_EVERY_S": 30.0,
+    "SPEECH_CHUNK_S": 5.0,
+    "PRELAUNCH_NET_MOVE_END_S": 300.0,
+    "IN_FLIGHT_LIMIT_S": 60.0,
+    "HOLD_LOOK_EVERY_S": 10.0,
+    "EVENT_LOG_DAYS": 90,
+    "TRUTH_TAIL_S": 600.0,
     "TRANSCRIBER": "faster_whisper",
     # USD per million tokens, by model name. One place, so a price change is one edit.
     "PRICES": {
