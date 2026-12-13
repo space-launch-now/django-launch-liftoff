@@ -59,6 +59,7 @@ __all__ = [
     "VisionError",
     "VisionReply",
     "WatchResult",
+    "Word",
     "notification_kind_for",
 ]
 
@@ -165,10 +166,21 @@ class AudioClip:
 
 
 @dataclass(frozen=True)
+class Word:
+    """One spoken word with its times, in seconds from the start of the clip."""
+
+    start_s: float
+    end_s: float
+    text: str
+
+
+@dataclass(frozen=True)
 class Segment:
     start_s: float
     end_s: float
     text: str
+    # Set by a transcriber that times each word (``FasterWhisperTranscriber``); else ``None``.
+    words: tuple[Word, ...] | None = None
 
 
 @dataclass(frozen=True)
