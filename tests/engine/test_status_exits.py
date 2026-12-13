@@ -1,0 +1,453 @@
+"""Status exits and the limit after In Flight (build unit U28; design D26, D27, D33, D34, A10).
+
+The first half runs hand-written pulses through the real ``Decider`` built from
+``engine_parts()``. The second half runs the real runner on a simulated clock with a scripted
+look witness. No model call, no network call, no real stream.
+"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from launch_liftoff.engine import hook
+from launch_liftoff.engine.actions import Call, EndWatch, EnterMode
+from launch_liftoff.engine.decider import Decider
+from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.pulses import Pulse, Sequencer
+from launch_liftoff.engine.runner import (
+    Witnesses,
+    engine_parts,
+    outcome_for_end,
+    run_modes_watch,
+)
+from launch_liftoff.engine.trees import signals
+from launch_liftoff.engine.witness import Witness
+from launch_liftoff.models import LiftoffDetection
+from launch_liftoff.testing import FakeFrameSource, FakeStream
+from launch_liftoff.timeutil import iso
+from launch_liftoff.types import Deps, LaunchSpec, LiveCheck, StreamRef
+from tests.helpers import NET
+
+END_STATUSES = ["Success", "Failure", "Partial Failure", "TBD", "TBC"]
+MODES = ["PRE_LAUNCH", "COUNTDOWN", "HOLD"]
+
+
+def sec(offset: float):
+    return NET + timedelta(seconds=offset)
+
+
+# --- Through the real decider -------------------------------------------------------------------
+
+
+class Script:
+    """A real ``Decider`` from ``engine_parts()`` and a sequencer; each helper feeds one pulse."""
+
+    def __init__(self) -> None:
+        parts = engine_parts()
+        self.decider = Decider(
+            parts.table, parts.trees, parts.params, keep_latest=parts.keep_latest
+        )
+        self.seq = Sequencer()
+        self.actions: list = []
+
+    def feed(self, pulse: Pulse) -> list:
+        out = self.decider.feed(self.seq.stamp(pulse))  # a TreeError would fail the test
+        self.actions += out
+        return out
+
+    def tick(self, offset: float) -> list:
+        value = {"second": int(offset)}
+        return self.feed(Pulse("tick", "tick", value, sec(offset), sec(offset)))
+
+    def status(self, offset: float, new: str, old: str = "Go for Launch") -> list:
+        value = {"old": old, "new": new, "from_record": True}
+        return self.feed(Pulse("record", "record.status", value, sec(offset), sec(offset)))
+
+    def baseline(self, offset: float) -> list:
+        value = {"status": "Go for Launch", "net": iso(NET), "open": True}
+        return self.feed(Pulse("record", "record.baseline", value, sec(offset), sec(offset)))
+
+    def look(self, offset: float, yes: bool) -> list:
+        value = {"yes": yes}
+        return self.feed(Pulse("look", "look", value, sec(offset), sec(offset)))
+
+    def to_mode(self, mode: str) -> Script:
+        """Bring the decider into ``mode``; the pulses end at NET - 20 s."""
+        self.baseline(-60)
+        if mode == "PRE_LAUNCH":
+            self.tick(-40)
+        else:
+            self.tick(-20)  # the time rule opens COUNTDOWN
+            if mode == "HOLD":
+                self.status(-19, "Hold")
+        assert self.decider.mode == mode
+        return self
+
+    def calls(self, kind: str) -> list[Call]:
+        return [c for c in self.decider.calls if c.kind == kind]
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("status", END_STATUSES)
+def test_an_end_status_ends_the_watch_once_in_each_mode(mode, status):
+    script = Script().to_mode(mode)
+
+    out = script.status(-10, status)
+
+    assert out == [EndWatch(f"status_exit:{status}")]
+    assert script.decider.mode == "ENDED" and script.decider.done
+    assert script.tick(-9) == []  # a final mode takes no more events
+    assert script.status(-8, "TBD") == []  # nothing a second time
+    assert [a for a in script.actions if isinstance(a, EndWatch)] == out
+    assert signals.status_of_reason(out[0].reason) == status
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_hold_and_go_end_nothing(mode):
+    script = Script().to_mode(mode)
+
+    assert script.status(-10, "Go for Launch", old="Hold") == []
+    assert script.decider.mode == mode
+    out = script.status(-9, "Hold", old="Go for Launch")
+    assert not any(isinstance(a, EndWatch) for a in out)
+    assert not script.decider.done
+    assert script.decider.mode == ("HOLD" if mode != "HOLD" else mode)
+
+
+def test_a_hold_status_still_gives_the_hold_call_with_the_status_exit_in_front():
+    script = Script().to_mode("COUNTDOWN")
+
+    out = script.status(-10, "Hold")
+
+    assert [type(a) for a in out] == [Call, EnterMode]
+    assert [c.kind for c in script.calls("hold")] == ["hold"]
+    assert script.calls("hold")[0].from_record is True
+    assert script.decider.mode == "HOLD"
+
+
+def test_the_status_exit_wins_over_the_time_rule_in_the_same_run():
+    script = Script()
+    script.baseline(-60)
+
+    out = script.status(-20, "TBC")  # the tick at -20 would open COUNTDOWN
+    assert out == [EndWatch("status_exit:TBC")]
+    assert script.tick(-20) == []
+
+
+def test_a_record_name_of_the_status_is_read_like_the_short_one():
+    script = Script().to_mode("COUNTDOWN")
+
+    assert script.status(-10, "Launch Successful") == [EndWatch("status_exit:Success")]
+
+
+def test_an_unknown_status_ends_nothing():
+    script = Script().to_mode("COUNTDOWN")
+
+    assert script.status(-10, "Payload Deployed") == []
+    assert script.decider.mode == "COUNTDOWN"
+
+
+def test_a_call_made_before_in_flight_is_not_changed_by_a_later_in_flight():
+    script = Script().to_mode("COUNTDOWN")
+    script.look(-5, True)
+    script.look(-4, True)
+    before = script.decider.calls
+    assert [c.kind for c in before] == ["liftoff"] and script.decider.mode == "LIFTOFF_CONFIRMED"
+
+    assert script.status(10, "In Flight") == []
+    assert script.status(20, "Success", old="In Flight") == []
+
+    assert script.decider.calls == before
+
+
+def test_the_in_flight_pulse_is_not_an_exit_and_is_recognised():
+    script = Script().to_mode("COUNTDOWN")
+
+    assert script.status(-10, "In Flight") == []
+    assert script.decider.mode == "COUNTDOWN"
+    pulse = Pulse("record", "record.status", {"new": "In Flight"}, sec(0), sec(0))
+    assert signals.in_flight_seen(pulse)
+    assert not signals.in_flight_seen(replace(pulse, value={"new": "Hold"}))
+
+
+def test_outcomes_follow_guess_g21():
+    assert outcome_for_end("status_exit:Failure") == "host_closed"
+    assert outcome_for_end("status_exit:TBD") == "host_closed"
+    assert outcome_for_end("status_exit") == "window_closed"  # no status: not a status exit
+
+
+# --- Through the real runner --------------------------------------------------------------------
+
+REF = StreamRef(kind="youtube", url="https://example.invalid/live")
+LIVE = LiveCheck(live=True, status="live", started_at=NET - timedelta(hours=1))
+
+
+class ScriptedLook(Witness):
+    """Hand-written look pulses, handed out on the loop thread by the test's ``sleep``."""
+
+    name = "look"
+
+    def __init__(self, rows, born):
+        self._rows = sorted(rows)
+        self._born = born
+        self._emitted = 0
+        self._emit = None
+        self.ready = threading.Event()
+        self.stop_event: threading.Event | None = None
+
+    def run(self, emit, stop):
+        self._emit, self.stop_event = emit, stop
+        self.ready.set()
+        stop.wait(5.0)
+
+    def pump(self, now):
+        if not self.ready.wait(1.0) or self.stop_event.is_set():
+            return
+        while self._emitted < len(self._rows):
+            offset, yes = self._rows[self._emitted]
+            frame = sec(offset)
+            if frame > now:
+                return
+            self._emitted += 1
+            if frame > self._born:
+                self._emit(Pulse("look", "look", {"yes": yes}, frame, frame))
+
+
+class Harness:
+    """A simulated clock, a ``FakeStream`` and scripted looks. ``statuses`` is a list of
+    ``(offset, status)``: from that time on the launch record shows the status."""
+
+    def __init__(self, start_s, statuses=(), looks=(), step_s=1.0, params=None):
+        self.now = sec(start_s)
+        self.statuses = sorted(statuses)
+        self.looks = list(looks)
+        self.step_s = step_s
+        self.params = params
+        self.sent = []
+        self.instances: list[ScriptedLook] = []
+        self.stop = threading.Event()
+        self.deps = Deps(
+            frame_sources=[FakeFrameSource([FakeStream(live_checks=[LIVE])])],
+            vision=object(),
+            clock=self.clock,
+            notifier=self.sent.append,
+        )
+
+    def clock(self):
+        return self.now
+
+    def spec(self):
+        status = "Go for Launch"
+        for offset, new in self.statuses:
+            if self.now >= sec(offset):
+                status = new
+        return LaunchSpec(
+            key="launch-1",
+            name="Test Launch",
+            net=NET,
+            window_start=NET,
+            window_end=NET + timedelta(hours=1),
+            open=True,
+            streams=(REF,),
+            status=status,
+        )
+
+    def sleep(self, seconds):
+        self.now += timedelta(seconds=self.step_s)
+        for witness in list(self.instances):
+            witness.pump(self.now)
+
+    def witnesses(self, ctx):
+        def make():
+            witness = ScriptedLook(self.looks, self.now)
+            self.instances.append(witness)
+            return witness
+
+        return Witnesses({"look": make})
+
+    def run(self):
+        return run_modes_watch(
+            self.spec,
+            self.deps,
+            clock=self.clock,
+            sleep=self.sleep,
+            stop=self.stop,
+            witnesses=self.witnesses,
+            params=self.params,
+        )
+
+    def row(self):
+        return LiftoffDetection.objects.get(launch_key="launch-1")
+
+    def end(self):
+        return self.row().progress["extra"]["engine"]["end"]
+
+
+@pytest.fixture(autouse=True)
+def clean_registry():
+    hook.unregister_engine("modes")
+    yield
+    hook.unregister_engine("modes")
+
+
+# The record turns to the end status at this time, for each mode the watch is in then. The look
+# witness starts at NET - 30 s, COUNTDOWN opens at NET - 30 s, and Hold comes at NET - 20 s.
+_RUNNER_CASES = {
+    "PRE_LAUNCH": (-50, []),
+    "COUNTDOWN": (-10, []),
+    "HOLD": (-5, [(-20, "Hold")]),
+}
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("status", END_STATUSES)
+def test_an_end_status_ends_the_row_host_closed_with_called_false(mode, status):
+    offset, before = _RUNNER_CASES[mode]
+    harness = Harness(-60, statuses=[*before, (offset, status)])
+
+    result = harness.run()
+
+    row = harness.row()
+    assert result.outcome == "host_closed"
+    assert (row.state, row.outcome) == ("done", "host_closed")
+    assert row.ended_at == sec(offset)
+    engine = row.progress["extra"]["engine"]
+    assert engine["mode"] == "ENDED"
+    assert engine["end"] == {
+        "reason": "status_exit",
+        "status": status,
+        "at": iso(sec(offset)),
+        "called": False,
+    }
+    assert "liftoff" not in [n.kind for n in harness.sent]
+    assert all(w.stop_event.is_set() for w in harness.instances)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+@pytest.mark.parametrize("status", ["Hold", "Go for Launch"])
+def test_hold_and_go_end_no_watch(status):
+    harness = Harness(-60, statuses=[(-20, "Hold"), (-10, status)])  # Hold, then Hold or Go
+
+    # No end: the loop stops itself after 40 steps.
+    stopper = harness.sleep
+
+    def sleep(seconds):
+        stopper(seconds)
+        if harness.now >= sec(20):
+            harness.stop.set()
+
+    harness.sleep = sleep
+    result = harness.run()
+
+    assert result.stopped is True and result.outcome is None
+    row = harness.row()
+    assert row.state == "watching"
+    assert "end" not in row.progress["extra"]["engine"]
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_in_flight_then_two_yes_looks_20_s_later_give_one_call_and_the_20_s_gap():
+    t = -5  # In Flight at NET - 5 s
+    harness = Harness(
+        -60, statuses=[(t, "In Flight")], looks=[(t + 19, True), (t + 20, True)], step_s=0.5
+    )
+
+    result = harness.run()
+
+    row = harness.row()
+    assert result.outcome == "liftoff"
+    assert [n.kind for n in harness.sent] == ["liftoff"]
+    assert row.event_seen_at == sec(t + 20)
+    end = harness.end()
+    assert (end["reason"], end["called"], end["status"]) == ("liftoff", True, None)
+    assert end["in_flight_gap_s"] == 20.0
+    assert row.progress["extra"]["engine"]["in_flight_at"] == iso(sec(t))
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_liftoff_with_no_in_flight_stores_no_gap():
+    harness = Harness(-60, looks=[(1, True), (2, True)])
+
+    assert harness.run().outcome == "liftoff"
+
+    end = harness.end()
+    assert end["called"] is True and "in_flight_gap_s" not in end
+    assert "in_flight_at" not in harness.row().progress["extra"]["engine"]
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_in_flight_with_no_call_ends_the_watch_at_60_s_and_not_before():
+    t = -5
+    harness = Harness(-60, statuses=[(t, "In Flight")], step_s=0.1)
+    seen = []
+    base_sleep = harness.sleep
+    harness.sleep = lambda s: (base_sleep(s), seen.append(harness.now))
+
+    result = harness.run()
+
+    row = harness.row()
+    assert result.outcome == "timeout"
+    assert (row.state, row.outcome) == ("done", "timeout")
+    assert row.ended_at == sec(t + 60.0)
+    # Each entry is the clock after a step that did not end the watch. The step at 59.9 s ran
+    # (it slept on to 60.0 s), and the step at 60.0 s ended the watch.
+    assert sec(t + 59.9) in seen
+    assert max(seen) == sec(t + 60.0)
+    assert harness.end() == {
+        "reason": "in_flight_limit",
+        "status": "In Flight",
+        "at": iso(sec(t + 60.0)),
+        "called": False,
+    }
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_the_limit_comes_from_the_param():
+    harness = Harness(
+        -60, statuses=[(-5, "In Flight")], params=EngineParams(in_flight_limit_s=10.0)
+    )
+
+    assert harness.run().outcome == "timeout"
+    assert harness.row().ended_at == sec(5)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_success_inside_the_limit_ends_the_watch_at_once():
+    t = -5
+    harness = Harness(-60, statuses=[(t, "In Flight"), (t + 30, "Success")])
+
+    result = harness.run()
+
+    row = harness.row()
+    assert result.outcome == "host_closed"
+    assert row.ended_at == sec(t + 30)
+    end = harness.end()
+    assert (end["reason"], end["status"], end["called"]) == ("status_exit", "Success", False)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_watch_with_no_in_flight_keeps_the_max_watch_limit(liftoff_settings):
+    liftoff_settings(MAX_WATCH_H=0.01)  # 36 s
+    harness = Harness(-60)
+
+    assert harness.run().outcome == "timeout"
+    # No In Flight pulse: the limit is MAX_WATCH_H, and no In Flight end record is written.
+    assert "end" not in harness.row().progress["extra"]["engine"]
+
+
+def test_a_status_exit_row_ends_as_the_module_has_outcome():
+    valid = {c.value for c in LiftoffDetection.Outcome}
+    assert outcome_for_end("status_exit:Success") in valid

@@ -39,6 +39,8 @@ class EngineParams:
     clock_read_every_s: float = 2.0
     text_read_every_s: float = 5.0
     max_looks_in_flight: int = 4
+    # D34: the loop runs on this long after the record turns to In Flight with no liftoff call.
+    in_flight_limit_s: float = 60.0
 
     def __post_init__(self) -> None:
         for f in fields(self):

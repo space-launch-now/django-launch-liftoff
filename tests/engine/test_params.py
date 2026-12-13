@@ -26,6 +26,7 @@ def test_defaults_match_the_design():
     assert p.clock_read_every_s == 2  # G5 (a guess of the build plan)
     assert p.text_read_every_s == 5  # G5
     assert p.max_looks_in_flight == 4  # G5
+    assert p.in_flight_limit_s == 60  # D34: 60 s after In Flight with no liftoff call
 
 
 def test_every_field_is_pinned_by_the_test_above():
@@ -44,6 +45,7 @@ def test_every_field_is_pinned_by_the_test_above():
         "clock_read_every_s",
         "text_read_every_s",
         "max_looks_in_flight",
+        "in_flight_limit_s",
     }
 
 
