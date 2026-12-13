@@ -559,10 +559,32 @@ def test_a_good_look_resets_the_look_error_count(live):
 
 
 def test_max_watch_hours_ends_the_watch_as_timeout(live):
-    live(MAX_WATCH_H=0.01)  # 36 s
-    harness = Harness(-60)
+    # MAX_WATCH_H is a whole number of hours in the settings row (0.01 would be stored as 0 and
+    # end the watch on its first step). One hour from the start is before the window closes.
+    live(MAX_WATCH_H=1)
+    start = sec(-60)
+    limit = timedelta(hours=1)
+    ticks = []
+    harness = Harness(-60, on_sleep=lambda h: ticks.append(h.now))
 
-    assert harness.run().outcome == "timeout"
+    result = harness.run()
+
+    # The row and the simulated clock share one time base, so only the limit ends this watch.
+    assert harness.row().started_at == start
+    assert result.outcome == "timeout"
+    assert ticks[0] - start < limit  # the watch ran before the limit
+    assert len(ticks) > 100  # for many steps, not one
+    assert limit < harness.now - start < limit + timedelta(minutes=1)  # and ended just after it
+
+
+def test_a_watch_inside_max_watch_hours_does_not_time_out(live):
+    live(MAX_WATCH_H=1)
+    harness = Harness(-60, stop_after=500)
+
+    result = harness.run()
+
+    assert result.outcome is None and result.stopped is True
+    assert harness.now - sec(-60) < timedelta(hours=1)
 
 
 def test_the_window_closing_ends_the_watch_as_window_closed(live):
@@ -807,6 +829,35 @@ def test_default_witnesses_with_no_frame_feed_gives_none_and_says_so(caplog):
 
     assert built.factories == {} and built.feed is None
     assert "no frame feed" in caplog.text
+
+
+def test_the_text_witness_charges_the_spend_meter_and_the_cost_reaches_the_row(live):
+    from launch_liftoff.testing import RecordedVision
+
+    frames = [stub_frame(sec(s)) for s in range(-70, -60)]
+    vision = RecordedVision([("{}", 100_000, 0)])  # one read, $0.01 at the haiku price
+    texts = []
+    live(GRACE=timedelta(seconds=5))
+    harness = Harness(
+        -60, spec_over=lambda spec, now: replace(spec, window_end=NET - timedelta(seconds=50))
+    )
+
+    def build(ctx):
+        stream = FileFrameSource(frames, ctx.clock).open(REF)
+        deps = replace(ctx.deps, vision=vision)
+        built = default_witnesses(replace(ctx, stream=stream, deps=deps))
+        text = built.factories["text"]()
+        text.run = lambda emit, stop: stop.wait(5.0)  # the test reads by hand, on the loop thread
+        texts.append(text)
+        return Witnesses({"text": lambda: text}, built.feed)
+
+    harness.witnesses = build
+    harness.on_sleep = lambda h: texts[0].read_once(lambda pulse: None)
+
+    result = harness.run()
+
+    assert result.outcome == "window_closed"  # the watch ended, and the row has the cost
+    assert harness.row().cost_usd == Decimal("0.01")
 
 
 # --- Decider(start_mode=...) -------------------------------------------------------------------

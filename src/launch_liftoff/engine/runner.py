@@ -244,7 +244,11 @@ def default_witnesses(ctx: WitnessContext) -> Witnesses:
             feed, ctx.deps.vision, ctx.params, on_reply=_charge(ctx.meter), now=ctx.clock
         )
         factories[text_witness.NAME] = text_witness.text_witness_factory(
-            feed, ctx.deps.vision, ctx.params.text_read_every_s, clock=ctx.clock
+            feed,
+            ctx.deps.vision,
+            ctx.params.text_read_every_s,
+            clock=ctx.clock,
+            on_reply=_charge(ctx.meter),
         )
     speech = _speech_witness(ctx)
     if speech is not None:

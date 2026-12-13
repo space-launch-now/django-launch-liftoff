@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -23,7 +23,7 @@ from launch_liftoff import conf
 from launch_liftoff.engine.actions import Call
 from launch_liftoff.engine.hook import MODES
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSwitch
-from launch_liftoff.notify import _claim_and_send, _event_notification, finish_and_notify
+from launch_liftoff.notify import _notify_event, finish_and_notify
 from launch_liftoff.services import (
     LEASED,
     _acquire,
@@ -220,15 +220,7 @@ class WatchRow:
             detection=row, kind=LiftoffEvent.Kind.HOLD, first_seen_at=call.at
         )
         signals = (FROM_THE_RECORD,) if call.from_record else tuple(call.signals)
-        return _claim_and_send(
-            LiftoffEvent,
-            event.pk,
-            lambda e: replace(
-                _event_notification(LiftoffEvent.objects.select_related("detection").get(pk=e.pk)),
-                signals=signals,
-            ),
-            self._deps,
-        )
+        return _notify_event(event.pk, self._deps, signals=signals, detection=row)
 
     def close_holds(self, now: datetime) -> None:
         """The watch left ``HOLD``: every open hold of this row is resolved."""
