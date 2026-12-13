@@ -160,14 +160,10 @@ def time_rule(window: tuple[Event, ...], mode: ModeState, params: EngineParams) 
     net = latest_net(window)
     if now is None or net is None:
         return []
-    to_net = net - now
-    # The upper limit is the exit of COUNTDOWN (unit U15: ``now - net >= climb_after_s``, D17).
-    # Without it the two trees would move the mode back and forth inside one event.
-    if (
-        -timedelta(seconds=params.climb_after_s)
-        < to_net
-        <= timedelta(seconds=params.countdown_opens_s)
-    ):
+    # Past the climb span is the exit of COUNTDOWN (U15, D17); see ``_past_climb_span``.
+    if _past_climb_span(window, params):
+        return []
+    if net - now <= timedelta(seconds=params.countdown_opens_s):
         return [EnterMode(COUNTDOWN)]
     return []
 
