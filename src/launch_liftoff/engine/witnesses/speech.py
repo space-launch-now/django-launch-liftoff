@@ -52,8 +52,8 @@ COUNT_MAX_START = 10  # D19: from ten or less
 COUNT_GAP_S = 4.0  # D19: each number within 4 s of the one before
 # Guess G5 of the build plan: at most one model read each 10 s.
 READ_GAP_S = 10.0
-# Guess G8: ask for the newest 30 s of audio each 5 s (the transcriber cuts its own windows).
-CLIP_S = 30.0
+# The length of one clip is ``EngineParams.speech_chunk_s`` (5 s); the transcriber cuts its own
+# windows.
 LISTEN_EVERY_S = 5.0
 # A word whose end is not this much later than the newest stored end is a repeat from an
 # overlapping clip.
@@ -175,7 +175,7 @@ class SpeechWitness(Witness):
         now: Callable[[], datetime] | None = None,
         spawn: Callable[[Callable[[], None]], object] = _spawn,
         read_gap_s: float = READ_GAP_S,
-        clip_s: float = CLIP_S,
+        clip_s: float | None = None,
         listen_every_s: float = LISTEN_EVERY_S,
     ) -> None:
         params = params or EngineParams()
@@ -184,7 +184,7 @@ class SpeechWitness(Witness):
         self._now = now or (lambda: datetime.now(UTC))
         self._spawn = spawn
         self._read_gap = timedelta(seconds=read_gap_s)
-        self._clip_s = clip_s
+        self._clip_s = params.speech_chunk_s if clip_s is None else clip_s
         self._listen_every_s = listen_every_s
         self._keep = timedelta(seconds=params.speech_window_s)
         self._reader = SpeechReader(vision, window_s=params.speech_window_s)

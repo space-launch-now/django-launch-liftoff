@@ -782,9 +782,17 @@ def test_default_witnesses_builds_the_look_over_a_file_feed():
 
     built = default_witnesses(ctx)
 
-    # The look, the slow look, the clock, the text witness and the two wires (the ``wires`` extra
-    # is in the dev group); no speech (no transcriber).
-    assert set(built.factories) == {"look", "look_slow", "clock", "text", "light", "motion"}
+    # The live check, the look, the slow look, the clock, the text witness and the two wires (the
+    # ``wires`` extra is in the dev group); no speech (no transcriber).
+    assert set(built.factories) == {
+        "stream_live",
+        "look",
+        "look_slow",
+        "clock",
+        "text",
+        "light",
+        "motion",
+    }
     assert built.feed is not None
     assert built.factories["look"]().name == "look"
     assert built.factories["look_slow"]()._slow is True
@@ -846,7 +854,8 @@ def test_default_witnesses_adds_speech_when_the_host_has_a_transcriber():
 
     built = default_witnesses(ctx)
 
-    assert set(built.factories) == {"speech"}  # FakeStream has audio but no frame feed
+    # FakeStream has audio but no frame feed; the live check needs neither.
+    assert set(built.factories) == {"stream_live", "speech"}
     assert built.factories["speech"]().name == "speech"
 
 
@@ -882,7 +891,7 @@ def test_default_witnesses_with_no_frame_feed_gives_none_and_says_so(caplog):
     with caplog.at_level(logging.WARNING):
         built = default_witnesses(ctx)
 
-    assert built.factories == {} and built.feed is None
+    assert set(built.factories) == {"stream_live"} and built.feed is None
     assert "no frame feed" in caplog.text
 
 
