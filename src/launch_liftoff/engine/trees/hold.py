@@ -41,6 +41,17 @@ from launch_liftoff.engine.modes import COUNTDOWN, HOLD, SCRUBBED
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event
 from launch_liftoff.engine.table import TreeRegistry
+from launch_liftoff.engine.trees.signals import (
+    CLOCK_STOPPED_KIND,
+    CLOCK_WITNESS,
+    RECORD_WITNESS,
+    SIGNAL_SPEECH,
+    SIGNAL_TEXT,
+    SPEECH_READ_KIND,
+    SPEECH_WITNESS,
+    TEXT_KIND,
+    TEXT_WITNESS,
+)
 
 __all__ = [
     "CALL_SCRUB",
@@ -62,8 +73,6 @@ CALL_SCRUB = "scrub"
 END_NET_MOVED = "net_moved"
 LEVEL_MEDIUM = "medium"
 LEVEL_HIGH = "high"
-SIGNAL_SPEECH = "speech"
-SIGNAL_TEXT = "text"
 
 # "In the same minute" (D18): a scrub card this close to the called-off words, before or after,
 # lifts the level. A guess: the design gives the word "minute" and no number. The decider keeps
@@ -71,18 +80,12 @@ SIGNAL_TEXT = "text"
 # gone from the window.
 SCRUB_CARD_WINDOW_S = 60.0
 
-# Witness names, kinds and value keys (the witnesses are other units; tests compare the names).
-CLOCK_WITNESS = "clock"
+# Witness names and kinds that U17 (signals.py) already holds are imported; the rest are new here.
+# The witnesses are other units; tests compare the names with them.
 CLOCK_MOVING_KIND = "moving"
-CLOCK_STOPPED_KIND = "stopped"
-SPEECH_WITNESS = "speech"
-SPEECH_READ_KIND = "read"
 SPEECH_RESUMED_KEY = "resumed"
 SPEECH_CALLED_OFF_KEY = "called_off"
-TEXT_WITNESS = "text"
-TEXT_KIND = "text"
 TEXT_SCRUB_CARD_KEY = "scrub_card"
-RECORD_WITNESS = "record"
 RECORD_NET_KIND = "record.net"
 
 # Pulse kinds the runner must pass to ``Decider(keep_latest=...)``: the newest ``stopped`` stays
