@@ -53,7 +53,9 @@ class WitnessGroup:
     ``stop`` and ``stop_all`` set the stop flags first and then join every thread against one
     shared deadline of ``join_timeout`` seconds. They return the names that did not end in time
     (those threads are daemons and cannot block the end of the process; a later ``stop`` joins
-    them again). A name with no factory in the registry is skipped and noted in ``skipped``.
+    them again).
+    All methods are safe to call from any thread. A name with no factory in the registry is
+    skipped and noted in ``skipped``.
     """
 
     def __init__(
@@ -67,7 +69,7 @@ class WitnessGroup:
         self._registry = registry
         self._join_timeout = join_timeout
         self._now = now or (lambda: datetime.now(UTC))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._running: dict[str, _Running] = {}
         self._skipped: list[str] = []
 
@@ -90,29 +92,34 @@ class WitnessGroup:
         """
         started = []
         for name in _as_names(names):
+            # One lock section for the check, the factory, and the registration, so two callers
+            # cannot both start one name, and a stop never sees a thread that has not started.
             with self._lock:
-                current = self._running.get(name)
-                if current is not None and current.thread.is_alive():
-                    continue
-            factory = self._registry.get(name)
-            if factory is None:
-                self._note_skipped(name)
-                continue
-            try:
-                witness = factory()
-            except Exception as exc:
-                self._error_pulse(name, exc)
-                continue
-            stop = threading.Event()
-            thread = threading.Thread(
-                target=self._run, args=(name, witness, stop), name=f"liftoff-witness-{name}"
-            )
-            thread.daemon = True
-            with self._lock:
-                self._running[name] = _Running(thread, stop)
-            thread.start()
-            started.append(name)
+                if self._start_one(name):
+                    started.append(name)
         return started
+
+    def _start_one(self, name: str) -> bool:
+        current = self._running.get(name)
+        if current is not None and current.thread.is_alive():
+            return False
+        factory = self._registry.get(name)
+        if factory is None:
+            self._note_skipped(name)
+            return False
+        try:
+            witness = factory()
+        except Exception as exc:
+            self._error_pulse(name, exc)
+            return False
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=self._run, args=(name, witness, stop), name=f"liftoff-witness-{name}"
+        )
+        thread.daemon = True
+        thread.start()
+        self._running[name] = _Running(thread, stop)
+        return True
 
     def stop(self, names: str | Iterable[str]) -> list[str]:
         """Stop each named witness. Return the names still alive after the time limit."""
