@@ -141,7 +141,7 @@ def test_recorded_vision_can_raise_a_scripted_error():
 
 
 def test_reply_helpers_round_trip_through_parse():
-    from launch_liftoff.parse import parse_scrub_call, parse_tiles
+    from launch_liftoff.parse import parse_speech_call, parse_tiles
 
     readings = [tile(0, "pad", "T-00:00:10"), tile(5, "rising", "T+00:00:01", card=True)]
     parsed = parse_tiles(tiles_reply(readings), [r.taken_at for r in readings])
@@ -149,7 +149,7 @@ def test_reply_helpers_round_trip_through_parse():
         ("pad", -10, False),
         ("rising", 1, True),
     ]
-    assert parse_scrub_call(scrub_reply(True, "scrub")).called_off
+    assert parse_speech_call(scrub_reply(True, "scrub")).called_off
 
 
 def test_fake_stream_scripts_frames_checks_and_audio():
