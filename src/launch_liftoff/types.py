@@ -143,6 +143,7 @@ class LaunchSpec:
     open: bool  # False once the host says the launch is over
     streams: Sequence[StreamRef] = ()  # the host picks; the module never searches
     enabled: bool = True  # a host's own off switch for this launch
+    status: str | None = None  # the host's Launch Library status; see engine.params
 
 
 # --- Stream and model data ---------------------------------------------------------------
