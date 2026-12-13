@@ -137,33 +137,39 @@ class TruthTracker:
     def _write_status(self, previous: LaunchSpec, spec: LaunchSpec, seen_at: datetime):
         name = _status_name(spec.status)
         return self._write(
-            {
-                "kind": LiftoffTruth.Kind.STATUS,
-                "status_id": STATUS_IDS.get(name or ""),
-                "ll_updated_at": spec.ll_updated_at,
-            },
-            {
+            previous,
+            spec,
+            seen_at,
+            identity={"kind": LiftoffTruth.Kind.STATUS, "status_id": STATUS_IDS.get(name or "")},
+            extra={
                 "status_name": (name or "")[:_NAME_MAX],
                 "prev_status_id": STATUS_IDS.get(_status_name(previous.status) or ""),
             },
-            previous,
-            seen_at,
-            spec,
         )
 
     def _write_net(self, previous: LaunchSpec, spec: LaunchSpec, seen_at: datetime):
         return self._write(
-            {"kind": LiftoffTruth.Kind.NET, "net": spec.net, "ll_updated_at": spec.ll_updated_at},
-            {"prev_net": previous.net},
             previous,
-            seen_at,
             spec,
+            seen_at,
+            identity={"kind": LiftoffTruth.Kind.NET, "net": spec.net},
+            extra={"prev_net": previous.net},
         )
 
-    def _write(self, identity, extra, previous, seen_at, spec) -> LiftoffTruth:
-        """Find or make the row. ``identity`` is what the unique constraint keys on."""
+    def _write(
+        self,
+        previous: LaunchSpec,
+        spec: LaunchSpec,
+        seen_at: datetime,
+        *,
+        identity: dict,
+        extra: dict,
+    ) -> LiftoffTruth:
+        """Find or make the row. ``identity`` is the unique constraint's key (with the launch
+        and the edit time added here); ``extra`` holds the fields the kind adds."""
         row, _ = LiftoffTruth.objects.get_or_create(
             launch_key=spec.key,
+            ll_updated_at=spec.ll_updated_at,
             **identity,
             defaults={
                 **extra,
@@ -183,7 +189,7 @@ class TruthTracker:
         A reader or a write that raises gives one ``truth_error`` note and no rows; the tracker
         goes on. A reader that gives ``None`` is not an error. A naive ``now`` still raises.
         """
-        _require_aware(now, "now")
+        _require_aware(now, "now")  # outside the try: a naive clock is a bug, not a read error
         try:
             spec = reader()
             return [] if spec is None else self.observe(spec, now)
