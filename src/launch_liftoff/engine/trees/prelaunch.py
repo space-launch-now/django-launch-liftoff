@@ -3,6 +3,9 @@
 ``PRE_LAUNCH`` is the mode a watch starts in. This tree opens ``COUNTDOWN`` when the tick time is
 within ``countdown_opens_s`` (30 s, D13) of the NET in the newest record pulse (P13). The stream
 runs behind real time, so this opens early in stream terms and never late (design, section 7.2).
+It opens only while ``now - net < climb_after_s`` (120 s): from that time on the ``COUNTDOWN``
+tree exits to ``PRE_LAUNCH`` (D17, P17), and a tree that reopened it would loop with that one.
+The window is ``-climb_after_s < net - now <= countdown_opens_s``.
 
 No liftoff call is possible here (P34): the tree never returns a ``Call``, whatever the window
 holds. The heard-countdown exit is U21, the hold exits are U17 and a NET move is U27.
@@ -77,12 +80,20 @@ def latest_net(window: Sequence[Event]) -> datetime | None:
 
 
 def time_rule(window: tuple[Event, ...], mode: ModeState, params: EngineParams) -> list[Action]:
-    """``EnterMode(COUNTDOWN)`` when the tick time is within ``countdown_opens_s`` of the NET."""
+    """``EnterMode(COUNTDOWN)`` when the tick is within ``countdown_opens_s`` of the NET and less
+    than ``climb_after_s`` past it."""
     now = now_of(window)
     net = latest_net(window)
     if now is None or net is None:
         return []
-    if net - now <= timedelta(seconds=params.countdown_opens_s):
+    to_net = net - now
+    # The upper limit is the exit of COUNTDOWN (unit U15: ``now - net >= climb_after_s``, D17).
+    # Without it the two trees would move the mode back and forth inside one event.
+    if (
+        -timedelta(seconds=params.climb_after_s)
+        < to_net
+        <= timedelta(seconds=params.countdown_opens_s)
+    ):
         return [EnterMode(COUNTDOWN)]
     return []
 

@@ -101,9 +101,35 @@ def test_later_ticks_open_nothing_more():
     assert actions == [EnterMode(COUNTDOWN)]
 
 
-def test_a_tick_after_the_net_still_opens_never_late():
-    decider = make_decider()
-    assert run(decider, [baseline(0), tick(5)]) == [EnterMode(COUNTDOWN)]
+def test_a_tick_after_the_net_opens_until_climb_after_s():
+    assert run(make_decider(), [baseline(0), tick(5)]) == [EnterMode(COUNTDOWN)]
+    assert run(make_decider(), [baseline(0), tick(119)]) == [EnterMode(COUNTDOWN)]
+    late = make_decider()
+    assert run(late, [baseline(0), tick(120)]) == []
+    assert late.mode == PRE_LAUNCH
+
+
+def countdown_exit(window, mode, params):
+    """Stand-in for the U15 exit: back to PRE_LAUNCH when now - net >= climb_after_s."""
+    now, net = now_of(window), latest_net(window)
+    if now is not None and net is not None and (now - net).total_seconds() >= params.climb_after_s:
+        return [EnterMode(PRE_LAUNCH)]
+    return []
+
+
+def test_the_two_trees_do_not_loop_and_a_later_net_opens_again():
+    registry = TreeRegistry()
+    register(registry)
+    registry.register("countdown", countdown_exit)
+    registry.register("hold", idle)
+    decider = Decider(ModeTable(DEFAULT_ROWS, registry), registry, PARAMS, keep_latest=KEEP_LATEST)
+    actions = run(decider, [baseline(0), *ticks(-31, 180)])
+    assert actions == [EnterMode(COUNTDOWN), EnterMode(PRE_LAUNCH)]
+    assert decider.mode == PRE_LAUNCH
+    assert run(decider, [net_move(0, 400, 181), tick(182)]) == []
+    assert run(decider, ticks(183, 369)) == []
+    assert run(decider, [tick(370)]) == [EnterMode(COUNTDOWN)]
+    assert decider.mode == COUNTDOWN
 
 
 def test_the_opening_is_a_number_of_the_params():
