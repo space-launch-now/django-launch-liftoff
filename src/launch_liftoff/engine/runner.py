@@ -1,0 +1,798 @@
+"""The watch runner of the modes engine (build plan U18).
+
+``run_modes_watch`` joins the parts that earlier units built into one watch for one launch:
+
+* the row, the lease, the stream search and the notice (``persist.WatchRow``);
+* the witnesses of the current mode, each on a thread of its own (``witness.WitnessGroup``);
+* the record sampler and the ticker (U8), run by the loop thread;
+* the intake, the decider and the decision trees (U6, U10, U16, U17, U19 and the ``COUNTDOWN``
+  tree);
+* the event file (U30), when the host gives a path.
+
+Each second the loop thread reads ``spec_for()``, puts the record pulses and the tick in the
+intake, takes every queued event, writes it to the event file, feeds it to the decider and acts
+on each action. The loop thread is the only thread that touches the database. Every way out of
+the loop (a result, a stop, an exception) stops all witnesses and closes the event writer.
+
+What a call does here (unit U20). ``liftoff`` ends the row with outcome ``liftoff`` and sends the
+one notice, with the frame time of the call as the liftoff time. ``scrub`` does the same with
+outcome ``scrub`` and the level of the call. ``hold`` writes one event row and sends one hold
+notice (a second hold is a second row); leaving ``HOLD`` resolves the open holds. The watch
+goes on after a hold. ``climb_out_of_span`` is logged and never a notice. A mode change starts
+and stops witnesses.
+``EndWatch`` ends the row with an outcome the module already has (see ``outcome_for_end``).
+
+The stream is searched for only while none is bound (see ``_ensure_stream``): the 30 s probe of
+the live check must never stop the loop in the countdown.
+
+The host turns the engine on with ``register_modes_engine()`` and ``watch_launch(...,
+engine="modes")``.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+from launch_liftoff import conf
+from launch_liftoff.engine import hook
+from launch_liftoff.engine.actions import Call, EndWatch, EnterMode
+from launch_liftoff.engine.decider import Decider, TreeError
+from launch_liftoff.engine.eventlog import EngineParts, EventLogError, EventWriter, read_events
+from launch_liftoff.engine.feeds import FrameFeedLike
+from launch_liftoff.engine.intake import Intake
+from launch_liftoff.engine.modes import DEFAULT_ROWS, HOLD, ModeError
+from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.persist import WatchRow
+from launch_liftoff.engine.pulses import Event, Pulse, Sequencer
+from launch_liftoff.engine.registry import WitnessFactory, WitnessRegistry
+from launch_liftoff.engine.spend import SpendMeter
+from launch_liftoff.engine.statuses import IN_FLIGHT
+from launch_liftoff.engine.table import ModeTable, TreeRegistry
+from launch_liftoff.engine.trees import countdown, hold, prelaunch, signals
+from launch_liftoff.engine.witness import ERROR_KIND, WitnessGroup
+from launch_liftoff.engine.witnesses import clock as clock_witness
+from launch_liftoff.engine.witnesses import text as text_witness
+from launch_liftoff.engine.witnesses.look import LOOK_ERROR, LOOK_KIND, LookWitness
+from launch_liftoff.engine.witnesses.record import RecordSampler
+from launch_liftoff.engine.witnesses.speech import SPEECH, speech_factory
+from launch_liftoff.engine.witnesses.tick import Ticker
+from launch_liftoff.errors import BudgetExceeded
+from launch_liftoff.timeutil import iso, parse_iso, to_utc
+from launch_liftoff.types import Deps, LaunchSpec, LiveStream, WatchResult
+
+__all__ = [
+    "CHECKPOINT_EVERY_S",
+    "LOOP_STEP_S",
+    "TREE_ERRORS_MAX",
+    "WitnessContext",
+    "Witnesses",
+    "default_witnesses",
+    "engine_parts",
+    "make_runner",
+    "outcome_for_end",
+    "register_modes_engine",
+    "run_modes_watch",
+]
+
+logger = logging.getLogger(__name__)
+
+LOOP_STEP_S = 1.0  # the loop wakes once each second (the tick, the record, the queue)
+CHECKPOINT_EVERY_S = 15.0  # how often the engine state, the cost and the lease are saved
+# Guess: a tree that breaks its contract on this many events in a row ends the watch. One bad
+# event stays in the 30 s window, so every feed in that time can raise again (about two events a
+# second): the limit must be above that, or a single bad event would end a good watch.
+TREE_ERRORS_MAX = 100
+TREE_ERROR_OUTCOME = "vision_failed"  # the one existing outcome that says "the detector failed"
+
+CALL_LIFTOFF = countdown.CALL_LIFTOFF
+CALL_SCRUB = hold.CALL_SCRUB
+CALL_HOLD = signals.CALL_HOLD
+_FINAL_CALLS = (CALL_LIFTOFF, CALL_SCRUB)  # the calls that end the row and send its notice
+IN_FLIGHT_LIMIT_DETAIL = "no liftoff call within the limit after In Flight"
+_END_OUTCOMES = {
+    "net_moved": "net_moved",
+    "stream_ended": "stream_ended",
+    "timeout": "timeout",
+    "host_closed": "host_closed",
+    "window_closed": "window_closed",
+}
+
+
+# U28 (guess G21): a status exit ends the row as ``host_closed`` and the limit after In Flight
+# ends it as ``timeout``; no new outcome value.
+STATUS_EXIT_OUTCOME = "host_closed"
+IN_FLIGHT_LIMIT_OUTCOME = "timeout"
+END_LIFTOFF = "liftoff"
+END_IN_FLIGHT_LIMIT = "in_flight_limit"
+
+
+def outcome_for_end(reason: str) -> str:
+    """The row outcome for the reason of an ``EndWatch``. Only outcomes the module has.
+
+    A status exit (``status_exit:<status>``) gives ``host_closed``. A reason that this table does
+    not know ends as ``window_closed`` (a retryable no-result)."""
+    if signals.status_of_reason(reason) is not None:
+        return STATUS_EXIT_OUTCOME
+    return _END_OUTCOMES.get(reason, "window_closed")
+
+
+# --- The trees and the table ----------------------------------------------------------------
+
+
+def _hold_rule(window, mode, params):  # noqa: ANN001, ARG001  the shape of a tree
+    return signals.hold_exit(window, mode)
+
+
+def _hold_tree_with_status_exit(trees: TreeRegistry) -> None:
+    """Register the ``HOLD`` tree behind the status exit, without editing ``trees/hold.py``.
+
+    ``hold.register`` fills a scratch registry; its tree is read back and joined."""
+    scratch = TreeRegistry()
+    hold.register(scratch)
+    trees.register(
+        hold.TREE_NAME, prelaunch.compose(signals.status_exit, scratch.get(hold.TREE_NAME))
+    )
+
+
+def engine_parts(params: EngineParams | None = None) -> EngineParts:
+    """The real mode table, the three trees joined, and the kinds the decider must keep.
+
+    ``PRE_LAUNCH``, ``COUNTDOWN`` and ``HOLD`` try the status exit first (U28, D33): a record
+    that says Success, Failure, Partial Failure, TBD or TBC ends the watch before any hold call or
+    liftoff in the same run (a hold call for a launch the record has closed is of no use). A Hold
+    status is no end status, so it still reaches the hold exit. ``PRE_LAUNCH`` and ``COUNTDOWN``
+    then try the hold exit (a hold wins over the time rule and over a liftoff in the same run).
+    The live runner and ``liftoff_replay_events`` both build their decider from this one
+    function, so a replay gives the live calls.
+    """
+    params = params or EngineParams()
+    trees = TreeRegistry()
+    prelaunch.register(trees, rules=[signals.status_exit, _hold_rule])
+    trees.register(
+        countdown.TREE_NAME,
+        prelaunch.compose(signals.status_exit, _hold_rule, countdown.countdown_tree),
+    )
+    _hold_tree_with_status_exit(trees)
+    keep_latest = tuple(
+        dict.fromkeys((*prelaunch.KEEP_LATEST, *countdown.KEEP_LATEST_KINDS, *hold.KEEP_LATEST))
+    )
+    return EngineParts(ModeTable(DEFAULT_ROWS, trees), trees, params, keep_latest)
+
+
+# --- The witnesses ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WitnessContext:
+    """What a witness builder gets for one stream."""
+
+    stream: LiveStream
+    deps: Deps
+    params: EngineParams
+    meter: SpendMeter
+    clock: Callable[[], datetime]
+
+
+@dataclass(frozen=True)
+class Witnesses:
+    """Factories by witness name, and the frame feed behind them (None when there is none; the
+    runner reads its ``ended`` flag)."""
+
+    factories: Mapping[str, WitnessFactory]
+    feed: FrameFeedLike | None = None
+
+
+WitnessBuilder = Callable[[WitnessContext], Witnesses]
+
+
+def _charge(meter: SpendMeter) -> Callable[[Any], None]:
+    """A reply hook that adds the cost of one model reply to the shared meter."""
+
+    def charge(reply: Any) -> None:
+        meter.begin()
+        meter.end(reply)
+
+    return charge
+
+
+def _speech_witness(ctx: WitnessContext) -> WitnessFactory | None:
+    """The speech factory, or None (with one warning) when the stream has no audio path or the
+    host has no transcriber (the ``whisper`` extra is optional)."""
+    audio = getattr(ctx.stream, "audio", None)
+    if audio is None:
+        logger.warning("the stream has no audio; the speech witness does not run")
+        return None
+    if ctx.deps.transcriber is None:
+        logger.warning("the host has no transcriber; the speech witness does not run")
+        return None
+    return speech_factory(
+        audio, ctx.deps.transcriber, ctx.deps.vision, params=ctx.params, now=ctx.clock
+    )
+
+
+def default_witnesses(ctx: WitnessContext) -> Witnesses:
+    """The witnesses of the real engine, built for one stream.
+
+    The look, the slow look of ``HOLD``, the clock and the text witness need a frame feed; the
+    speech witness needs an audio path and a transcriber. A witness the stream or the host
+    cannot give is skipped with one warning, and the watch goes on. The table also names
+    ``stream_live``, ``light`` and ``motion``; they have no factory yet, so the group skips
+    them (the wire units add them).
+    """
+    factories: dict[str, WitnessFactory] = {}
+    feed = None
+    open_feed = getattr(ctx.stream, "open_feed", None)
+    if open_feed is None:
+        logger.warning(
+            "the stream has no frame feed; the look, clock and text witnesses do not run"
+        )
+    else:
+        feed = open_feed()
+        look = partial(LookWitness, feed, ctx.deps.vision, ctx.meter, ctx.params, now=ctx.clock)
+        factories["look"] = look
+        factories["look_slow"] = partial(look, slow=True)
+        factories[clock_witness.NAME] = clock_witness.clock_factory(
+            feed, ctx.deps.vision, ctx.params, on_reply=_charge(ctx.meter), now=ctx.clock
+        )
+        factories[text_witness.NAME] = text_witness.text_witness_factory(
+            feed,
+            ctx.deps.vision,
+            ctx.params.text_read_every_s,
+            clock=ctx.clock,
+            on_reply=_charge(ctx.meter),
+        )
+    speech = _speech_witness(ctx)
+    if speech is not None:
+        factories[SPEECH] = speech
+    return Witnesses(factories, feed)
+
+
+def event_file(
+    event_dir: str | Path | None, event_path: str | Path | None, key: str, attempt: int
+) -> Path | None:
+    """The event file of one attempt: ``<event_dir>/<safe key>-a<attempt>.jsonl``.
+
+    The safe key keeps ``[A-Za-z0-9._-]`` and turns every other character into ``_``, so a key
+    never leaves the directory. ``event_dir`` wins over ``event_path`` (a file, for tests). None
+    when the host gave neither.
+    """
+    if event_dir is not None:
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", key) or "launch"
+        directory = Path(event_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / f"{safe}-a{attempt}.jsonl"
+    return Path(event_path) if event_path is not None else None
+
+
+# --- The restart helpers ---------------------------------------------------------------------
+
+
+def _sequencer_after(last: int) -> Sequencer:
+    """A sequencer whose next number is ``last + 1``: the reader refuses a repeated ``seq``."""
+    sequencer = Sequencer()
+    for _ in range(max(0, last)):
+        sequencer.next()
+    return sequencer
+
+
+def _last_seq_in(path: Path) -> int:
+    if not path.exists():
+        return 0
+    try:
+        events = read_events(path, lenient=True).events
+    except EventLogError:
+        return 0
+    return events[-1].seq if events else 0
+
+
+@dataclass(frozen=True)
+class _Ending:
+    outcome: str
+    detail: str
+    call: Call | None = None
+
+
+@dataclass(frozen=True)
+class _Limits:
+    max_watch: timedelta
+    max_cost: Decimal
+    long_delay: timedelta
+    grace: timedelta
+    vision_errors_max: int
+
+
+def _read_limits() -> _Limits:
+    return _Limits(
+        max_watch=timedelta(hours=float(conf.get("MAX_WATCH_H"))),
+        max_cost=Decimal(str(conf.get("MAX_COST_USD"))),
+        long_delay=conf.get("LONG_DELAY"),
+        grace=conf.get("GRACE"),
+        vision_errors_max=int(conf.get("VISION_ERRORS_MAX")),
+    )
+
+
+# --- The watch -------------------------------------------------------------------------------
+
+
+class _Watch:
+    """The state of one run. Every method runs on the loop thread."""
+
+    def __init__(
+        self,
+        spec_for: Callable[[], LaunchSpec | None],
+        deps: Deps,
+        row: WatchRow,
+        *,
+        clock: Callable[[], datetime],
+        sleep: Callable[[float], None],
+        stop: Any,
+        params: EngineParams,
+        parts: EngineParts,
+        build_witnesses: WitnessBuilder,
+        event_path: Path | None,
+    ) -> None:
+        self._spec_for = spec_for
+        self._deps = deps
+        self._row = row
+        self._clock = clock
+        self._sleep = sleep
+        self._stop = stop
+        self._params = params
+        self._build_witnesses = build_witnesses
+        self._limits = _read_limits()
+        self._meter = SpendMeter(
+            conf.get("PRICES"), conf.get("MAX_COST_USD"), initial=row.base_cost
+        )
+        saved = row.saved_engine if row.saved_engine.get("name") == hook.MODES else {}
+        saved_seq = saved.get("seq") if isinstance(saved.get("seq"), int) else 0
+        self._table = parts.table
+        self._decider = self._make_decider(parts, saved.get("mode"))
+        path = event_path
+        self._intake = Intake(_sequencer_after(max(saved_seq, _last_seq_in(path) if path else 0)))
+        self._writer = EventWriter(path).start() if path is not None else None
+        self._registry = WitnessRegistry()
+        self._group = WitnessGroup(self._intake, self._registry, now=clock)
+        self._sampler = RecordSampler()
+        self._ticker = Ticker()
+        self._stream: LiveStream | None = None
+        self._feed: FrameFeedLike | None = None
+        self._next_acquire: datetime | None = None
+        self._next_checkpoint: datetime | None = None
+        self._in_flight_at = self._saved_in_flight(saved)
+        self._look_errors = 0
+        self._tree_errors = 0
+        self._tree_messages: set[str] = set()
+        self._done_logged = False
+        self._is_shut = False
+
+    # -- set up and shut down -------------------------------------------------------------
+
+    @staticmethod
+    def _saved_in_flight(saved: Mapping[str, Any]) -> datetime | None:
+        """The frame time of the In Flight pulse that an earlier run of this watch saw."""
+        raw = saved.get("in_flight_at")
+        try:
+            return to_utc(parse_iso(raw)) if isinstance(raw, str) else None
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _make_decider(parts: EngineParts, saved_mode: object) -> Decider:
+        def build(start: str | None) -> Decider:
+            return Decider(
+                parts.table,
+                parts.trees,
+                parts.params,
+                keep_latest=parts.keep_latest,
+                start_mode=start,
+            )
+
+        if isinstance(saved_mode, str):
+            try:
+                # A restart: the saved mode, an empty window (guess G13: safe, because a liftoff
+                # needs two fresh looks).
+                return build(saved_mode)
+            except ModeError:
+                logger.warning(
+                    "the saved mode %r is not usable; starting in the start mode", saved_mode
+                )
+        return build(None)
+
+    def _shutdown(self) -> None:
+        if self._is_shut:
+            return
+        self._is_shut = True
+        alive = self._group.stop_all()
+        if alive:
+            logger.warning("witnesses still alive after the stop: %s", ", ".join(alive))
+        if self._writer is not None:
+            self._writer.close()
+
+    # -- the loop -------------------------------------------------------------------------
+
+    def run(self) -> WatchResult:
+        steps = 0
+        try:
+            while True:
+                if self._stop is not None and self._stop.is_set():
+                    self._checkpoint(self._clock())
+                    return self._row.result(None, steps, stopped=True)
+                spec = self._spec_for()
+                now = self._clock()
+                steps += 1
+                ending = self._step(spec, now)
+                if ending is not None:
+                    return self._end(ending, steps)
+                self._sleep(LOOP_STEP_S)
+        finally:
+            self._shutdown()
+
+    def _step(self, spec: LaunchSpec | None, now: datetime) -> _Ending | None:
+        if spec is None:
+            return _Ending("host_closed", "the host dropped the launch")
+        if not spec.open:
+            return _Ending("host_closed", "the host closed the launch")
+        ending = self._check_limits(spec, now)
+        if ending is not None:
+            return ending
+        ending = self._ensure_stream(spec, now)
+        if ending is not None:
+            return ending
+        now = max(now, self._clock())  # the live check may have slept
+        self._put_loop_pulses(spec, now)
+        ending = self._decide()
+        if ending is not None:
+            return ending
+        if self._next_checkpoint is None or now >= self._next_checkpoint:
+            if self._row.switched_off(spec):
+                return _Ending("disabled", "switched off")
+            self._checkpoint(now)
+        return None
+
+    def _end(self, ending: _Ending, steps: int) -> WatchResult:
+        now = self._clock()
+        self._shutdown()  # the witnesses stop before the notice goes out
+        self._row.finish(
+            ending.outcome,
+            now,
+            detail=ending.detail,
+            engine=self._engine_state(now, self._end_record(ending, now)),
+            cost=self._meter.cost,
+            call=ending.call,
+        )
+        return self._row.result(ending.outcome, steps)
+
+    # -- limits and the stream --------------------------------------------------------------
+
+    def _check_limits(self, spec: LaunchSpec, now: datetime) -> _Ending | None:
+        lim = self._limits
+        if now - self._row.started_at > lim.max_watch:
+            return _Ending("timeout", "MAX_WATCH_H reached")
+        if self._in_flight_at is not None and (
+            now - self._in_flight_at >= timedelta(seconds=self._params.in_flight_limit_s)
+        ):
+            # D34 (guess G21): no liftoff call this long after In Flight; the record shows "missed".
+            return _Ending(IN_FLIGHT_LIMIT_OUTCOME, IN_FLIGHT_LIMIT_DETAIL)
+        if self._meter.cost >= lim.max_cost:
+            return _Ending("budget", "MAX_COST_USD reached")
+        net0 = self._row.net0
+        if spec.net > net0 and (
+            spec.net - net0 > lim.long_delay or to_utc(spec.net).date() != to_utc(net0).date()
+        ):
+            return _Ending("net_moved", f"NET moved from {iso(net0)}")
+        if now > spec.window_end + lim.grace:
+            return _Ending("window_closed", "the window closed with no result")
+        if self._feed is not None and getattr(self._feed, "ended", False):
+            return _Ending("stream_ended", "the frame feed ended")
+        return None
+
+    def _ensure_stream(self, spec: LaunchSpec, now: datetime) -> _Ending | None:
+        """Search for a stream, and only while none is bound.
+
+        ``row.acquire`` runs the live check, which sleeps ``PROBE_GAP_S`` (30 s) on this thread.
+        Run again near the NET it would stop the tick, the queue and the decider for 30 s, so a
+        bound stream is never searched again here. A dead stream shows as ``feed.ended`` and as
+        look errors; the periodic live check belongs to the ``stream_live`` witness (unit U21,
+        D33), which runs on a thread of its own.
+        """
+        if self._stream is not None:
+            return None
+        if self._next_acquire is not None and now < self._next_acquire:
+            return None
+        found = self._row.acquire(now)
+        if found.stream is None:
+            self._unbind()
+            if found.outcome is not None:
+                return _Ending(found.outcome, found.detail)
+            self._next_acquire = now + timedelta(seconds=max(1.0, found.wait_s))
+            return None
+        self._bind(found.stream)
+        return None
+
+    def _bind(self, stream: LiveStream) -> None:
+        """Use ``stream``: stop the witnesses of the old one, register new factories, start the
+        witnesses of the current mode."""
+        self._group.stop_all()
+        witnesses = self._build_witnesses(
+            WitnessContext(stream, self._deps, self._params, self._meter, self._clock)
+        )
+        for name, factory in witnesses.factories.items():
+            self._registry.register(name, factory, replace=True)
+        self._stream, self._feed = stream, witnesses.feed
+        self._apply_mode()
+
+    def _unbind(self) -> None:
+        if self._stream is not None:
+            self._group.stop_all()
+            self._stream = self._feed = None
+
+    def _apply_mode(self) -> None:
+        """Stop the running witnesses that the mode does not name and start the ones it names."""
+        if self._stream is None:
+            return
+        wanted = self._table.row(self._decider.mode).witnesses
+        stale = [name for name in self._group.running() if name not in wanted]
+        if stale:
+            self._group.stop(stale)
+        self._group.start(wanted)
+
+    # -- pulses and the decider ----------------------------------------------------------------
+
+    def _put_loop_pulses(self, spec: LaunchSpec, now: datetime) -> None:
+        for pulse in self._sampler.sample(spec, now):
+            self._intake.put(pulse)
+            self._note_in_flight(pulse)
+        tick = self._ticker.tick(now)
+        if tick is not None:
+            self._intake.put(tick)
+
+    def _note_in_flight(self, pulse: Pulse) -> None:
+        """Start the limit of D34 at the frame time of the first In Flight pulse."""
+        if self._in_flight_at is None and signals.in_flight_seen(pulse):
+            self._in_flight_at = pulse.frame_at
+
+    def _decide(self) -> _Ending | None:
+        final: Call | None = None  # the liftoff or scrub call that ends the row
+        end: EndWatch | None = None
+        changed = False
+        failure: _Ending | None = None  # a limit or a tree failure; a liftoff call beats it
+        for event in self._intake.drain():
+            if self._writer is not None:
+                self._writer.put(event)
+            if final is not None or failure is not None:
+                continue  # the watch is ending: the event only goes to the file
+            failure = self._account(event)
+            if failure is not None:
+                continue
+            try:
+                actions = self._decider.feed(event)
+            except Exception as exc:
+                failure = self._tree_failed(exc)
+                continue
+            self._tree_errors = 0
+            for action in actions:
+                if isinstance(action, Call):
+                    if action.kind in _FINAL_CALLS and final is None:
+                        final = action
+                    elif action.kind == CALL_HOLD:
+                        self._row.open_hold(action)
+                        logger.info("call hold at %s", iso(action.at))
+                    else:
+                        # climb_out_of_span (a note, never a notice) and a second final call.
+                        logger.info(
+                            "call %s at %s signals=%s",
+                            action.kind,
+                            iso(action.at),
+                            ",".join(action.signals),
+                        )
+                elif isinstance(action, EndWatch):
+                    end = end or action
+                    changed = True
+                elif isinstance(action, EnterMode):
+                    logger.info("mode %s", action.mode)
+                    if action.mode != HOLD:
+                        self._row.close_holds(self._clock())
+                    changed = True
+        if changed:
+            self._apply_mode()
+            self._checkpoint(self._clock())
+        if final is not None:
+            return _Ending(final.kind, ", ".join(final.signals), final)
+        if failure is not None:
+            return failure
+        if end is not None:
+            return _Ending(outcome_for_end(end.reason), end.reason)
+        if self._decider.done and not self._done_logged:
+            self._done_logged = True
+            logger.warning(
+                "the decider reached the final mode %s with no liftoff; the watch idles until "
+                "the window closes",
+                self._decider.mode,
+            )
+        return None
+
+    def _account(self, event: Event) -> _Ending | None:
+        """Count the look errors in a row (VISION_ERRORS_MAX) and read the budget error."""
+        pulse = event.pulse
+        if pulse.kind == LOOK_KIND:
+            self._look_errors = 0
+        elif pulse.kind == LOOK_ERROR:
+            if pulse.value.get("error") == BudgetExceeded.__name__:
+                return _Ending("budget", "MAX_COST_USD reached")
+            self._look_errors += 1
+            if self._look_errors >= self._limits.vision_errors_max:
+                return _Ending("vision_failed", "too many look errors in a row")
+        elif pulse.kind == ERROR_KIND:
+            # Never log the message: it can hold text a model wrote.
+            logger.warning("witness %s failed: %s", pulse.witness, pulse.value.get("error"))
+        return None
+
+    def _tree_failed(self, exc: Exception) -> _Ending | None:
+        """A tree broke its contract (or raised). Log each distinct message once, count, and end
+        the watch after ``TREE_ERRORS_MAX`` in a row."""
+        self._tree_errors += 1
+        # A TreeError message names modes and trees only. Any other exception can carry a pulse
+        # value, so only its class is logged.
+        message = (
+            f"{type(exc).__name__}: {exc}" if isinstance(exc, TreeError) else type(exc).__name__
+        )
+        if message not in self._tree_messages:
+            self._tree_messages.add(message)
+            logger.error("decision tree failed: %s", message)
+        if self._tree_errors >= TREE_ERRORS_MAX:
+            return _Ending(
+                TREE_ERROR_OUTCOME,
+                f"the decision tree failed {TREE_ERRORS_MAX} times in a row",
+            )
+        return None
+
+    # -- saving ----------------------------------------------------------------------------
+
+    def _engine_state(self, now: datetime, end: dict[str, Any] | None = None) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "name": hook.MODES,
+            "mode": self._decider.mode,
+            "seq": self._intake.last_seq,
+            "at": iso(now),
+        }
+        if self._in_flight_at is not None:
+            state["in_flight_at"] = iso(self._in_flight_at)
+        if end is not None:
+            state["end"] = end
+        return state
+
+    def _end_record(self, ending: _Ending, now: datetime) -> dict[str, Any] | None:
+        """The end of a watch for ``progress["extra"]["engine"]["end"]`` (U28, D33, D34).
+
+        ``reason`` is ``liftoff``, ``status_exit`` or ``in_flight_limit``; ``status`` is the
+        status that ended it (None for a liftoff); ``called`` is True when a liftoff was called.
+        After a liftoff that came after In Flight, ``in_flight_gap_s`` is the seconds from the
+        In Flight pulse to the call (the detector was this slow). Other endings write none.
+        """
+        called = ending.call is not None and ending.call.kind == CALL_LIFTOFF
+        status = signals.status_of_reason(ending.detail)
+        if called:
+            reason = END_LIFTOFF
+        elif status is not None:
+            reason = signals.STATUS_EXIT_REASON
+        elif ending.detail == IN_FLIGHT_LIMIT_DETAIL:
+            reason, status = END_IN_FLIGHT_LIMIT, IN_FLIGHT
+        else:
+            return None
+        record: dict[str, Any] = {
+            "reason": reason,
+            "status": status,
+            "at": iso(now),
+            "called": called,
+        }
+        if called and self._in_flight_at is not None and ending.call.at >= self._in_flight_at:
+            record["in_flight_gap_s"] = (ending.call.at - self._in_flight_at).total_seconds()
+        return record
+
+    def _checkpoint(self, now: datetime) -> None:
+        self._row.checkpoint(now, self._engine_state(now), self._meter.cost)
+        self._next_checkpoint = now + timedelta(seconds=CHECKPOINT_EVERY_S)
+
+
+# --- Entry points ----------------------------------------------------------------------------
+
+
+def run_modes_watch(
+    spec_for: Callable[[], LaunchSpec | None],
+    deps: Deps,
+    *,
+    clock: Callable[[], datetime] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    stop: Any = None,
+    params: EngineParams | None = None,
+    parts: EngineParts | None = None,
+    witnesses: WitnessBuilder = default_witnesses,
+    event_dir: str | Path | None = None,
+    event_path: str | Path | None = None,
+) -> WatchResult:
+    """Watch one launch with the modes engine until it ends.
+
+    The first four arguments are the ones ``watch_launch`` hands to a registered engine. ``params``
+    sets the numbers of the design; ``parts`` replaces the table and the trees (tests);
+    ``witnesses`` builds the witness factories for each stream; ``event_dir`` is a folder for
+    the event logs, one file for each launch and attempt (``event_file``); ``event_path`` is one
+    file (tests) and loses to ``event_dir``. With neither, no event log is written.
+
+    Returns a ``WatchResult``. ``stopped`` is True when ``stop`` ended the loop: the row is then
+    still ``watching`` and its lease runs out. A live lease held by another watch ends the call at
+    once with no outcome.
+    """
+    clock = clock or deps.clock
+    params = params or EngineParams()
+    spec = spec_for()
+    if spec is None:
+        return WatchResult(outcome="host_closed", steps=0)
+    row = WatchRow(spec, deps, sleep)
+    try:
+        refused = row.begin(clock())
+        if refused is not None:
+            return row.result(refused.outcome, 0)
+        watch = _Watch(
+            spec_for,
+            deps,
+            row,
+            clock=clock,
+            sleep=sleep,
+            stop=stop,
+            params=params,
+            parts=parts or engine_parts(params),
+            build_witnesses=witnesses,
+            event_path=event_file(event_dir, event_path, spec.key, row.attempt),
+        )
+        return watch.run()
+    finally:
+        row.release()
+
+
+def make_runner(
+    *,
+    params: EngineParams | None = None,
+    witnesses: WitnessBuilder = default_witnesses,
+    event_dir: str | Path | None = None,
+) -> hook.EngineRunner:
+    """A runner for ``hook.register_engine("modes", ...)`` with the options bound.
+
+    ``event_dir`` is the hook for the event files: no setting names one today, so the host that
+    wants them passes a folder here. Each launch and attempt gets its own file in it.
+    """
+
+    def runner(
+        spec_for: Callable[[], LaunchSpec | None],
+        deps: Deps,
+        *,
+        clock: Callable[[], datetime],
+        sleep: Callable[[float], None],
+        stop: Any,
+    ) -> WatchResult:
+        return run_modes_watch(
+            spec_for,
+            deps,
+            clock=clock,
+            sleep=sleep,
+            stop=stop,
+            params=params,
+            witnesses=witnesses,
+            event_dir=event_dir,
+        )
+
+    return runner
+
+
+def register_modes_engine(**options: Any) -> None:
+    """Register the runner under ``"modes"`` (the host calls this once, for example in
+    ``AppConfig.ready``). ``options`` go to ``make_runner``."""
+    hook.register_engine(hook.MODES, make_runner(**options))

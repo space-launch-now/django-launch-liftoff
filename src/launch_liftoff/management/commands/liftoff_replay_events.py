@@ -8,10 +8,9 @@ go to the decider in ``seq`` order, as in the live run, and the decider reads no
 calls are the live calls. Nothing here reads or writes the database.
 
 The mode table and the decision trees come from one function, ``default_engine`` below. It
-returns ``EngineParts``. Until the real trees are registered there (the watch runner, U18), the
-default has none, so it can make no call; ``--engine`` names another function that returns
-``EngineParts``. A pulse value is never printed; ``--detail`` also prints the ``detail`` of each
-call, which a tree writes.
+returns ``EngineParts``: the real mode table and trees of the modes runner, so the calls are the
+live calls. ``--engine`` names another function that returns ``EngineParts``. A pulse value is
+never printed; ``--detail`` also prints the ``detail`` of each call, which a tree writes.
 """
 
 from __future__ import annotations
@@ -24,30 +23,20 @@ from django.core.management.base import BaseCommand, CommandError, CommandParser
 from launch_liftoff.engine.eventlog import (
     EngineParts,
     EventLogError,
-    no_calls,
     read_events,
     replay_calls,
 )
-from launch_liftoff.engine.modes import DEFAULT_ROWS, ModeError
-from launch_liftoff.engine.params import EngineParams
-from launch_liftoff.engine.table import ModeTable, TreeRegistry
+from launch_liftoff.engine.modes import ModeError
 from launch_liftoff.timeutil import iso
 
 __all__ = ["Command", "EngineParts", "default_engine"]
 
 
 def default_engine() -> EngineParts:
-    """The default mode table and tree registry.
+    """The real mode table and decision trees: the ones the modes runner uses live."""
+    from launch_liftoff.engine.runner import engine_parts
 
-    U18 replaces this body: it registers the real trees (``pre_launch``, ``countdown``,
-    ``hold``) and the ``keep_latest`` kinds of the record pulses. Until then each tree here
-    returns nothing, so a replay with the default engine prints no call.
-    """
-    trees = TreeRegistry()
-    for row in DEFAULT_ROWS:
-        if row.tree is not None:
-            trees.register(row.tree, no_calls)
-    return EngineParts(ModeTable(DEFAULT_ROWS, trees), trees, EngineParams())
+    return engine_parts()
 
 
 def _resolve(path: str):
@@ -88,10 +77,6 @@ class Command(BaseCommand):
             decider = parts.decider()
         except ModeError as exc:
             raise CommandError(f"The engine is not usable: {exc}") from exc
-        if not options["engine"]:
-            self.stderr.write(
-                "note: the default engine has no decision trees; no calls can be made"
-            )
 
         count = 0
         try:

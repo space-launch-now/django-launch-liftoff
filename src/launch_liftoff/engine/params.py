@@ -34,6 +34,9 @@ class EngineParams:
     look_every_s: float = 1.0
     look_frames: int = 4
     look_frame_step_s: float = 1.0
+    # D36 (Caleb: one look each 10 s): the look's rate in HOLD, to catch a climb when the count
+    # starts again and nobody says so (P24).
+    hold_look_every_s: float = 10.0
     # D18: the speech read covers the last minute.
     speech_window_s: float = 60.0
     # The next three are guess G5 of the build plan,
@@ -42,6 +45,8 @@ class EngineParams:
     clock_read_every_s: float = 2.0
     text_read_every_s: float = 5.0
     max_looks_in_flight: int = 4
+    # D34: the loop runs on this long after the record turns to In Flight with no liftoff call.
+    in_flight_limit_s: float = 60.0
 
     def __post_init__(self) -> None:
         for f in fields(self):

@@ -143,6 +143,33 @@ def retry_notification(detection_id: int, deps: Deps) -> bool:
     return finish_and_notify(detection_id, deps)
 
 
+HOLD_SIGNALS_KEY = "hold_signals"
+
+
+def _hold_signals(detection: LiftoffDetection, event_pk: int) -> tuple[str, ...]:
+    """The signals stored for one hold: ``progress.extra["hold_signals"][<event pk>]``."""
+    kept = ((detection.progress or {}).get("extra") or {}).get(HOLD_SIGNALS_KEY) or {}
+    return tuple(kept.get(str(event_pk)) or ())
+
+
+def _store_hold_signals(
+    detection: LiftoffDetection, event_pk: int, signals: tuple[str, ...]
+) -> None:
+    """Keep the signals of a hold on the watch row, so a retry sends the same notice.
+
+    ``LiftoffEvent`` has no field for them and takes no new one. The change goes into the
+    row object the caller holds, so a later save of that object keeps it.
+    """
+    progress = dict(detection.progress or {})
+    extra = dict(progress.get("extra") or {})
+    kept = dict(extra.get(HOLD_SIGNALS_KEY) or {})
+    kept[str(event_pk)] = list(signals)
+    extra[HOLD_SIGNALS_KEY] = kept
+    progress["extra"] = extra
+    detection.progress = progress
+    detection.save(update_fields=["progress"])
+
+
 def _event_notification(event: LiftoffEvent) -> Notification:
     detection = event.detection
     svc = _svc_of(detection)
@@ -155,12 +182,28 @@ def _event_notification(event: LiftoffEvent) -> Notification:
         event_seen_at=event.first_seen_at,
         stream_kind=detection.stream_kind,
         lag_note=lag_note(event.first_seen_at),
+        signals=_hold_signals(detection, event.pk),
         detail=event.clock_value,
     )
 
 
-def _notify_event(event_id: int, deps: Deps) -> bool:
-    """Claim and send the hold notification for one episode, on the event row."""
+def _notify_event(
+    event_id: int,
+    deps: Deps,
+    *,
+    signals: tuple[str, ...] | None = None,
+    detection: LiftoffDetection | None = None,
+) -> bool:
+    """Claim and send the hold notification for one episode, on the event row.
+
+    ``signals`` (the engine's hold) are stored first, on ``detection`` when the caller holds
+    that row, so a retry sends them again. The old engine passes none.
+    """
+    if signals is not None:
+        owner = (
+            detection or LiftoffEvent.objects.select_related("detection").get(pk=event_id).detection
+        )
+        _store_hold_signals(owner, event_id, signals)
     return _claim_and_send(
         LiftoffEvent,
         event_id,
@@ -172,6 +215,7 @@ def _notify_event(event_id: int, deps: Deps) -> bool:
 
 
 def retry_event_notification(event_id: int, deps: Deps) -> bool:
+    """A person runs this. Clear the claim and send the hold notice once more, signals kept."""
     LiftoffEvent.objects.filter(pk=event_id).update(
         notify_claimed_at=None, notified_at=None, notify_error=""
     )

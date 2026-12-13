@@ -226,3 +226,35 @@ def test_one_scrub_call_in_speech_with_the_window_ending_is_a_medium_scrub(lifto
     row = LiftoffDetection.objects.get()
     assert row.outcome == "scrub" and row.confidence == "medium"
     assert 'launch team called off: "we are scrubbing today"' in rig.sent[0].signals
+
+
+def test_a_retried_hold_of_the_old_engine_sends_the_notice_as_before(liftoff_settings):
+    from launch_liftoff.services import retry_event_notification
+
+    liftoff_settings(GRACE=timedelta(minutes=2))
+    look = timeline(hold=(-120, None), never_lifts=True)
+    rig = Rig(look, start_s=-150, end_s=1000)
+    rig.watch()
+    event = LiftoffEvent.objects.get()
+
+    assert retry_event_notification(event.pk, rig.deps) is True
+
+    assert rig.kinds.count("hold") == 2
+    assert rig.sent[-1].signals == rig.sent[0].signals == ()
+    assert "hold_signals" not in (LiftoffDetection.objects.get().progress.get("extra") or {})
+
+
+def test_a_hold_notice_sent_with_signals_keeps_them_for_a_retry(liftoff_settings):
+    from launch_liftoff.notify import _notify_event, retry_event_notification
+
+    liftoff_settings(GRACE=timedelta(minutes=2))
+    look = timeline(hold=(-120, None), never_lifts=True)
+    rig = Rig(look, start_s=-150, end_s=1000)
+    rig.watch()
+    event = LiftoffEvent.objects.get()
+    LiftoffEvent.objects.filter(pk=event.pk).update(notify_claimed_at=None, notified_at=None)
+
+    assert _notify_event(event.pk, rig.deps, signals=("clock", "text")) is True
+    assert retry_event_notification(event.pk, rig.deps) is True
+
+    assert [n.signals for n in rig.sent if n.kind == "hold"][-2:] == [("clock", "text")] * 2
