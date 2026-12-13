@@ -22,7 +22,8 @@ sleeps no real time and waits for each look to finish, so a slow backend only ma
 longer. The calls print with their frame time and their seconds from the first frame.
 ``--events-out FILE`` keeps the event log for ``liftoff_replay_events``. The notifier is a stub
 (nothing is sent or posted); ``--notify live`` prints the notice it would send. The modes path
-reads no speech: ``--transcript`` is refused.
+reads no speech: ``--transcript`` is refused. Only the look witnesses run (see
+``REPLAYED_WITNESSES``): the clock, text and speech witnesses poll in real time.
 """
 
 from __future__ import annotations
@@ -71,6 +72,11 @@ from launch_liftoff.types import (
 )
 
 ENGINES = ("rules", "modes")
+# The witnesses a replay runs. The clock, text and speech witnesses poll on a real-time timer
+# (``stop.wait(every_s)``) and call the backend, so a replay faster than real time cannot give
+# them the simulated cadence, and their calls would use up the stub's replies. Until the runner
+# lets a replay drive them, they do not run here.
+REPLAYED_WITNESSES = ("look", "look_slow")
 SETTLE_TIMEOUT_S = 600.0  # real seconds to wait for one look; longer than the claude command's own
 
 
@@ -318,7 +324,11 @@ def _replay_witnesses(settle: _Settle, clock: _SimClock):
 
             return make
 
-        factories = {name: instrumented(f) for name, f in built.factories.items()}
+        factories = {
+            name: instrumented(f)
+            for name, f in built.factories.items()
+            if name in REPLAYED_WITNESSES
+        }
         return Witnesses(factories, feed)
 
     return build
@@ -531,6 +541,9 @@ class Command(BaseCommand):
         }
         self.stdout.write(
             f"engine: modes (notifier: stub, nothing is sent; NOTIFY={options['notify']})"
+        )
+        self.stdout.write(
+            f"witnesses replayed: {', '.join(REPLAYED_WITNESSES)} (not clock, text, speech)"
         )
         with tempfile.TemporaryDirectory(prefix="liftoff-replay-") as scratch:
             events_path = out or Path(scratch) / "events.jsonl"

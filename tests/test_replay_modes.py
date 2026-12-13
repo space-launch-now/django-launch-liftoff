@@ -137,6 +137,7 @@ def test_modes_replay_counts_the_backend_calls_and_never_sleeps_in_real_time(rec
     assert field(text, "calls").startswith("32 ")
     assert field(text, "tokens_in") == "32000"
     assert field(text, "tokens_out") == "3200"
+    assert "witnesses replayed: look, look_slow" in text
 
 
 def test_a_backend_class_is_made_with_no_arguments(recording):

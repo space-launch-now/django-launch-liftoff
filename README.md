@@ -259,6 +259,7 @@ path (outcome, delay, calls, tokens, cost). The calls come from the event log re
 fresh decider, so they are the live calls. `--events-out FILE` keeps that log (a new file or an
 empty one) for `liftoff_replay_events`. `--status` sets the Launch Library status of the record
 (default `Go for Launch`). `--transcript` is refused: the modes engine reads no speech yet.
+Only the look witnesses run in a replay (`look`, and the slow `look_slow` of `HOLD`): the clock, text and speech witnesses wait on a real-time timer and call the backend, so a replay that runs faster than real time cannot drive them. The command prints the list it replays.
 
 ## Engines
 
