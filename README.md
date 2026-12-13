@@ -75,8 +75,17 @@ The model is the `model` argument; `tier`, `max_tokens` and `thinking` are ignor
 no tool and no MCP server, saves no session, runs in an empty folder and gets the same allowlisted
 environment as `ClaudeCliVision` (never an `ANTHROPIC_*` name) plus `DISABLE_AUTOUPDATER=1` and
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. The backend reports 0 tokens. The `claude` command
-must be signed in on the host, with no `ANTHROPIC_API_KEY` in the parent: the parent's key never
-reaches the child.
+must be signed in on the host, or the host must give it a subscription token (below). No
+`ANTHROPIC_API_KEY` in the parent reaches the child.
+
+**The subscription token.** One secret name may reach the child: `CLAUDE_CODE_OAUTH_TOKEN`. When
+the parent process has it set (and not empty), `ClaudeCliPool` and `ClaudeCliVision` pass it to
+their `claude` processes; when it is not set, nothing is passed. A host sets it as an environment
+variable of the server process, from its secret store (for example a Kubernetes secret or a Vault
+value); the backend never reads a secret store and never writes the value to a log, an error or a
+stored field. With no sign-in and no token, the call raises `NotLoggedIn`, and its text names the
+variable. The weekly limit of the plan is shared with the owner's own sessions: a heavy watch can
+use the room the owner needs, and the owner's own use can end a watch with `LimitReached`.
 
 Errors: `LimitReached` (a plan limit: a `rate_limit_event` with status `rejected`, or a result
 that starts "You've hit your") and `NotLoggedIn` (no sign-in) are `VisionError`s that are never

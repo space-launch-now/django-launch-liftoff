@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from launch_liftoff.backends.claude_cli import ENV_ALLOWLIST, ClaudeCliPool
+from launch_liftoff.backends.claude_cli import TOKEN_ENV, ClaudeCliPool
 from launch_liftoff.errors import LimitReached, NotLoggedIn, VisionError
 from launch_liftoff.testing import stub_jpeg
 from launch_liftoff.types import VisionBackend, VisionReply
@@ -64,6 +64,10 @@ for line in sys.stdin:
     if mode == "login":
         emit({"type": "result", "subtype": "success", "is_error": True,
               "result": "Not logged in - Please run /login " + SECRET})
+        continue
+    if mode == "echo_token":
+        emit({"type": "result", "subtype": "success", "is_error": True,
+              "result": "Not logged in " + os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")})
         continue
     if mode == "error":
         emit({"type": "result", "subtype": "error_max_turns", "is_error": True, "result": SECRET})
@@ -330,12 +334,11 @@ def test_the_child_environment_never_has_an_anthropic_name(pool, monkeypatch):
         "ANTHROPIC_AUTH_TOKEN": "tok-test-not-real",
         "ANTHROPIC_BASE_URL": "https://example.invalid",
         "CLAUDE_CODE_USE_BEDROCK": "1",
-        "CLAUDE_CODE_OAUTH_TOKEN": "tok-oauth-not-real",  # waits on the owner's decision
         "MADE_UP_SECRET": "hunter2",
     }
     for name, value in secrets.items():
         monkeypatch.setenv(name, value)
-    assert "CLAUDE_CODE_OAUTH_TOKEN" not in ENV_ALLOWLIST
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
     _, body = look(pool(size=1))
     seen = pool.records()[body["pid"]]
     names = {n.upper() for n in seen["env"]}
@@ -348,6 +351,60 @@ def test_the_child_environment_never_has_an_anthropic_name(pool, monkeypatch):
     }
     for name, value in secrets.items():  # the parent keeps its own
         assert os.environ[name] == value
+
+
+MADE_UP_TOKEN = "tok-" + "made-up-" + "value"  # built here: not a real token, short on purpose
+
+
+def test_the_token_reaches_the_child_when_set_and_not_when_unset(pool, monkeypatch):
+    monkeypatch.setenv(TOKEN_ENV, MADE_UP_TOKEN)
+    _, body = look(pool(size=1))
+    assert TOKEN_ENV in pool.records()[body["pid"]]["env"]
+    assert os.environ[TOKEN_ENV] == MADE_UP_TOKEN  # the parent keeps its own
+    monkeypatch.delenv(TOKEN_ENV)
+    _, body = look(pool(size=1))
+    assert TOKEN_ENV not in pool.records()[body["pid"]]["env"]
+    monkeypatch.setenv(TOKEN_ENV, "")  # an empty value is the same as none
+    _, body = look(pool(size=1))
+    assert TOKEN_ENV not in pool.records()[body["pid"]]["env"]
+
+
+@pytest.mark.parametrize("with_token", [True, False])
+def test_no_anthropic_or_provider_name_reaches_the_child_with_or_without_the_token(
+    pool, monkeypatch, with_token
+):
+    if with_token:
+        monkeypatch.setenv(TOKEN_ENV, MADE_UP_TOKEN)
+    else:
+        monkeypatch.delenv(TOKEN_ENV, raising=False)
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"):
+        monkeypatch.setenv(name, "not-real")
+    _, body = look(pool(size=1))
+    names = {n.upper() for n in pool.records()[body["pid"]]["env"]}
+    assert not any(n.startswith(("ANTHROPIC", "CLAUDE_CODE_USE_")) for n in names)
+    assert (TOKEN_ENV in names) is with_token
+
+
+@pytest.mark.parametrize("mode", ["echo_token", "login", "error"])
+def test_a_child_that_echoes_the_token_gives_no_error_or_log_line_with_it(
+    pool, monkeypatch, caplog, mode
+):
+    monkeypatch.setenv(TOKEN_ENV, MADE_UP_TOKEN)
+    backend = pool(mode=mode, size=1)
+    with caplog.at_level("DEBUG"):
+        with pytest.raises(VisionError) as caught:
+            look(backend)
+    exc = caught.value
+    for text in (str(exc), repr(exc), caplog.text, repr(backend.__dict__)):
+        assert MADE_UP_TOKEN not in text
+    assert exc.__cause__ is None
+
+
+def test_not_logged_in_names_the_variable_and_not_a_value(pool, monkeypatch):
+    monkeypatch.setenv(TOKEN_ENV, MADE_UP_TOKEN)
+    with pytest.raises(NotLoggedIn) as caught:
+        look(pool(mode="echo_token", size=1))
+    assert TOKEN_ENV in str(caught.value) and MADE_UP_TOKEN not in str(caught.value)
 
 
 def test_the_pool_refuses_bad_settings_and_odd_input(pool):
