@@ -183,7 +183,6 @@ NOT_PARAMS = {
     "TRUTH_TAIL_S": "read by the truth tracker unit (U33)",
     "PRELAUNCH_LIVE_CHECK_EVERY_S": "no engine reads it yet",
     "SPEECH_CHUNK_S": "no engine reads it yet",
-    "PRELAUNCH_NET_MOVE_END_S": "no engine reads it yet",
 }
 
 

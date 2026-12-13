@@ -205,7 +205,7 @@ of model names, each with an `input` and an `output` price of zero or more.
 | `IN_FLIGHT_LIMIT_S` | 60 seconds | yes | The loop runs this long after In Flight with no liftoff call. |
 | `PRELAUNCH_LIVE_CHECK_EVERY_S` | 30 seconds | yes | Time between live checks in `PRE_LAUNCH`. Not read by an engine yet. |
 | `SPEECH_CHUNK_S` | 5 seconds | yes | Length of one speech chunk. Not read by an engine yet. |
-| `PRELAUNCH_NET_MOVE_END_S` | 300 seconds | yes | In `PRE_LAUNCH` a NET move beyond this ends the watch. Not read by an engine yet. |
+| `PRELAUNCH_NET_MOVE_END_S` | 300 seconds | yes | In `PRE_LAUNCH` a NET move beyond this ends the watch. |
 | `EVENT_LOG_DAYS` | 90 days | yes | Days to keep the event log. Not read by an engine yet. |
 | `TRUTH_TAIL_S` | 600 seconds | yes | The truth tracker goes on this long after a liftoff call. Not read by an engine yet. |
 
@@ -213,7 +213,7 @@ of model names, each with an `input` and an `output` price of zero or more.
 `due_watches` read `ENGINE` when the caller gives no `engine`; a caller that names one wins. The
 numbers become the `EngineParams` of a `modes` watch once, when the watch starts, so a change
 applies to the next watch and not to one in progress. The default engine is `rules`: with an
-untouched row nothing changes. The last five numbers are stored but no engine reads them yet.
+untouched row nothing changes. `PRELAUNCH_LIVE_CHECK_EVERY_S`, `SPEECH_CHUNK_S`, `EVENT_LOG_DAYS` and `TRUTH_TAIL_S` are stored but no engine reads them yet.
 
 The Anthropic key and the webhook URL stay in the host's secret store; the admin never holds a
 secret or a prompt.
