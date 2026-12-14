@@ -78,7 +78,9 @@ MIN_LISTEN_S = 1.0
 _LOST_S = 1.0
 # The same word heard again starts within this of the first time.
 _REPEAT_S = 0.3
-# Two words are the same word when they overlap by at least this part of the shorter one.
+# The pieces of one word that touch, or lie this close, are one word.
+_TOUCH_S = 0.1
+# Two words of other text are the same word when they overlap by this part of the longer one.
 _SAME_SPAN = 0.5
 
 _NUMBERS = {
@@ -166,22 +168,20 @@ def words_from_segments(clip: AudioClip, segments: Sequence[Segment]) -> list[He
 
 
 def _same_word(a: HeardWord, b: HeardWord) -> bool:
-    """True when ``b`` is ``a`` heard again, with other times or another end.
+    """True when ``b`` is ``a`` heard again, with other times or another end, or its other piece.
 
     The same text counts when the words start within ``_REPEAT_S`` of each other (the way the
-    transcriber drops a repeat; this holds for a word of no length too), or when they overlap
-    by half of the shorter one (a cut word and the whole word). Other text counts as a change
-    of the word ("to", "two") only when the words overlap by half of each: a long word with
-    short words inside it is not the same word.
+    transcriber drops a repeat; this holds for a word of no length too), or when they overlap or
+    touch (a cut word and the whole word; the two pieces of a word that a window edge cut). So two
+    spoken copies of one word that touch are one word. Other text counts as a change of the word
+    ("to", "two") only when the words overlap by half of each: a long word with short words
+    inside it is not the same word.
     """
-    if token(a.text) == token(b.text) and abs((a.start - b.start).total_seconds()) <= _REPEAT_S:
-        return True
     overlap = (min(a.end, b.end) - max(a.start, b.start)).total_seconds()
-    if overlap <= 0:
-        return False
+    if token(a.text) == token(b.text):
+        return abs((a.start - b.start).total_seconds()) <= _REPEAT_S or overlap >= -_TOUCH_S
     lengths = ((a.end - a.start).total_seconds(), (b.end - b.start).total_seconds())
-    same_text = token(a.text) == token(b.text)
-    return overlap >= _SAME_SPAN * (min(lengths) if same_text else max(lengths))
+    return overlap > 0 and overlap >= _SAME_SPAN * max(lengths)
 
 
 def _spawn(task: Callable[[], None]) -> None:
@@ -336,20 +336,20 @@ class SpeechWitness(Witness):
             if self._words:
                 cutoff = max(w.end for w in self._words) - self._keep
                 self._words = [w for w in self._words if w.end >= cutoff]
+                self._words.sort(key=lambda w: w.start)  # the readers need time order
         return new
 
     def _emit_countdowns(self, emit: Emit, now: datetime) -> None:
         with self._lock:
-            words = sorted(self._words, key=lambda w: w.start)
+            words = list(self._words)
             newest = max((w.end for w in words), default=None)
             if newest is not None:  # forget the counts that have left the words kept
                 self._counted = [w for w in self._counted if w.end >= newest - self._keep]
         for run in find_countdowns(words):
             third = run[COUNT_MIN_RUN - 1][1]
             known = any(_same_word(done, third) for done in self._counted)
-            self._counted.extend(  # every number of a count: its later part is not a new count
-                w for _, w in run if not any(_same_word(done, w) for done in self._counted)
-            )
+            unseen = [w for _, w in run if not any(_same_word(d, w) for d in self._counted)]
+            self._counted.extend(unseen)  # every number: a later part of the count is not a new one
             if known:
                 continue  # one spoken count gives one pulse, whatever a repeat does to its times
             heard = run[:COUNT_MIN_RUN]

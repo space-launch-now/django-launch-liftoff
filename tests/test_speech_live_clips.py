@@ -13,6 +13,7 @@ buffer when ffmpeg reads a segment of the stream, not sample by sample.
 
 import io
 import logging
+import random
 import types
 import wave
 from datetime import UTC, datetime, timedelta
@@ -89,11 +90,21 @@ class Sim:
     """
 
     def __init__(
-        self, lump_s, *, jitter=(0.0,), stall=None, mode="hold", start_s=0.0, delivery=None
+        self,
+        lump_s,
+        *,
+        jitter=(0.0,),
+        stall=None,
+        mode="hold",
+        start_s=0.0,
+        delivery=None,
+        catch_up_s=0.0,
     ):
         self.now_s = 0.0
         self.lump_s, self.jitter, self.stall, self.mode = lump_s, jitter, stall, mode
         self.delivery = delivery  # a function: lump index -> wall second, replaces the schedule
+        self.catch_up_s = catch_up_s  # the least time between two lumps of a backlog
+        self._times: list = []
         self.next_lump = 0
         self.begin = round(start_s * RATE)
         self.stream = YtDlpStream(
@@ -113,12 +124,26 @@ class Sim:
         return NET + timedelta(seconds=self.now_s)
 
     def _delivery(self, k):
+        """The wall second of lump ``k``, or None when a stall drops it.
+
+        Lumps keep their order. The lumps that a stall holds back come one after the other, each
+        ``catch_up_s`` after the one before, and the lumps after them wait their turn.
+        """
         if self.delivery:
             return self.delivery(k)
-        at = (k + 1) * self.lump_s + self.jitter[k % len(self.jitter)]
-        if self.stall and self.stall[0] < at < self.stall[1]:
-            return None if self.mode == "skip" else self.stall[1]
-        return at
+        while len(self._times) <= k:
+            n = len(self._times)
+            at = (n + 1) * self.lump_s + self.jitter[n % len(self.jitter)]
+            if self.stall and self.stall[0] < at < self.stall[1]:
+                if self.mode == "skip":
+                    self._times.append(None)
+                    continue
+                at = self.stall[1]
+            before = [t for t in self._times if t is not None]
+            if before:
+                at = max(at, before[-1] + self.catch_up_s)
+            self._times.append(at)
+        return self._times[k]
 
     def advance_to(self, t, limit=None):
         """Deliver every lump that is due by wall second ``t`` (at most ``limit`` of them), then
@@ -284,7 +309,7 @@ def test_the_sample_clock_never_runs_more_than_the_limit_behind_the_wall_clock()
     sim = Sim(5.0, stall=(30.0, 80.0), mode="skip")
     sim.advance_to(29.0)
     before = sim.stream.audio(10.0)
-    sim.advance_to(86.0)
+    sim.advance_to(100.0)  # the lag has stayed over the limit for AUDIO_SETTLE_S: a new run
     after = sim.stream.audio(10.0)
     assert (after.started_at - before.started_at).total_seconds() >= 50.0  # moved with the wall
     end = after.started_at + timedelta(seconds=after.duration_s)
@@ -579,10 +604,171 @@ def test_the_start_of_a_clip_is_right_when_the_start_of_the_run_was_trimmed_away
         buffer.feed(_pcm(k * 2 * RATE, 2 * RATE))
     pcm, started = buffer.tail(30.0)
     assert len(pcm) == 4 * RATE * 2
-    assert (started - NET).total_seconds() == pytest.approx(
-        6.0 - ytdlp.AUDIO_FREEZE_MARGIN_S
-    )  # samples 6 s to 10 s
+    assert (started - NET).total_seconds() == pytest.approx(6.0)  # samples 6 s to 10 s
 
 
 def test_a_tail_of_a_buffer_with_no_audio_is_empty_and_has_no_time():
     assert ytdlp._PcmBuffer(clock=lambda: NET).tail(5.0) == (b"", None)
+
+
+# --- Round 3: a catch-up that takes time, phases, order, the count memory -----------------------
+
+CATCH_UPS = [(1.0, 0.0), (1.0, 0.25), (1.0, 0.5), (0.25, 0.0), (0.25, 0.1), (0.25, 0.2)]
+
+
+@pytest.mark.parametrize(("lump_s", "spacing_s"), CATCH_UPS)
+@pytest.mark.parametrize("stall", [(100.0, 112.0), (100.0, 140.0), (100.0, 180.0)])
+def test_a_stall_with_a_catch_up_that_takes_time_stores_each_second_once_and_logs_nothing(
+    caplog, lump_s, spacing_s, stall
+):
+    sim = Sim(lump_s, stall=stall, mode="hold", catch_up_s=spacing_s)
+    watch = Watch(sim)
+    with caplog.at_level(logging.WARNING, logger=speech.__name__):
+        watch.run(5.0, stall[1] + 60.0)
+    assert not [r for r in caplog.records if "lost" in r.getMessage()]
+    assert sim.stream._pcm.runs == 1
+    assert_no_gap(watch)
+    if stall[1] < 160:  # a count that is 80 s old when the audio comes is older than the words kept
+        assert_one_count_pulse(watch)
+
+
+@pytest.mark.parametrize("lump_s", [1.0, 0.25])
+@pytest.mark.parametrize("stall", [(100.0, 125.0), (100.0, 140.0), (100.0, 180.0)])
+def test_a_stall_that_drops_audio_logs_one_line_and_hears_all_that_follows(caplog, lump_s, stall):
+    sim = Sim(lump_s, stall=stall, mode="skip")
+    watch = Watch(sim)
+    with caplog.at_level(logging.WARNING, logger=speech.__name__):
+        watch.run(5.0, stall[1] + 45.0)
+    lost = [r.getMessage() for r in caplog.records if "lost" in r.getMessage()]
+    assert len(lost) == 1, lost
+    seconds = int(lost[0].split("lost ")[1].split(" s")[0])
+    assert abs(seconds - (stall[1] - stall[0])) <= 12
+    assert sim.stream._pcm.runs == 2  # one new run for the stall
+    assert_each_second_once(watch)
+    # the words of the settle time carry the old time line and age out early: look past it
+    after = [s for s in watch.seconds if s >= int(stall[1]) + 12]
+    assert after == list(range(after[0], after[-1] + 1))
+    assert after[0] <= int(stall[1]) + 14
+
+
+def test_a_clip_that_starts_after_the_end_of_the_last_one_starts_a_new_run_in_the_transcriber():
+    from tests.test_speech_real_audio_fixes import pcm_clip
+    from tests.test_transcribers import transcriber_for
+
+    heard = []
+
+    class Spy:
+        def transcribe(self, audio, **kwargs):
+            heard.append(round(float(audio[0]) * 32768))
+            return iter(()), None
+
+    def ramp(first_s, seconds):
+        samples = np.repeat(np.arange(int(first_s), int(first_s + seconds)) + 1, RATE)
+        return pcm_clip(samples, start_s=first_s)
+
+    transcriber = transcriber_for(Spy())
+    transcriber.transcribe(ramp(0, 30))
+    heard.clear()
+    transcriber.transcribe(ramp(34, 30))  # 4 s after the end of the last clip
+    assert heard[0] == 35  # the first window starts at the first second of the clip
+
+
+def test_audio_at_the_start_of_a_new_run_is_a_clip_of_that_run_only():
+    now = {"t": 0.0}
+    buffer = ytdlp._PcmBuffer(clock=lambda: NET + timedelta(seconds=now["t"]))
+    for k in range(20):  # real time for 20 s
+        now["t"] = k + 1.0
+        buffer.feed(_pcm(k * RATE, RATE))
+    buffer.tail(5.0)
+    now["t"] += 40.0  # a stall of 40 s, and then audio in real time again, 40 s late
+    for k in range(20, 36):
+        now["t"] += 1.0
+        buffer.feed(_pcm(k * RATE, RATE))
+    assert buffer.runs == 2  # the lag stayed at 40 s for AUDIO_SETTLE_S
+    pcm, started = buffer.tail(150.0)
+    assert len(pcm) == (36 - 20) * RATE * 2  # from the first sample that no clip had held
+    assert (started - NET).total_seconds() == pytest.approx(now["t"] - 16.0)
+
+
+def test_a_catch_up_that_is_still_under_way_is_not_a_new_run():
+    now = {"t": 0.0}
+    buffer = ytdlp._PcmBuffer(clock=lambda: NET + timedelta(seconds=now["t"]))
+    for k in range(20):
+        now["t"] = k + 1.0
+        buffer.feed(_pcm(k * RATE, RATE))
+    buffer.tail(5.0)
+    now["t"] += 60.0  # a stall of 60 s, and then 1 s lumps each 0.5 s: the lag falls by 0.5 s/lump
+    for k in range(20, 100):
+        now["t"] += 0.5
+        buffer.feed(_pcm(k * RATE, RATE))
+    assert buffer.runs == 1
+
+
+def _phase_case(seed):
+    rng = random.Random(seed)
+    lump_s = rng.choice([0.05, 0.1, 0.17, 0.3, 1.0])
+    return {
+        "lump_s": lump_s,
+        "start_s": rng.random(),
+        "first_s": 5.0 + 2.0 * rng.random(),
+        "period": rng.choice([5.0, 5.8, 7.3]),
+    }
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_each_second_is_stored_once_and_a_count_sent_once_whatever_the_phase(seed):
+    case = _phase_case(seed)
+    watch = Watch(Sim(case["lump_s"], start_s=case["start_s"]))
+    watch.run(case["period"], 130.0, first_s=case["first_s"])
+    assert_no_gap(watch)
+    assert_one_count_pulse(watch)
+
+
+def test_pieces_of_one_word_that_touch_at_a_window_edge_are_one_word():
+    witness = _bare_witness()
+    witness._remember([_heard("one", 0.0, 0.54)])
+    new = witness._remember([_heard("one", 0.54, 0.7)])
+    assert new == []
+    assert [(w.start, w.end) for w in witness._words] == [
+        (_heard("one", 0, 0).start, _heard("one", 0.7, 0.7).start)
+    ]
+
+
+def test_the_words_are_kept_in_time_order_for_the_readers():
+    witness = _bare_witness()
+    witness._remember([_heard("late", 20, 20.4), _heard("early", 1, 1.4)])
+    witness._remember([_heard("middle", 10, 10.4)])
+    assert [w.text for w in witness._words] == ["early", "middle", "late"]
+
+
+def test_the_memory_of_counts_stays_small_and_a_count_said_again_is_a_new_count():
+    witness, out = _bare_witness(), []
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    for k in range(20):  # a count each 100 s: each one is new, and the old ones are forgotten
+        base = 100.0 * k
+        witness._remember(
+            [
+                _heard(n, base + i, base + i + 0.4)
+                for i, n in enumerate(["ten", "nine", "eight", "seven"])
+            ]
+        )
+        witness._emit_countdowns(out.append, now)
+        witness._emit_countdowns(out.append, now)  # the same count heard again: no pulse
+    assert len(out) == 20
+    assert len(witness._counted) <= 8
+    witness._remember(
+        [_heard(n, 1930 + i, 1930.4 + i) for i, n in enumerate(["ten", "nine", "eight"])]
+    )
+    witness._emit_countdowns(out.append, now)  # said again 30 s later, inside the words kept
+    assert len(out) == 21
+
+
+def test_the_relations_between_the_constants_hold():
+    from launch_liftoff.engine.params import EngineParams
+
+    chunk = EngineParams().speech_chunk_s
+    assert speech.MIN_LISTEN_S <= chunk  # the floor does not change the default
+    assert speech.CLIP_S >= speech.OVERLAP_S + chunk  # a clip holds the last listen and the overlap
+    assert speech.MAX_CLIP_S <= ytdlp.AUDIO_BUFFER_S
+    assert ytdlp.AUDIO_MAX_LAG_S + ytdlp.AUDIO_SETTLE_S <= ytdlp.AUDIO_BUFFER_S
+    assert ytdlp.AUDIO_REACH_BACK_S == speech.OVERLAP_S

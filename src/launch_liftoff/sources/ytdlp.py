@@ -43,15 +43,15 @@ AUDIO_RATE = 16000
 AUDIO_BUFFER_S = 150
 # The most that the time of the audio may fall behind the wall clock before a new run starts.
 AUDIO_MAX_LAG_S = 15.0
-# The most that the time of the audio may run ahead of the wall clock once it is frozen.
-AUDIO_MAX_AHEAD_S = 5.0
-# The first clip of a run moves the time of the run this much earlier than the best guess, so that
-# lumps that come a little earlier later do not run ahead of the wall clock.
-AUDIO_FREEZE_MARGIN_S = 3.0
+# How long the lag must stay over the limit without shrinking before the audio counts as skipped
+# (the live edge moved on) and not as a catch-up that is still under way.
+AUDIO_SETTLE_S = 10.0
 # A clip reaches back this far before the end of the last one, whatever length was asked, so that
 # audio that came in a burst (a catch-up after a stall) is not skipped. It is the overlap that the
 # speech witness asks for (``OVERLAP_S``): a test holds the two together.
 AUDIO_REACH_BACK_S = 10.0
+# A fall of the lag by this much shows that a catch-up is going on.
+_CATCH_UP_S = 0.2
 YTDLP_TIMEOUT_S = 60.0
 WARMUP_S = 25.0
 
@@ -183,22 +183,25 @@ class _JpegBuffer:
 class _PcmBuffer:
     """The newest ``keep_s`` seconds of audio, with the time of each sample.
 
-    ffmpeg reads the stream in lumps (a segment at a time) and has no ``-re``, so the instant a
-    lump arrives says little about the time of its samples: the same audio would get a different
-    time in each clip. The time of a sample here is counted in samples: the time of the first
-    sample of the run plus its index over the rate.
+    ffmpeg reads the stream in lumps and has no ``-re``, so the instant a lump arrives says little
+    about the time of its samples: the same audio would get a different time in each clip. The
+    time of a sample here is counted in samples: the time of the first sample of the run plus its
+    index over the rate.
 
     A run starts with a guess: "the newest sample is from this instant" (each lump gives one: now
-    minus the audio fed so far), and while no clip has been handed out the run keeps the least
-    guess, so a burst of audio at the start settles. The first ``tail`` moves the time earlier by
-    ``AUDIO_FREEZE_MARGIN_S`` and freezes it: after a clip holds a sample, the time of that
-    sample never changes in its run. The
-    stream time may then differ from the wall clock by at most ``AUDIO_MAX_LAG_S`` (behind: a
-    stall) or ``AUDIO_MAX_AHEAD_S`` (ahead: the lumps came earlier than when the time was frozen).
-    Past a limit a new run starts, and a clip never crosses the start of a run. Behind, the new
-    run starts at the lump that came late. Ahead, it starts at the first sample that no clip has
-    held, which gets the time of a newest sample that is "now". The sample clock itself drifts
-    from the wall clock (100 ppm is 15 s in about 42 h): a new run starts then, and that is fine.
+    minus the audio fed so far). While no clip has been handed out the run keeps the least guess,
+    so a burst of audio at the start settles. The first ``tail`` freezes the time of the run:
+    after a clip holds a sample, the time of that sample never changes in its run. The time never
+    jumps back. It jumps forward once, when the audio is late and stays late.
+
+    A stall makes the stream time fall behind the wall clock. A catch-up after the stall brings
+    the lag down again, at any speed, and nothing is lost. So the buffer does not act on a lag
+    over ``AUDIO_MAX_LAG_S`` at once: it waits until the lag has stopped shrinking for
+    ``AUDIO_SETTLE_S``. Then the audio was skipped, and a new run starts at the first sample that
+    no clip has held, with the time jump equal to the lag that is left. A clip never crosses the
+    start of a run. A lag under the limit stays: the times are late by that much (and a skip of
+    that size goes unseen). The sample clock itself drifts from the wall clock (100 ppm is 15 s in
+    about 42 h): a new run starts then, and that is fine.
 
     Whole samples only: an odd byte at the end of a chunk waits for the next chunk.
     """
@@ -215,6 +218,9 @@ class _PcmBuffer:
         self._run_time: datetime | None = None  # the time of that byte
         self._frozen = False  # a clip of this run has been handed out
         self._handed: int | None = None  # the byte index after the newest clip
+        self._lag_floor: float | None = None  # the least lag seen since it passed the limit
+        self._lag_since: datetime | None = None  # when the lag last fell, or passed the limit
+        self.runs = 1  # how many runs have started
 
     def _seconds(self, size: int) -> timedelta:
         return timedelta(seconds=size / (AUDIO_RATE * 2))
@@ -238,16 +244,21 @@ class _PcmBuffer:
                 self._run_time = guess
                 return
             lag_s = (guess - self._run_time).total_seconds()
-            if lag_s > AUDIO_MAX_LAG_S:
-                self._new_run(self._fed - whole, now)
-            elif lag_s < -AUDIO_MAX_AHEAD_S and self._frozen:
-                self._new_run(max(self._handed, self._first, self._run_start), now)
-            elif lag_s < 0 and not self._frozen:
-                self._run_time = guess
+            if lag_s <= AUDIO_MAX_LAG_S:
+                self._lag_floor = None
+                if lag_s < 0 and not self._frozen:
+                    self._run_time = guess
+            elif self._lag_floor is None or lag_s < self._lag_floor - _CATCH_UP_S:
+                self._lag_floor, self._lag_since = lag_s, now  # a catch-up gets its chance
+            elif (now - self._lag_since).total_seconds() >= AUDIO_SETTLE_S:
+                self._new_run(now)
 
-    def _new_run(self, start: int, now: datetime) -> None:
-        self._run_start, self._frozen = start, False
-        self._run_time = now - self._seconds(self._fed - start)
+    def _new_run(self, now: datetime) -> None:
+        start = self._run_start if self._handed is None else max(self._handed, self._run_start)
+        self._run_start = max(start, self._first)
+        self._run_time = now - self._seconds(self._fed - self._run_start)
+        self._frozen, self._lag_floor = False, None
+        self.runs += 1
 
     def tail(self, seconds: float) -> tuple[bytes, datetime | None]:
         """The newest ``seconds`` of the current run, and the time of its first sample.
@@ -263,8 +274,6 @@ class _PcmBuffer:
             if self._handed is not None:  # reach back to the audio that no clip has held
                 begin = min(begin, self._handed - int(AUDIO_REACH_BACK_S * AUDIO_RATE) * 2)
             begin = max(begin, self._run_start, self._first)
-            if not self._frozen:
-                self._run_time -= timedelta(seconds=AUDIO_FREEZE_MARGIN_S)
             self._frozen, self._handed = True, self._fed
             started = self._run_time + self._seconds(begin - self._run_start)
             return bytes(self._data[begin - self._first :]), started

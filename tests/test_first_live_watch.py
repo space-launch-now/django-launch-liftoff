@@ -7,8 +7,9 @@ fakes.
   waited for 64 KiB), so the look witness got a bunch of frames with one time and made one look
   for the whole bunch. The frame tests now pin the fix; the bunch tests pin what the look witness
   does when it is given bunches.
-* The speech transcriber, given a short clip that starts after a grid point, hears only its end.
-  The witness no longer asks for such clips (Tasks#1946, ``tests/test_speech_live_clips.py``).
+* The speech transcriber heard only the end of each short clip that started after a grid point.
+  It now starts a new run at such a clip, and the witness asks for longer clips (Tasks#1946,
+  ``tests/test_speech_live_clips.py``).
 """
 
 import dataclasses
@@ -132,12 +133,14 @@ def _clips(count: int, spacing_s: float):
     ]
 
 
-def test_a_clip_that_starts_after_a_grid_point_gives_the_model_only_its_tail():
-    """Clips of 5 s each 5.8 s (``speech_chunk_s`` 5 and a listen each 5 s plus the work). The
-    window grid has a step of 5 s and starts at the first clip. A window starts at a grid point,
-    so the part of a clip before its first grid point is never sent to the model."""
+def test_a_clip_that_starts_after_the_end_of_the_last_one_is_heard_from_its_start():
+    """Clips of 5 s each 5.8 s (``speech_chunk_s`` 5 and a listen each 5 s plus the work) leave a
+    gap of 0.8 s between two clips. The transcriber starts a new run at a clip that starts after
+    the end of the last one, so the window grid starts at the clip and the model hears all of it.
+    (Before Tasks#1946 the grid carried over, and the model heard only the part of each clip after
+    its first grid point: 0.8 s, 1.6 s, and so on.)"""
     model = FakeModel([])
     transcriber = FasterWhisperTranscriber(lambda: model)
     for clip in _clips(7, 5.8):
         transcriber.transcribe(clip)
-    assert [round(s, 1) for s, _ in model.calls] == [5.0, 0.8, 1.6, 2.4, 3.2, 4.0, 4.8]
+    assert [round(s, 1) for s, _ in model.calls] == [5.0] * 7

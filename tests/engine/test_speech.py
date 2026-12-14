@@ -390,7 +390,7 @@ def test_a_word_that_ends_earlier_but_is_listed_last_does_not_bring_back_the_wor
     witness, out, clock = make(Script(chunk, chunk, chunk), RecordedVision([]))
     for _ in range(3):
         step(witness, out, clock, 5)
-    assert [w.text for w in witness._words] == ["another", "window", "tomorrow", "you"]
+    assert [w.text for w in witness._words] == ["you", "another", "window", "tomorrow"]  # by time
 
 
 def test_the_witness_runs_on_a_group_and_stops():
