@@ -734,21 +734,33 @@ def test_a_watching_row_of_a_closed_launch_still_ends_host_closed_with_no_notice
     assert harness.sent == []
 
 
-# Point 4: a row that no process resumes.
+# Point 4: a row that no process resumes. The host tick (``due_watches``) ends it.
+
+
+def stale_row(key="other-launch", **kwargs):
+    kwargs.setdefault("started", -9 * 3600)
+    return prior_row(key=key, **kwargs)
+
+
+def tick(now_s=-60, specs=()):
+    from launch_liftoff.services import due_watches
+
+    return due_watches(list(specs), sec(now_s))
 
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("liftoff_settings")
-def test_a_begin_ends_the_abandoned_watching_row_of_another_launch_with_no_notice():
-    stale = prior_row(key="other-launch", started=-9 * 3600, in_flight_at=sec(-9 * 3600 + 5))
-    harness = host_harness(-60)
+def test_the_host_tick_ends_an_abandoned_watching_row_with_no_notice():
+    stale = stale_row(in_flight_at=sec(-9 * 3600 + 5))
+    events = stale.events.count()
 
-    harness.run()
+    tick()
 
     stale.refresh_from_db()
-    assert (stale.state, stale.outcome) == ("done", "host_closed")
-    assert stale.lease_until is None
-    assert "no_result" not in [n.kind for n in harness.sent if n.launch_key == "other-launch"]
+    assert (stale.state, stale.outcome, stale.lease_until) == ("done", "host_closed", None)
+    assert stale.ended_at == sec(-60)
+    assert stale.notify_claimed_at is None
+    assert events == stale.events.count()
 
 
 @pytest.mark.django_db
@@ -757,12 +769,12 @@ def test_a_begin_ends_the_abandoned_watching_row_of_another_launch_with_no_notic
     ("name", "kwargs"),
     [
         ("a row inside the longest watch", {"started": -3600}),
-        ("a row whose lease still runs", {"started": -9 * 3600, "lease": sec(600)}),
+        ("a row whose lease still runs", {"lease": sec(600)}),
     ],
 )
-def test_a_begin_leaves_a_watching_row_that_may_still_run(name, kwargs):
-    row = prior_row(key="other-launch", **kwargs)
-    host_harness(-60).run()
+def test_the_host_tick_leaves_a_watching_row_that_may_still_run(name, kwargs):
+    row = stale_row(**kwargs)
+    tick()
 
     row.refresh_from_db()
     assert row.state == "watching", name
@@ -770,12 +782,175 @@ def test_a_begin_leaves_a_watching_row_that_may_still_run(name, kwargs):
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("liftoff_settings")
-def test_a_begin_leaves_the_own_stale_row_to_its_watch():
-    row = prior_row(started=-9 * 3600)
-    harness = Harness(-60, step_s=1.0)
+def test_the_host_tick_leaves_the_row_of_a_launch_the_host_still_offers():
+    row = stale_row(key="launch-1")
+    spec = replace(Harness(-60).spec(), key="launch-1")
+
+    tick(specs=[spec])
+
+    row.refresh_from_db()
+    assert row.state == "watching"  # its own watch ends it by its limits
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_the_host_tick_skips_a_replay_row():
+    from launch_liftoff.notify import REPLAY_KEY
+
+    row = stale_row()
+    row.progress["extra"][REPLAY_KEY] = True
+    row.save()
+
+    tick()
+
+    row.refresh_from_db()
+    assert row.state == "watching"
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_the_host_tick_ends_at_most_fifty_rows_oldest_first():
+    from launch_liftoff.attempts import ABANDONED_PER_CALL
+
+    rows = [stale_row(key=f"k{i}", started=-9 * 3600 - i) for i in range(ABANDONED_PER_CALL + 2)]
+
+    tick()
+
+    states = [LiftoffDetection.objects.get(pk=r.pk).state for r in rows]
+    assert states.count("done") == ABANDONED_PER_CALL
+    assert states[:2] == ["watching", "watching"]  # the two newest are left for the next call
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_row_whose_lease_was_renewed_after_the_read_is_not_ended(monkeypatch):
+    """The lease check is repeated under the lock (a live owner checkpoints at any time)."""
+    from launch_liftoff import attempts
+
+    row = stale_row()
+    real = attempts.is_replay
+
+    def renew_then_check(candidate):
+        LiftoffDetection.objects.filter(pk=candidate.pk).update(lease_until=sec(600))
+        return real(candidate)
+
+    monkeypatch.setattr(attempts, "is_replay", renew_then_check)
+
+    tick()
+
+    row.refresh_from_db()
+    assert (row.state, row.lease_until) == ("watching", sec(600))
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_database_fault_in_the_cleanup_never_stops_the_tick(monkeypatch, caplog):
+    from django.db import DatabaseError
+
+    from launch_liftoff import services
+
+    def fail(*args, **kwargs):
+        raise DatabaseError("secret row data")
+
+    monkeypatch.setattr(services, "end_abandoned_rows", fail)
+    spec = Harness(-4).spec()
+
+    with caplog.at_level("WARNING"):
+        due = services.due_watches([spec], sec(-4))
+
+    assert due == [spec]
+    warnings = [r.getMessage() for r in caplog.records if "abandoned" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "secret" not in warnings[0]
+
+
+# Point 5: the owner of a row that another process ended.
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_an_owner_whose_row_was_ended_elsewhere_ends_without_bringing_it_back():
+    from launch_liftoff.store import finish_row
+
+    class Ended(Harness):
+        done = False
+
+        def sleep(self, seconds):
+            super().sleep(seconds)
+            if not self.done and self.now >= sec(-40):
+                self.done = True
+                finish_row(self.row().pk, self.now, "host_closed", self.deps)
+
+    harness = Ended(-60, step_s=1.0)
 
     result = harness.run()
 
-    row.refresh_from_db()
-    assert result.outcome == "timeout"  # the runner ends it by MAX_WATCH_H, as it did before
-    assert row.outcome == "timeout"
+    row = harness.row()
+    assert (row.state, row.outcome) == ("done", "host_closed")
+    assert result.outcome == "host_closed"
+    assert harness.sent == []
+    assert row.ended_at < sec(-20)  # the owner stopped at its next checkpoint
+
+
+# Tasks#1952 review: the limit starts when a look is possible, and a restart keeps it.
+
+
+class SlowSearch(Harness):
+    """The live check of the stream search sleeps its 30 s (the harness sleep honours it)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        checks = [replace(LIVE, position_s=100.0), replace(LIVE, position_s=130.0)]
+        self.deps.frame_sources[:] = [FakeFrameSource([FakeStream(live_checks=checks)])]
+
+    def sleep(self, seconds):
+        if seconds >= 30:
+            self.now += timedelta(seconds=seconds)
+            return
+        super().sleep(seconds)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_the_limit_of_a_resumed_watch_starts_after_the_stream_search():
+    prior_row()
+    harness = SlowSearch(
+        -4,
+        statuses=[(-60, "In Flight")],
+        params=EngineParams(in_flight_limit_s=20.0),
+        in_flight_open=False,
+        step_s=1.0,
+    )
+
+    result = harness.run()
+
+    row = harness.row()
+    assert result.outcome == "timeout"
+    assert row.ended_at >= sec(-4 + 30 + 20)  # the 30 s search is not part of the 20 s window
+    assert [n.kind for n in harness.sent] == ["no_result"]
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_second_restart_keeps_the_in_flight_time_the_first_one_saved():
+    row = prior_row()
+
+    class Dies(Harness):
+        def sleep(self, seconds):
+            super().sleep(seconds)
+            if self.now >= self.die_at:
+                raise RuntimeError("the process died")
+
+    first = Dies(-4, statuses=[(-60, "In Flight")], in_flight_open=False)
+    first.die_at = sec(0)
+    with pytest.raises(RuntimeError):
+        first.run()
+    LiftoffDetection.objects.filter(pk=row.pk).update(lease_until=None)
+
+    second = Dies(10, statuses=[(-60, "In Flight")], in_flight_open=False)
+    second.die_at = sec(20)
+    with pytest.raises(RuntimeError):
+        second.run()
+
+    saved = LiftoffDetection.objects.get(pk=row.pk).progress["extra"]["engine"]
+    assert saved["in_flight_at"] == iso(sec(-4))

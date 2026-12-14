@@ -23,7 +23,7 @@ from decimal import Decimal
 from typing import Any
 
 from django.db import DatabaseError, IntegrityError, connections, transaction
-from django.db.models import Max, Q
+from django.db.models import Max
 
 from launch_liftoff import conf
 from launch_liftoff.attempts import (
@@ -175,30 +175,6 @@ def _resumes_in_flight(spec: LaunchSpec, latest: LiftoffDetection | None) -> boo
     )
 
 
-def end_abandoned_rows(own_key: str, now: datetime, deps: Deps) -> int:
-    """End the ``watching`` rows that no process will resume, as ``host_closed`` with no notice.
-
-    The host starts a watch only for an open launch, so the row of a launch that flew while its
-    watch was stopped stays ``watching`` for ever. A row counts as abandoned when its lease has
-    run out and it started more than ``MAX_WATCH_H`` ago: no watch may run that long. The row of
-    ``own_key`` is left to its own watch, which ends it by the limit. Each ``begin`` of a live
-    watch runs this once. Returns how many rows it ended."""
-    cutoff = now - timedelta(hours=float(conf.get("MAX_WATCH_H")))
-    stale = (
-        LiftoffDetection.objects.filter(
-            state=LiftoffDetection.State.WATCHING, started_at__lt=cutoff
-        )
-        .exclude(launch_key=own_key)
-        .filter(Q(lease_until__isnull=True) | Q(lease_until__lte=now))
-        .defer("evidence_sheet")
-    )
-    ended = 0
-    for row in list(stale):
-        end_row(row, row.launch_key, "host_closed", now, deps, "no watch resumed this row")
-        ended += 1
-    return ended
-
-
 CONTENDED = "contended"  # the detail of a begin that lost a race for the key; try next tick
 
 
@@ -252,7 +228,6 @@ class WatchRow:
         if self._replay:
             return self._begin_replay(now)
         spec, deps = self._spec, self._deps
-        end_abandoned_rows(spec.key, now, deps)
         latest = latest_rows([spec.key]).get(spec.key)
         if latest is not None and latest.state == LiftoffDetection.State.DONE:
             if latest.outcome in ("liftoff", "scrub"):
@@ -543,21 +518,34 @@ class WatchRow:
 
     # -- saving -------------------------------------------------------------------------------
 
-    def checkpoint(self, now: datetime, engine: dict[str, Any], cost: Decimal) -> None:
-        """Save the engine state, the cost and the lease. The row stays ``watching``."""
+    def checkpoint(self, now: datetime, engine: dict[str, Any], cost: Decimal) -> bool:
+        """Save the engine state, the cost and the lease. The row stays ``watching``.
+
+        The write is an update on the row that is still ``watching``: it never writes over a row
+        that another process ended (``row.save()`` would write every field, ``state`` too, and
+        bring a done row back). False means the row is no longer ``watching``; the watch must
+        end with no notice of its own."""
         row, ctx = self._row, self._ctx
         assert row is not None and ctx is not None
         progress = Progress.from_dict(row.progress)
         progress.extra["svc"] = ctx.svc
         progress.extra["engine"] = engine
-        row.progress = progress.to_dict()
-        row.last_step_at = now
-        row.lease_until = now + timedelta(seconds=LEASE_MIN_S)
-        row.cost_usd = round_money(cost)
+        fields: dict[str, Any] = {
+            "progress": progress.to_dict(),
+            "last_step_at": now,
+            "lease_until": now + timedelta(seconds=LEASE_MIN_S),
+            "cost_usd": round_money(cost),
+        }
         stream = ctx.svc.get("stream")
         if stream:
-            row.stream_kind, row.stream_url = stream["kind"], stream["url"][:500]
-        row.save()
+            fields["stream_kind"], fields["stream_url"] = stream["kind"], stream["url"][:500]
+        kept = LiftoffDetection.objects.filter(
+            pk=row.pk, state=LiftoffDetection.State.WATCHING
+        ).update(**fields)
+        if kept:
+            for name, value in fields.items():
+                setattr(row, name, value)
+        return bool(kept)
 
     def finish(
         self,
