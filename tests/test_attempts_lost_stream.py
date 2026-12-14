@@ -275,7 +275,7 @@ def test_a_row_with_no_stored_net_ends_the_run():
 def test_a_cap_of_0_turns_the_rule_off(settings):
     settings.LAUNCH_LIFTOFF = {"STREAM_LOST_MAX_ATTEMPTS": 0}
     ended = NET + timedelta(minutes=1)
-    row(ended_at=ended)
+    row(ended_at=ended, net0=None)  # a run of 0, so only the cap itself refuses
     assert not may_start_attempt(spec(), latest(), ended + WAIT)
 
 
