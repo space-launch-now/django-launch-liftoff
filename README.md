@@ -50,17 +50,17 @@ python manage.py migrate launch_liftoff
 
 | Part | What it does |
 |---|---|
-| `types`, `rules`, `sheet`, `prompts`, `parse`, `phrases` | Pure code: the rules, the contact sheet and the model prompts. |
+| `types`, `prompts`, `parse`, `phrases` | Pure code: the types, the model prompts, the parsers of the model replies and the speech phrases that start a speech read. |
 | `backends.anthropic.AnthropicVision` | Vision backend (extra `[anthropic]`). |
 | `backends.claude_cli.ClaudeCliVision` | Development backend on the `claude` command: one process for each call, about 7.5 s a look. |
 | `backends.claude_cli.ClaudeCliPool` | Backend on the `claude` command with long-lived processes: about 1 s a look (see below). |
 | `sources.ytdlp.YtDlpFrameSource` | Reads a YouTube or X live stream with `yt-dlp` and `ffmpeg` (extra `[ytdlp]`). No cookie, proxy, login, header or user-agent option exists. |
 | `sources.file.FileFrameSource` | For tests and replays: a directory of JPEGs named by wall time, on a simulated clock. |
 | `live_check` | The live test of plan 8.3: the source says live, time moves, the start time fits, the newest frame is fresh. |
-| `services` | `due_watches`, `watch_step`, `watch_launch`, `retry_notification`, `retry_event_notification`, `disable_launch`, `enable_launch`, `purge_evidence`, `streams_from_vid_urls`. |
+| `services` | `due_watches`, `watch_launch`, `retry_notification`, `retry_event_notification`, `disable_launch`, `enable_launch`, `purge_evidence`, `streams_from_vid_urls`. |
 | `testing` | `RecordedVision`, `FakeStream`, `FakeFrameSource`, `FakeTranscriber`, stub frames. |
 | `api` | The names a host imports, in one place (`from launch_liftoff import api`). Import it after `django.setup()` (in `AppConfig.ready` or later); before that it raises `AppRegistryNotReady`. It does not import the Django admin, so it works without `django.contrib.admin`: a host with the admin imports `LiftoffAdminSettingsAdmin` from `launch_liftoff.admin`. The old paths keep working. |
-| `store`, `attempts`, `context`, `notify` | What both engines share: the row, the lease and the stream search, the step context, the notices. Public names; `engine/persist.py` is the only engine file that imports them. |
+| `store`, `attempts`, `context`, `notify` | The row, the lease and the stream search, the step context and the notices. Public names; `engine/persist.py` is the only engine file that imports them. |
 
 ### The `claude` command pool
 
@@ -173,12 +173,12 @@ of model names, each with an `input` and an `output` price of zero or more.
 | `SITES` | `["youtube", "x"]` | yes | Sites the module may read: `youtube`, `x`. |
 | `LEAD` | 30 minutes | yes | How long before the window start a watch may begin. |
 | `GRACE` | 30 minutes | yes | How long after the window end a watch may go on. |
-| `CLOSE_BEFORE` | 10 minutes | yes | Close mode starts this long before NET. |
-| `CLOSE_AFTER` | 10 minutes | yes | Close mode ends this long after NET. |
+| `CLOSE_BEFORE` | 10 minutes | yes | Not read since the rules engine was removed. |
+| `CLOSE_AFTER` | 10 minutes | yes | Not read since the rules engine was removed. |
 | `LONG_DELAY` | 3 hours | yes | A NET move longer than this ends the watch. |
 | `NEW_ATTEMPT_GAP` | 15 minutes | yes | A new attempt needs NET this long after the last row ended. |
-| `STEP_FAR` | 60 seconds | yes | Time between steps when NET is far. |
-| `STEP_CLOSE` | 15 seconds | yes | Time between steps in close mode. |
+| `STEP_FAR` | 60 seconds | yes | Not read since the rules engine was removed. |
+| `STEP_CLOSE` | 15 seconds | yes | Not read since the rules engine was removed. |
 | `MAX_FRAME_AGE` | 90 seconds | yes | The newest frame may be at most this old. |
 | `LIVE_CHECK_EVERY` | 300 seconds | yes | Time between live checks during a watch. |
 | `MAX_PARALLEL` | 3 | yes | Watches that may run at once. |
@@ -189,7 +189,7 @@ of model names, each with an `input` and an `output` price of zero or more.
 | `MAX_COST_USD` | `1.00` | yes | Model cost cap for one watch, in US dollars. |
 | `TRANSCRIBER` | `"faster_whisper"` | yes | Name of the transcriber. |
 | `PRICES` | Haiku and Sonnet | yes | USD per million tokens, by model name. Stored as JSON with each price as a string, for example `{"model": {"input": "0.10", "output": "0.50"}}`. |
-| `ENGINE` | `modes` | yes | `modes` or `rules`: which engine decides a new watch. A `modes` watch needs the runner registered (`register_modes_engine`). Set `"ENGINE": "rules"` in the dict, or pick Rules in the admin form, for the old loop. |
+| `ENGINE` | `modes` | yes | The engine that decides a watch. `modes` is the only engine; a watch needs its runner registered (`register_modes_engine`). `"rules"` (the first engine) was removed: see below. |
 | `COUNTDOWN_OPENS_S` | 30 seconds | yes | `PRE_LAUNCH` turns to `COUNTDOWN` when NET is this near. |
 | `NET_MOVE_EXIT_S` | 30 seconds | yes | `COUNTDOWN` turns to `PRE_LAUNCH` when NET moves more than this. |
 | `CLIMB_BEFORE_S` | 120 seconds | yes | A climb counts from this long before NET. |
@@ -211,12 +211,25 @@ of model names, each with an `input` and an `output` price of zero or more.
 | `EVENT_LOG_DAYS` | 90 days | yes | Days to keep the event log. Not read by an engine yet. |
 | `TRUTH_TAIL_S` | 600 seconds | yes | The truth tracker goes on this long after a liftoff call. Not read by an engine yet. |
 
-`ENGINE` and the numbers after it sit in the **Engine** group of the form. `watch_launch` and
-`due_watches` read `ENGINE` when the caller gives no `engine`; a caller that names one wins. The
-numbers become the `EngineParams` of a `modes` watch once, when the watch starts, so a change
-applies to the next watch and not to one in progress. The default engine is `modes`. A host that
-must keep the old loop sets `"ENGINE": "rules"` in its `LAUNCH_LIFTOFF` dict before the row is made, or
-changes the row in the admin; a row that already exists keeps its value. A host on the default that never calls `register_modes_engine()` at start-up gets `LiftoffError` ("the modes engine is not built"); call it, or set `ENGINE` to `rules`. `EVENT_LOG_DAYS` and `TRUTH_TAIL_S` are stored but no engine reads them yet.
+`ENGINE` and the numbers after it sit in the **Engine** group of the form. The numbers become
+the `EngineParams` of a watch once, when the watch starts, so a change applies to the next watch
+and not to one in progress. `modes` is the only engine, so `ENGINE` has one valid value. The
+`rules` engine was removed in this version:
+
+- `"ENGINE": "rules"` (or any other name) in the host's `LAUNCH_LIFTOFF` dict is a `ValueError`
+  that says the engine was removed. It is raised when the settings row is made from the dict, and
+  whenever the dict is read directly (`liftoff_replay`).
+- A settings row that already says `rules` (migration 0003 made `rules` the default; a host that
+  never changed the row has it) cannot name a second engine. `watch_launch` and `due_watches`
+  run `modes` for it and write one warning to the log for each process. The admin form still
+  lists `Rules` for that row (the column keeps its old choices; a later release drops the unused
+  columns): pick `Modes` there to clear the warning.
+- A host that never calls `register_modes_engine()` at start-up gets `LiftoffError` ("the modes
+  engine is not built") from `watch_launch`.
+
+`EVENT_LOG_DAYS` and `TRUTH_TAIL_S` are stored but no engine reads them yet. The settings for the
+rules engine (`CLOSE_BEFORE`, `CLOSE_AFTER`, `STEP_FAR`, `STEP_CLOSE`) stay in the row and in the
+form, and no engine reads them.
 
 The Anthropic key and the webhook URL stay in the host's secret store; the admin never holds a
 secret or a prompt.
@@ -241,39 +254,16 @@ the row), so its own `--notify` and `ENABLED` always apply.
 
 ## How a liftoff, a scrub and a hold are decided
 
-No decision uses the launch clock on the screen. The model may read it, and the module saves
-it as evidence, but it never decides a liftoff, a scrub or a hold, and it does not pick close
-mode. The module uses the picture, the speech and the schedule (the NET and the launch window).
-
-- **Liftoff** needs the picture and a second witness. The picture: three tiles in a row where
-  the rocket is rising or flying, after two pad or ignition tiles, and the first of them is
-  from 2 minutes before to 2 minutes after the NET of the launch record (read again at each
-  step, so a NET that moves after a hold moves the span; the launch window does not widen it;
-  a climb outside the span is saved as evidence with its distance from the NET in seconds);
-  then the strong model reads
-  the sheet twice, a step apart, and both reads must show the climb. A replay, a graphic, a
-  render or an animation is not a climb (the prompt tells the model to call such a tile
-  `none`). The second witness is the speech (the commentary says the rocket lifted off, no
-  more than 2 minutes before the climb began: confidence `high`) or, when no one says it, a
-  picture that holds (the rocket stays airborne for 60 seconds in at least 60% of the tiles:
-  confidence `medium`). Speech alone never gives a liftoff: a pre-show reel can say "liftoff".
-  A candidate whose picture stalls (30 seconds with no airborne tile) is dropped.
-- **Scrub** needs two signals, or one and support (the stream ended or the window closed). The
-  signals are scrub text on the screen (two looks, 15 seconds apart) and a speech call
-  ("we are scrubbing today", with the words as a quote).
-- **Hold** comes from speech ("hold, hold, hold", with the quote) or from hold text on the
-  screen (two looks, 15 seconds apart). A clock that has only stopped is not a hold. The module
-  writes one `LiftoffEvent` and sends one notification of kind `hold` for each episode. A
-  speech call that the count resumed sets `resolved_at`; a liftoff closes an open hold; a hold
-  still open when the watch ends is closed with it. A hold never ends the watch, never gives
-  the outcome `scrub` and never counts as a scrub signal. The plan text says a hold sends no
-  notification; this replaces that line.
+The `modes` engine decides (see "The modes engine" below for its modes, witnesses and calls). In
+short: two yes looks in a row on the newest frames give a liftoff; a hold comes from the stopped
+clock, the speech, hold text on the screen or the Launch Library status, and sends one `hold`
+notification for each episode; a scrub read of the speech ends the watch with `scrub`. A hold
+never ends the watch and never counts as a scrub.
 
 The speech comes from the host's `Transcriber` (`Deps.transcriber`; the stream's `audio()`
-gives the clip). The module sends the strong model a text read of the last two minutes when new
-speech holds a liftoff, scrub, hold or resume phrase (`phrases.py`), at most once in 30
-seconds. A call counts only with its quote, and the module places the quote in time, so an old
-call in a later read does not count twice.
+gives the clip). The speech witness sends the strong model a text read of the last minutes when
+new speech holds a liftoff, scrub, hold or resume phrase (`phrases.speech_triggers`). A call
+counts only with its quote.
 
 ## When a site refuses a stream
 
@@ -286,35 +276,17 @@ stream on another site. There is no setting to get around a refusal.
 
 ```
 python manage.py liftoff_replay RECORDING_DIR --net 2026-12-20T14:00:00Z \
-    --backend launch_liftoff.testing.recorded_vision_from_directory
-```
-
-The directory holds JPEGs named by wall time (`20261220T135930Z.jpg`) and a `replies.json`.
-The command needs a named backend, so nothing live runs by default. It reveals no frame after
-the simulated now, prints the delay (detected minus first climbing frame), tokens in and out
-and the cost, and rolls its rows back unless you pass `--keep`.
-
-Add `--transcript FILE` to play speech: a JSON list (or an object with `segments`) of timed
-segments `{"start_s": 12.0, "end_s": 15.5, "text": "..."}`, in seconds from the first frame.
-The watch hears a segment only when it has ended by the simulated now, so the speech has no
-look-ahead either. Make the file with any speech-to-text tool; the accuracy test of Tasks#1792
-used `faster-whisper` (model `small`, int8, on the CPU, language found from the first 30 seconds
-of each clip, voice-activity filter on). Keep recordings and transcripts of a webcast out of a
-repository: the material is not ours.
-
-### Replay through the modes engine
-
-```
-python manage.py liftoff_replay RECORDING_DIR --net 2026-12-20T14:00:00Z --engine modes \
     --backend launch_liftoff.backends.claude_cli.ClaudeCliVision --events-out run1.jsonl
 ```
 
-`--engine modes` runs the recording through `run_modes_watch` (the command's own default stays `--engine rules`,
-the path above, unchanged). The frames come from the file feed of `sources.file`: a frame is
-visible only at or before the simulated now, and the clock moves only by the runner's own
-sleeps, one second at a time, so the run sleeps no real time. After each second the command
-waits (in real time) until every look it started has answered, so a slow backend only makes the
-run longer and the result does not change from run to run.
+The directory holds JPEGs named by wall time (`20261220T135930Z.jpg`). The command needs a named
+backend, so nothing live runs by default. It runs the recording through `run_modes_watch`. The
+frames come from the file feed of `sources.file`: a frame is visible only at or before the
+simulated now, and the clock moves only by the runner's own sleeps, one second at a time, so the
+run sleeps no real time. After each second the command waits (in real time) until every look it
+started has answered, so a slow backend only makes the run longer and the result does not change
+from run to run. It reads no speech. Keep recordings of a webcast out of a repository: the
+material is not ours.
 
 `--backend` is a dotted path to one of three things. A class is called with no arguments (such
 as `ClaudeCliVision`, the `claude` command). A function (an object with no `ask`) is called with
@@ -331,29 +303,27 @@ brought the call, in seconds with one decimal; `detected_at` includes it. The no
 the notice it would send. The rows roll back unless you pass `--keep`.
 
 The output has one line for each call (`call: liftoff at <frame time> (+62.0 s in the recording)
-signals=look seq=N`; hold, scrub and `climb_out_of_span` calls too) and then the lines of the old
-path (outcome, delay, calls, tokens, cost). The calls come from the event log replayed through a
+signals=look seq=N`; hold, scrub and `climb_out_of_span` calls too) and then the result lines
+(outcome, delay, calls, tokens, cost). The calls come from the event log replayed through a
 fresh decider, so they are the live calls. `--events-out FILE` keeps that log (a new file or an
 empty one) for `liftoff_replay_events`. `--status` sets the Launch Library status of the record
-(default `Go for Launch`). `--transcript` is refused: the modes engine reads no speech yet.
+(default `Go for Launch`).
 Only the look witnesses run in a replay (`look`, and the slow `look_slow` of `HOLD`): the clock, text and speech witnesses wait on a real-time timer and call the backend, so a replay that runs faster than real time cannot drive them. The command prints the list it replays.
 
-## Engines
+## The engine
 
-`watch_launch(..., engine=None)` picks the detector for one watch.
-
-- `"rules"`: the loop described above. Pass it, or set `ENGINE` to `rules`, to use it.
-- `None` or `"modes"` (the default): the runner that the new engine registers with
-  `launch_liftoff.engine.hook.register_engine("modes", runner)`. It gets the same `spec_for`,
-  `deps`, `clock`, `sleep` and `stop` as keyword arguments (after the first two), and its
-  `WatchResult` is returned. Until a runner is registered, `"modes"` raises `LiftoffError`
-  ("the modes engine is not built"), so a host cannot select it by mistake.
-- Any other name raises `ValueError`.
+`watch_launch(spec_for, deps, *, clock=None, sleep=time.sleep, stop=None)` hands the watch to the
+runner that the host registered with `launch_liftoff.engine.hook.register_engine("modes",
+runner)` (in practice `register_modes_engine()`, below). The runner gets the same `spec_for`,
+`deps`, `clock`, `sleep` and `stop` as keyword arguments (after the first two), and its
+`WatchResult` is returned. With no runner registered, `watch_launch` raises `LiftoffError`
+("the modes engine is not built"). `watch_launch` has no `engine` argument; the `rules` engine,
+and the `engine` argument that picked it, were removed.
 
 ### The modes engine
 
 The runner is `launch_liftoff.engine.runner.run_modes_watch`. The host registers it once, for
-example in `AppConfig.ready`, and then passes `engine="modes"`:
+example in `AppConfig.ready`:
 
 ```python
 from launch_liftoff.engine.runner import register_modes_engine
@@ -369,8 +339,8 @@ gives one here. The runner writes one file for each launch and attempt,
 becomes `_`, so a key never leaves the folder), for `liftoff_replay_events`. A restart of the same
 attempt appends to the same file and goes on from the last event number.
 
-A watch makes or takes the `LiftoffDetection` row and its lease as the old engine does, finds a
-stream with the same search (live check, dead list, site breaker), and then runs one loop, each
+A watch makes or takes the `LiftoffDetection` row and its lease, finds a
+stream with the stream search (live check, dead list, site breaker), and then runs one loop, each
 second, on one thread. That thread is the only one that touches the database:
 
 - `PRE_LAUNCH` (the start): the record and the tick run. At NET - 30 s the time rule opens
@@ -399,7 +369,7 @@ by the loop: a stream that dies shows as an ended frame feed (`stream_ended`) an
 (`VISION_ERRORS_MAX`). The periodic live check moves to the `stream_live` witness on its own
 thread (a later unit).
 
-The limits are the old ones: `MAX_WATCH_H`, `MAX_COST_USD` (the cost of the look calls, from the
+The limits are `MAX_WATCH_H`, `MAX_COST_USD` (the cost of the look calls, from the
 reply tokens and `PRICES`), `VISION_ERRORS_MAX` (look errors in a row) and the stream failures
 and the breaker. The `claude` command backend reports 0 tokens, so `MAX_COST_USD` never stops
 a watch that uses it; `MAX_WATCH_H` is then the only limit. A decision tree that breaks its
@@ -412,8 +382,6 @@ frame feed) and the speech witness (it needs `stream.audio` and `Deps.transcribe
 `whisper` extra is optional). A witness that the stream or the host cannot give is skipped with
 one warning and the watch goes on. Not built yet: the witnesses for the live check, light and
 motion (the mode table names them; the group skips a name with no factory).
-
-The host chooses the engine for each call; nothing in the database selects it.
 
 ## Tests
 
