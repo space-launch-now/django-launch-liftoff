@@ -156,7 +156,7 @@ class LaunchSpec:
 @dataclass(frozen=True)
 class Frame:
     jpeg: bytes
-    taken_at: datetime  # the wall time the frame was captured
+    taken_at: datetime  # picture time: counted from the run time (live feed); wall time (recording)
 
 
 @dataclass(frozen=True)

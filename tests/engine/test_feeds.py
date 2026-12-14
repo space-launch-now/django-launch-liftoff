@@ -2,6 +2,7 @@
 
 import io
 import json
+import subprocess
 import threading
 from datetime import timedelta
 from types import SimpleNamespace
@@ -47,6 +48,9 @@ class FakeProc:
     def terminate(self):
         self.terminated = True
         self.stdout.gate.set()  # a real pipe gives EOF when its process ends
+
+    def wait(self, timeout=None):
+        return 0
 
 
 class TickClock:
@@ -360,6 +364,11 @@ class StubbornProc(FakeProc):
     def kill(self):
         self.killed = True
         self.stdout.gate.set()
+
+    def wait(self, timeout=None):
+        if not self.killed:
+            raise subprocess.TimeoutExpired("ffmpeg", timeout)
+        return -9
 
 
 def test_close_kills_a_process_that_ignores_terminate():
