@@ -164,7 +164,7 @@ class Ticks:
             self._set = True
 
 
-def test_a_wire_feed_that_ends_early_logs_once_and_the_wires_send_nothing(caplog):
+def test_a_wire_feed_that_ends_early_logs_once_and_sends_one_blind_pulse_and_no_state_pulse(caplog):
     feed = FrameFeed()
     feed.finish()
     out, ticks = [], Ticks(stop_at=4)
@@ -386,19 +386,42 @@ def test_a_stalled_feed_gives_a_blind_pulse_with_the_time_of_the_last_frame():
     assert blind.frame_at == at(40)  # the wall time, like a tick: it stays in the window
 
 
-def test_a_blind_pulse_comes_once_a_second_and_stops_when_the_feed_is_fine_again():
-    # Mutation: no pace check (every poll pulses): the second call below gives a pulse.
+def test_a_blind_pulse_comes_at_once_then_each_ten_seconds_and_stops_when_the_feed_is_fine():
+    # Mutation: the pace is ``pulse_every_s`` (1 s) again: the 1 s call gives a pulse.
     clock, feed = Moving(), FrameFeed()
     witness = LightWitness(feed, Scripted([]), now=clock)
     stalled(feed)
     assert witness.blind_pulse() is not None
-    clock.now = at(0.5)
-    assert witness.blind_pulse() is None
-    clock.now = at(1.0)
+    for later in (0.5, 1.0, 9.9):
+        clock.now = at(later)
+        assert witness.blind_pulse() is None
+    clock.now = at(10.0)
     assert witness.blind_pulse() is not None
     feed.set_health(FeedHealth())  # the reader has frames again
-    clock.now = at(5)
+    clock.now = at(25)
     assert witness.blind_pulse() is None
+
+
+def test_a_change_from_stalled_to_ended_pulses_at_once():
+    # Mutation: the state is not compared (only the time): the second call gives nothing.
+    clock, feed = Moving(), FrameFeed()
+    witness = LightWitness(feed, Scripted([]), now=clock)
+    stalled(feed)
+    assert witness.blind_pulse().value["state"] == "stalled"
+    clock.now = at(1)
+    feed.finish("gave up")
+    assert witness.blind_pulse().value["state"] == "ended"
+
+
+def test_the_worst_case_is_one_blind_pulse_each_ten_seconds_for_each_wire():
+    clock, feed = Moving(), FrameFeed()
+    witness = LightWitness(feed, Scripted([]), now=clock)
+    stalled(feed)
+    count = 0
+    for tenth in range(0, 3600 * 10):  # an hour of polls, 0.1 s apart
+        clock.now = at(tenth / 10)
+        count += witness.blind_pulse() is not None
+    assert count == 360
 
 
 def test_a_wire_that_saw_no_frame_says_since_null():

@@ -22,12 +22,14 @@ below is the frozen number.
 The pulse is ``witness`` and ``kind`` both ``light`` (or ``motion``), with ``{"on": bool}``.
 
 **Blind.** While the wire feed is stalled or has ended, no frame comes and no state pulse can.
-The witness then pulses ``light.blind`` (or ``motion.blind``) about each ``PULSE_EVERY_S`` of wall
-time, with ``{"state": "stalled" | "ended", "since": <frame time of the last frame, or null>}``
-and the wall time as its frame time (like a tick, so it stays in the decider window). A wire is
-blind from its newest blind pulse until a state pulse follows. The tree does not read a blind wire
-as off (``trees/countdown.py``). A feed with no ``health`` and no ``ended`` flag (a replay) never
-pulses blind.
+The witness then pulses ``light.blind`` (or ``motion.blind``) at once, again when the state
+changes (``stalled`` to ``ended``), and then each ``BLIND_EVERY_S`` of wall time. The value is
+``{"state": "stalled" | "ended", "since": <frame time of the last frame, or null>}``
+and the pulse has the wall time as its frame time (like a tick, so it stays in the decider
+window). A wire is blind from its newest blind pulse until a state pulse follows. The tree does
+not read a blind wire as off (``trees/countdown.py``). A feed with no ``health`` and no
+``ended`` flag (a replay) never pulses blind.
+
 ``numpy`` and ``opencv-python-headless`` come with the optional extra ``wires`` (guess G16). This
 module imports without them; building a detector or a witness without them raises
 ``WiresUnavailableError``. The witness thread never touches the Django database.
@@ -53,6 +55,7 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "BASE_GAP_FRAMES",
+    "BLIND_EVERY_S",
     "BASE_MIN_FRAMES",
     "BASE_WINDOW_FRAMES",
     "CUT_DIFF",
@@ -125,6 +128,9 @@ _MOVING_MIN_PIXELS = 30  # the median needs more moving pixels than this
 # --- the witness layer (not frozen by Tasks#1864) ---
 HOLD_S = 3.0  # a fired wire stays on this long (guess G15, the Tasks#1865 worker's choice)
 PULSE_EVERY_S = 1.0  # frame seconds between two pulses of one wire
+# Wall seconds between two blind pulses of one wire (a change of state pulses at once). The decider
+# window is 30 s, so the newest blind pulse is never older than this and two or three stay in it.
+BLIND_EVERY_S = 10.0
 _POLL_S = 0.2  # wall seconds between two looks at the feed
 _READ_ALL = 10_000  # a poll reads every frame the feed holds, so a burst or a slow turn loses none
 
@@ -330,6 +336,8 @@ class WireWitness(Witness):
         self._pulsed_at: datetime | None = None
         self._last_on = False  # what the last pulse said
         self._blind_at: datetime | None = None  # wall time of the last blind pulse
+        self._blind_state: str | None = None  # the state that pulse said
+        self._was_blind = False  # the feed was blind at the last look
 
     def pulses(self) -> list[Pulse]:
         """Take every frame that is new since the last call, in order, and give each pulse that
@@ -341,6 +349,7 @@ class WireWitness(Witness):
         fires costs one extra pulse. The cadence counts from the last pulse. Frame time and frame
         order alone decide, so the same frames give the same pulses one by one or in a group."""
         out: list[Pulse] = []
+        self._note_recovery()
         for frame in self._new_frames():
             self._seen = frame.taken_at
             fired = self._detector.update(frame.jpeg)
@@ -368,21 +377,35 @@ class WireWitness(Witness):
             )
         return out
 
+    def _note_recovery(self) -> None:
+        """When the feed is fine again after being blind, the first frame gives a state pulse at
+        once (the cadence starts over), so the tree sees the wire is no longer blind without
+        waiting up to ``pulse_every_s`` of frame time. The stamps of a feed that was opened again
+        rise past the newest one read (``sources/ytdlp.py``, ``_FrameStamper``), so no frame is
+        lost to ``_seen``."""
+        blind = self._feed_state() is not None
+        if self._was_blind and not blind:
+            self._pulsed_at = None
+            self._blind_at = self._blind_state = None
+        self._was_blind = blind
+
     def blind_pulse(self) -> Pulse | None:
-        """A ``<name>.blind`` pulse when the feed is stalled or ended and ``pulse_every_s`` of wall
-        time has passed since the last one; else None. Call it after ``pulses()``, so every frame
-        that came is read first and ``since`` is the time of the last frame the wire saw."""
+        """A ``<name>.blind`` pulse when the feed is stalled or ended and its state changed or
+        ``BLIND_EVERY_S`` of wall time has passed since the last one; else None. Call it after
+        ``pulses()``, so every frame that came is read first and ``since`` is the time of the last
+        frame the wire saw."""
         state = self._feed_state()
         if state is None:
-            self._blind_at = None
+            self._blind_at = self._blind_state = None
             return None
         now = self._now()
         if (
             self._blind_at is not None
-            and (now - self._blind_at).total_seconds() < self.pulse_every_s
+            and state == self._blind_state
+            and (now - self._blind_at).total_seconds() < BLIND_EVERY_S
         ):
             return None
-        self._blind_at = now
+        self._blind_at, self._blind_state = now, state
         return Pulse(
             witness=self.name,
             kind=blind_kind(self.name),

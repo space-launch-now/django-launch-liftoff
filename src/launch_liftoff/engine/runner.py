@@ -231,6 +231,19 @@ def engine_parts(params: EngineParams | None = None) -> EngineParts:
     return EngineParts(ModeTable(DEFAULT_ROWS, trees), trees, params, keep_latest)
 
 
+@dataclass
+class _BlindSpan:
+    """One time a wire's feed was blind: from ``since`` (frame time of its last frame) until the
+    next state pulse (``until``; None while it lasts)."""
+
+    since: datetime
+    state: str
+    until: datetime | None = None
+
+    def covers(self, when: datetime) -> bool:
+        return self.since < when and (self.until is None or when < self.until)
+
+
 class _WireLog:
     """The ``light`` and ``motion`` pulses the loop has seen, to read the wire state at a call.
 
@@ -241,11 +254,9 @@ class _WireLog:
         self._seen: dict[str, deque[Pulse]] = {
             name: deque(maxlen=_WIRE_KEEP) for name in countdown.WIRE_NAMES
         }
-        # Per wire, the spans (start, end) of blindness in frame time; ``end`` None is still open.
-        self._blind: dict[str, list[list[datetime | None]]] = {
-            name: [] for name in countdown.WIRE_NAMES
+        self._blind: dict[str, deque[_BlindSpan]] = {
+            name: deque(maxlen=_BLIND_KEEP) for name in countdown.WIRE_NAMES
         }
-        self._blind_state: dict[str, str] = {}  # the state ("stalled", "ended") of an open span
 
     def note(self, pulse: Pulse) -> None:
         name = pulse.witness
@@ -253,37 +264,27 @@ class _WireLog:
             return
         if pulse.kind == name:
             self._seen[name].append(pulse)
-            self._close_blind(name, pulse.frame_at)
+            spans = self._blind[name]
+            if spans and spans[-1].until is None:
+                spans[-1].until = pulse.frame_at
         elif pulse.kind == blind_kind(name):
             self._open_blind(name, pulse)
 
     def _open_blind(self, name: str, pulse: Pulse) -> None:
-        self._blind_state[name] = str(pulse.value.get("state") or "stalled")
+        state = str(pulse.value.get("state") or "stalled")
         spans = self._blind[name]
-        if spans and spans[-1][1] is None:
-            return  # already blind: only the state may have changed
+        if spans and spans[-1].until is None:
+            spans[-1].state = state  # already blind: only the state may have changed
+            return
         try:
             since = parse_iso(pulse.value["since"]) if pulse.value.get("since") else _FROM_START
         except (TypeError, ValueError):
             since = _FROM_START
-        spans.append([since, None])
-        del spans[:-_BLIND_KEEP]
-
-    def _close_blind(self, name: str, at: datetime) -> None:
-        spans = self._blind[name]
-        if spans and spans[-1][1] is None:
-            spans[-1][1] = at
-            self._blind_state.pop(name, None)
+        spans.append(_BlindSpan(since, state))
 
     def blind_now(self) -> dict[str, str]:
         """The wires that are blind now, each with its state (``stalled`` or ``ended``)."""
-        return dict(self._blind_state)
-
-    def _blind_at(self, name: str, when: datetime) -> bool:
-        return any(
-            start is not None and start < when and (end is None or when < end)
-            for start, end in self._blind[name]
-        )
+        return {name: s[-1].state for name, s in self._blind.items() if s and s[-1].until is None}
 
     def at(self, when: datetime) -> dict[str, bool | None]:
         """For each wire: ``on`` of its newest pulse with a frame time at or before ``when``;
@@ -292,10 +293,9 @@ class _WireLog:
         state: dict[str, bool | None] = {}
         for name, pulses in self._seen.items():
             newest = countdown.newest_wire_pulse((p for p in pulses if p.frame_at <= when), name)
+            blind = any(span.covers(when) for span in self._blind[name])
             state[name] = (
-                None
-                if newest is None or self._blind_at(name, when)
-                else newest.value.get(countdown.WIRE_ON_KEY) is True
+                None if newest is None or blind else newest.value.get(countdown.WIRE_ON_KEY) is True
             )
         return state
 

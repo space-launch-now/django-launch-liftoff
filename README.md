@@ -502,15 +502,18 @@ one warning and the watch goes on. Not built yet: the witnesses for the live che
 motion (the mode table names them; the group skips a name with no factory).
 
 **Blind wires and dead feeds.** A wire whose feed is stalled or has ended is blind, not off. The
-light and motion witnesses then pulse `light.blind` and `motion.blind` (about once a second, with
-the state `stalled` or `ended`) and the `COUNTDOWN` tree does not run its `climb_after_s`
-no-wire deadline while a wire is blind: it runs again from the first state pulse after. A call row
-stores `null` for a wire with no pulse since its feed went blind. When a feed was dead or stalled
-as a call was decided, the call carries one more signal, `feeds:` and the feeds joined with `+`
-(`look_stalled`, `look_ended`, `light_stalled`, `motion_ended`, `audio_ended`), for example
-`feeds:light_stalled+motion_stalled`; the notice and the call row show it. A watch with healthy
-feeds has no such signal. `PRE_LAUNCH` and `HOLD` run no wire, so blindness changes nothing there.
-The speech witness logs one INFO line when its audio ends for good.
+light and motion witnesses then pulse `light.blind` and `motion.blind` (at once, again when the
+state changes from `stalled` to `ended`, and then every 10 s of wall time: at most 360 pulses an
+hour for each wire). While a wire is blind, the `COUNTDOWN` tree moves its `climb_after_s` no-wire
+deadline later, by at most `BLIND_DEADLINE_EXTRA_S` (300 s, a constant in `trees/countdown.py`).
+After that it leaves `COUNTDOWN` for `PRE_LAUNCH` as the deadline does, with a `wires_blind_exit`
+note that says the wires were blind. From the first state pulse after the feed is back, the plain
+deadline applies. A call row stores `null` for a wire with no pulse since its feed went blind. When
+a feed was dead or stalled as a call was decided, the call carries one more signal, `feeds:` and
+the feeds joined with `+` (`look_stalled`, `look_ended`, `light_stalled`, `motion_ended`,
+`audio_ended`), for example `feeds:light_stalled+motion_stalled`; the notice and the call row show
+it. A watch with healthy feeds has no such signal. `PRE_LAUNCH` and `HOLD` run no wire, so
+blindness changes nothing there. The speech witness logs one INFO line when its audio ends for good.
 
 ## Tests
 

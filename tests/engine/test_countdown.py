@@ -474,6 +474,71 @@ def test_a_blind_wire_takes_no_part_in_the_prelaunch_time_rule():
     assert opens([blind("light", -25)]) == opens([]) == [EnterMode(COUNTDOWN)]
 
 
+def blind_each(sec_from, sec_to, every=1, wires=("light", "motion")):
+    """Blind pulses and ticks, ``every`` seconds."""
+    return [
+        p
+        for sec in range(sec_from, sec_to + 1, every)
+        for p in ([blind(w, sec) for w in wires] + [tick(sec)])
+    ]
+
+
+@pytest.mark.parametrize("age", [10, 20, 29])
+def test_a_blind_pulse_that_is_still_in_the_window_holds_the_deadline_at_its_edge(age):
+    # The witness pulses blind every 10 s, so the newest blind pulse is never older than that; the
+    # window is 30 s. Mutation: read blind from a pulse older than the window edge (a 30 s limit
+    # that is 1 s short): the 29 s case exits.
+    decider = make_decider()
+    feed_all(decider, [baseline(), blind("light", 120 - age), blind("motion", 120 - age)])
+    out = feed_all(decider, [tick(120)], first_seq=10)
+    assert out == []
+    assert decider.mode == COUNTDOWN
+
+
+def test_blind_at_the_deadline_and_299_s_later_stays_open():
+    # Mutation: the cap is 0 (``BLIND_DEADLINE_EXTRA_S = 0``): this exits at 120 s.
+    decider = make_decider()
+    feed_all(decider, [baseline(), *blind_each(110, 120)], first_seq=1)
+    assert decider.mode == COUNTDOWN
+    feed_all(decider, blind_each(121, 419, every=10), first_seq=100)
+    assert decider.mode == COUNTDOWN
+    assert [c.kind for c in decider.calls] == []
+
+
+def test_blind_300_s_after_the_deadline_leaves_countdown_with_the_blind_note():
+    # Mutation: the cap never ends (``_wire_exit`` returns None while blind): stays COUNTDOWN.
+    decider = make_decider()
+    feed_all(decider, [baseline(), *blind_each(110, 419, every=5)])
+    assert decider.mode == COUNTDOWN
+    out = feed_all(decider, [blind("light", 420), blind("motion", 420), tick(420)], first_seq=500)
+    assert decider.mode == PRE_LAUNCH
+    notes_ = [a for a in out if isinstance(a, Call)]
+    assert [c.kind for c in notes_] == [countdown.CALL_BLIND_EXIT]
+    assert "blind" in notes_[0].detail["reason"]
+    assert out[-1] == EnterMode(PRE_LAUNCH)
+
+
+def test_one_wire_off_and_one_blind_follows_the_same_cap():
+    decider = make_decider()
+    pulses = [baseline()]
+    for sec in range(110, 420, 5):
+        pulses += [wire("light", sec, False), blind("motion", sec), tick(sec)]
+    feed_all(decider, pulses)
+    assert decider.mode == COUNTDOWN
+    out = feed_all(
+        decider, [wire("light", 420, False), blind("motion", 420), tick(420)], first_seq=500
+    )
+    assert out[-1] == EnterMode(PRE_LAUNCH)
+
+
+def test_without_a_blind_wire_the_plain_deadline_gives_no_blind_note():
+    decider = make_decider()
+    out = feed_all(
+        decider, [baseline(), wire("light", 119, False), wire("motion", 119, False), tick(120)]
+    )
+    assert out == [EnterMode(PRE_LAUNCH)]
+
+
 def test_the_newest_pulse_of_a_wire_counts_not_an_older_one():
     decider = make_decider()
     feed_all(decider, [baseline(), wire("light", 110, True), wire("light", 119, False), tick(120)])
