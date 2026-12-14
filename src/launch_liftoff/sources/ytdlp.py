@@ -56,9 +56,7 @@ AUDIO_FIRST_SETTLE_S = 2.0
 AUDIO_REACH_BACK_S = 10.0
 # A fall of the lag by this much shows that a catch-up is going on.
 _CATCH_UP_S = 0.2
-# A rise of the lag by this much over the least one means a new stall, and the lag starts again
-# from there (the jitter of real lumps stays under 2 s).
-_NEW_STALL_S = 3.0
+
 YTDLP_TIMEOUT_S = 60.0
 WARMUP_S = 25.0
 
@@ -206,10 +204,12 @@ class _PcmBuffer:
     the lag down again, and nothing is lost. So the buffer does not act on a lag over
     ``AUDIO_MAX_LAG_S`` at once: it waits until the lag has stopped shrinking for
     ``AUDIO_SETTLE_S``. A catch-up that gains less than ``_CATCH_UP_S`` in that time (under about
-    1.02 times real time) counts as no catch-up. A rise of the lag by ``_NEW_STALL_S`` (a second
-    stall) starts the wait again. When the lag has stopped shrinking, the audio was skipped, and a
-    new run starts at the first sample that no clip has held, with the time jump equal to the lag
-    that is left. A clip never crosses the start of a run. A lag under the limit stays: the times
+    1.02 times real time) counts as no catch-up. A second stall while the lag is still over the
+    limit is not seen as one: real audio comes in groups with the rhythm of the stream segments,
+    and the lag rises by a segment at each group. When the lag has stopped shrinking, the audio
+    was skipped, and a new run starts at the first sample that no clip has held, with the time
+    jump equal to the lag that is left. A clip never crosses the start of a run. A lag under the
+    limit stays: the times
     are behind by that much (a skip of that size goes unseen). The sample clock itself drifts from
     the wall clock (100 ppm is 15 s in about 42 h): a new run starts then, and that is fine.
 
@@ -259,11 +259,7 @@ class _PcmBuffer:
                 self._lag_floor = None
                 if lag_s < 0 and not self._frozen:
                     self._run_time, self._moved_at = guess, now
-            elif (
-                self._lag_floor is None
-                or lag_s < self._lag_floor - _CATCH_UP_S
-                or lag_s > self._lag_floor + _NEW_STALL_S
-            ):
+            elif self._lag_floor is None or lag_s < self._lag_floor - _CATCH_UP_S:
                 self._lag_floor, self._lag_since = lag_s, now  # a catch-up gets its chance
             elif (now - self._lag_since).total_seconds() >= AUDIO_SETTLE_S:
                 self._new_run(now)

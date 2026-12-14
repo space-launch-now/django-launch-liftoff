@@ -98,11 +98,13 @@ class Sim:
         mode="hold",
         start_s=0.0,
         delivery=None,
+        natural=None,
         catch_up_s=0.0,
     ):
         self.now_s = 0.0
         self.lump_s, self.jitter, self.stall, self.mode = lump_s, jitter, stall, mode
         self.delivery = delivery  # a function: lump index -> wall second, replaces the schedule
+        self.natural = natural  # a function: lump index -> wall second, before a stall
         self.catch_up_s = catch_up_s  # the least time between two lumps of a backlog
         self._times: list = []
         self.next_lump = 0
@@ -133,7 +135,10 @@ class Sim:
             return self.delivery(k)
         while len(self._times) <= k:
             n = len(self._times)
-            at = (n + 1) * self.lump_s + self.jitter[n % len(self.jitter)]
+            if self.natural:
+                at = self.natural(n)
+            else:
+                at = (n + 1) * self.lump_s + self.jitter[n % len(self.jitter)]
             if self.stall and self.stall[0] < at < self.stall[1]:
                 if self.mode == "skip":
                     self._times.append(None)
@@ -141,7 +146,7 @@ class Sim:
                 at = self.stall[1]
             before = [t for t in self._times if t is not None]
             if before:
-                at = max(at, before[-1] + self.catch_up_s)
+                at = max(at, before[-1] + self.catch_up_s if before[-1] > at else before[-1])
             self._times.append(at)
         return self._times[k]
 
@@ -171,6 +176,7 @@ class Watch:
 
     def __init__(self, sim, *, params=None):
         self.sim, self.asked, self.pulses, self.fail = sim, [], [], False
+        self.got = []  # (wall second, whether the listen had a clip)
         self.model = ContentModel()
         self.witness = SpeechWitness(
             self._audio,
@@ -185,7 +191,9 @@ class Watch:
         self.asked.append(seconds)
         if self.fail:
             raise RuntimeError("the audio step failed")
-        return self.sim.stream.audio(seconds)
+        clip = self.sim.stream.audio(seconds)
+        self.got.append((self.sim.now_s, clip is not None))
+        return clip
 
     def listen(self, t):
         self.sim.advance_to(t)
@@ -839,35 +847,103 @@ def test_a_hold_stall_with_a_fast_catch_up_keeps_the_words_on_the_wall_clock():
 def test_a_skip_puts_the_words_on_the_wall_clock_again_after_the_settle_time():
     stall = (100.0, 140.0)
     watch = Watch(Sim(1.0, stall=stall, mode="skip"))
-    watch.run(5.0, stall[1] + 30.0)
+    watch.run(5.0, stall[1] + 50.0)
     # the words of the settle time are on the old time line: early by the lag, 40 s here
     assert_on_the_wall_clock(watch, early_ok=(stall[1] + 12, 40.0))
     late = [w for w in watch.witness._words if second_of(w.text) >= stall[1] + 12]
     assert late  # and the later ones are on the wall clock to within a second
 
 
-def _two_stalls():
-    """Lumps of 1 s. A stall from 100 s to 130 s; a catch-up of one lump each 0.5 s; a second
-    stall from 135 s to 147 s while the first lag is still over the limit. All audio arrives."""
-    prev, times = -1.0, []
-    for k in range(500):
-        at = k + 1.0
-        if 100.0 < at < 130.0:
-            at = 130.0
-        at = max(at, prev + 0.5 if prev >= 130.0 else prev)
-        if 135.0 < at < 147.0:
-            at = 147.0
-        times.append(at)
-        prev = at
-    return lambda k: times[k]
+# --- Round 6: audio in the rhythm of the stream segments ---------------------------------------
+
+LUMP_S = 0.125  # about the 0.12 s of audio that one read of the pipe gives
 
 
-def test_a_second_stall_in_the_middle_of_a_catch_up_is_not_a_new_run(caplog):
-    sim = Sim(1.0, delivery=_two_stalls())
+def segment_rhythm(seg_s, seed, *, burst_s=None, spread_s=0.3, max_jitter_s=0.5):
+    """When each lump arrives, for a stream that is cut in segments of ``seg_s`` s.
+
+    The lumps of a segment (``LUMP_S`` of audio each) come as a group spread over ``spread_s``,
+    when the last sample of the segment is live plus a jitter of up to ``max_jitter_s`` (one for
+    the group). With ``burst_s`` the first 15 s of audio come in that time, and stream second
+    ``s`` is live at ``s + burst_s - 15`` after it (as in ``_burst``).
+    """
+    rng = random.Random(seed)
+    jitter = [rng.uniform(0.0, max_jitter_s) for _ in range(2000)]
+    per_segment = round(seg_s / LUMP_S)
+    burst_lumps = round(15.0 / LUMP_S) if burst_s else 0
+    offset = (burst_s - 15.0) if burst_s else 0.0
+
+    def natural(k):
+        if k < burst_lumps:
+            return burst_s * (k + 1) / burst_lumps
+        group, i = divmod(k, per_segment)
+        return (group + 1) * seg_s + offset + jitter[group] + spread_s * (i + 1) / per_segment
+
+    return natural
+
+
+def _rhythm_sim(seg_s=5.0, seed=0, **kw):
+    natural = segment_rhythm(seg_s, seed, **{k: kw.pop(k) for k in ("burst_s",) if k in kw})
+    return Sim(LUMP_S, natural=natural, **kw)
+
+
+@pytest.mark.parametrize("seg_s", [2.0, 5.0, 6.0])
+def test_in_the_rhythm_of_the_segments_the_words_are_on_the_wall_clock(seg_s):
+    watch = Watch(_rhythm_sim(seg_s, seed=1))
+    watch.run(5.0, 100.0)
+    assert_no_gap(watch)
+    assert_on_the_wall_clock(watch, tolerance=1.5)
+
+
+@pytest.mark.parametrize("seg_s", [2.0, 5.0, 6.0])
+@pytest.mark.parametrize("skip_s", [16.0, 40.0, 80.0])
+def test_a_skip_in_the_rhythm_of_the_segments_is_one_new_run_and_one_line(caplog, seg_s, skip_s):
+    stall = (100.0, 100.0 + skip_s)
+    sim = _rhythm_sim(seg_s, seed=2, stall=stall, mode="skip")
     watch = Watch(sim)
     with caplog.at_level(logging.WARNING, logger=speech.__name__):
-        watch.run(5.0, 260.0)
+        watch.run(5.0, stall[1] + 50.0)
+    lost = [r.getMessage() for r in caplog.records if "lost" in r.getMessage()]
+    assert len(lost) == 1, lost
+    assert abs(int(lost[0].split("lost ")[1].split(" s")[0]) - skip_s) <= 12
+    assert sim.stream._pcm.runs == 2
+    assert_each_second_once(watch)
+    # the words of the settle time are on the old time line, early by the lag
+    assert_on_the_wall_clock(watch, tolerance=1.5, early_ok=(stall[1] + 25, skip_s + seg_s))
+    assert [w for w in watch.witness._words if second_of(w.text) >= stall[1] + 25]
+
+
+@pytest.mark.parametrize("speed", [4.8, 1.44])
+def test_a_hold_stall_in_the_rhythm_of_the_segments_is_no_new_run(caplog, speed):
+    sim = _rhythm_sim(5.0, seed=3, stall=(100.0, 140.0), mode="hold", catch_up_s=LUMP_S / speed)
+    watch = Watch(sim)
+    with caplog.at_level(logging.WARNING, logger=speech.__name__):
+        watch.run(5.0, 140.0 + 40.0 / (speed - 1.0) + 40.0)
     assert not [r for r in caplog.records if "lost" in r.getMessage()]
     assert sim.stream._pcm.runs == 1
     assert_no_gap(watch)
-    assert_on_the_wall_clock(watch)
+    assert_on_the_wall_clock(watch, tolerance=1.5)
+
+
+@pytest.mark.parametrize("burst_s", [0.3, 1.4])
+def test_a_start_up_burst_and_then_the_rhythm_of_the_segments_keep_the_words_on_the_wall_clock(
+    burst_s,
+):
+    watch = Watch(_rhythm_sim(5.0, seed=4, burst_s=burst_s))
+    watch.run(5.0, 120.0, first_s=1.0)
+    assert_each_second_once(watch)
+    assert_on_the_wall_clock(watch, live_offset=burst_s - 15.0, tolerance=2.0)
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_the_first_clip_comes_soon_after_the_first_lump_and_no_listen_after_it_is_empty(seed):
+    rng = random.Random(1000 + seed)
+    burst_s = rng.choice([None, 0.3, 1.4])
+    sim = _rhythm_sim(5.0, seed=seed, burst_s=burst_s)
+    watch = Watch(sim)
+    first_lump = sim._delivery(0)
+    watch.run(5.0, 80.0, first_s=first_lump + 5.0 * rng.random())
+    got = [ok for _, ok in watch.got]
+    first_clip = got.index(True)
+    assert watch.got[first_clip][0] <= first_lump + 20.0
+    assert all(got[first_clip:])
