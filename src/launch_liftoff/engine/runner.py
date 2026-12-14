@@ -524,6 +524,11 @@ class _Ending:
     call: Call | None = None
 
 
+# The row is done (another process ended it). Ending the watch with this writes nothing and the
+# claim sends no second notice.
+_ROW_ENDED = _Ending("host_closed", "the row was ended by another process")
+
+
 @dataclass(frozen=True)
 class _Limits:
     max_watch: timedelta
@@ -678,6 +683,7 @@ class _Watch:
         self._next_acquire: datetime | None = None
         self._next_checkpoint: datetime | None = None
         self._in_flight_at = self._saved_in_flight(saved)
+        self._in_flight_seen_at = self._saved_time(saved, "in_flight_seen_at")
         self._look_errors = 0
         self._tree_errors = 0
         self._tree_messages: set[str] = set()
@@ -689,13 +695,18 @@ class _Watch:
     # -- set up and shut down -------------------------------------------------------------
 
     @staticmethod
-    def _saved_in_flight(saved: Mapping[str, Any]) -> datetime | None:
-        """The frame time of the In Flight pulse that an earlier run of this watch saw."""
-        raw = saved.get("in_flight_at")
+    def _saved_time(saved: Mapping[str, Any], key: str) -> datetime | None:
+        """A time that an earlier run of this watch saved (None when missing or not a time)."""
+        raw = saved.get(key)
         try:
             return to_utc(parse_iso(raw)) if isinstance(raw, str) else None
         except ValueError:
             return None
+
+    @classmethod
+    def _saved_in_flight(cls, saved: Mapping[str, Any]) -> datetime | None:
+        """The frame time of the In Flight pulse that an earlier run of this watch saw."""
+        return cls._saved_time(saved, "in_flight_at")
 
     @staticmethod
     def _make_decider(parts: EngineParts, saved_mode: object) -> Decider:
@@ -770,9 +781,7 @@ class _Watch:
 
     def _step(self, spec: LaunchSpec | None, now: datetime) -> _Ending | None:
         if self._row_lost:
-            # The row is done (ended by another process). Ending it here writes nothing and the
-            # claim sends no second notice.
-            return _Ending("host_closed", "the row was ended by another process")
+            return _ROW_ENDED
         if spec is None:
             return _Ending("host_closed", "the host dropped the launch")
         if not spec.open:
@@ -786,9 +795,11 @@ class _Watch:
         ending = self._ensure_stream(spec, now)
         if ending is not None:
             return ending
-        self._note_in_flight_record(spec, max(now, self._clock()))  # after the search (it sleeps)
         now = max(now, self._clock())  # the live check may have slept
         self._put_loop_pulses(spec, now)
+        self._note_in_flight_record(spec, now)
+        if self._row_lost:  # a checkpoint of this step found the row ended: no call is made
+            return _ROW_ENDED
         ending = self._decide()
         if ending is not None:
             return ending
@@ -985,17 +996,31 @@ class _Watch:
         """Start the limit of D34 at the frame time of the first In Flight pulse."""
         if self._in_flight_at is None and signals.in_flight_seen(pulse):
             self._in_flight_at = pulse.frame_at
-            self._checkpoint(pulse.frame_at)  # saved at once: a restart keeps the time
+            self._checkpoint(self._clock())  # saved at once: a restart keeps the time
 
     def _note_in_flight_record(self, spec: LaunchSpec, now: datetime) -> None:
-        """A watch that starts or resumes on a launch already in flight saw no In Flight pulse (the
-        first sample is a baseline) and may have no saved time. Its limit counts from the first
-        step with a bound stream, when a look is possible: the stream search can sleep longer than
-        the limit. The time is saved at once, so a process that dies early cannot reset the limit
-        at each restart (Tasks#1952)."""
-        if self._in_flight_at is None and self._stream is not None and is_in_flight(spec.status):
-            self._in_flight_at = now
+        """The limit of a watch that saw no In Flight pulse (the first sample is a baseline), for
+        a launch the record shows in flight. ``_in_flight_seen_at`` is the time the watch first saw
+        the record in flight with no bound stream; the give-up time is this plus
+        ``in_flight_limit_s``. The In Flight time is set at the first step with a bound stream (a
+        look is possible; the stream search can sleep longer than the limit), or to the give-up
+        time when no stream is bound by then, whichever comes first. A stream that binds after the
+        first limit therefore gets only the rest of the window: the In Flight time is already the
+        give-up time. ``_in_flight_seen_at`` is saved at once and kept over restarts, so repeated
+        restarts cannot push the end out. A new attempt row starts with none (Tasks#1952)."""
+        if self._in_flight_at is not None or not is_in_flight(spec.status):
+            return
+        if self._in_flight_seen_at is None:
+            self._in_flight_seen_at = now
             self._checkpoint(now)
+        give_up = self._in_flight_seen_at + timedelta(seconds=self._params.in_flight_limit_s)
+        if self._stream is not None:
+            self._in_flight_at = max(now, self._clock())
+        elif now >= give_up:
+            self._in_flight_at = give_up
+        else:
+            return
+        self._checkpoint(now)
 
     def _decide(self) -> _Ending | None:
         final: Call | None = None  # the liftoff or scrub call that ends the row
@@ -1235,6 +1260,8 @@ class _Watch:
         }
         if self._in_flight_at is not None:
             state["in_flight_at"] = iso(self._in_flight_at)
+        if self._in_flight_seen_at is not None:
+            state["in_flight_seen_at"] = iso(self._in_flight_seen_at)
         if self._calls:
             state["calls"] = list(self._calls)
         if end is not None:

@@ -167,8 +167,10 @@ def due_watches(
     now: datetime,
     params: EngineParams | None = None,
 ) -> list[LaunchSpec]:
-    """Return the specs that need a watch now. Makes no stream call. The one row it writes: it ends
-    the ``watching`` rows that no process resumes (``attempts.end_abandoned_rows``).
+    """Return the specs that need a watch now. Makes no stream call.
+
+    This is the one write: each call first ends the ``watching`` rows that no process resumes, as
+    ``host_closed`` with no notice (``attempts.end_abandoned_rows``). It writes nothing else.
 
     A watch starts when the NET is less than ``params.watch_start_before_s`` away (the setting;
     5 minutes by default; ``params`` overrides it) and the status is Go for Launch; a spec

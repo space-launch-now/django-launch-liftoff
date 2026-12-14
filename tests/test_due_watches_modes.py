@@ -213,3 +213,28 @@ def test_a_launch_that_is_due_stays_due_for_a_scrubbed_day_later_attempt(liftoff
         window_end=NET + timedelta(days=1, hours=1),
     )
     assert due_watches([later], later.net - timedelta(minutes=4)) == [later]
+
+
+def test_a_tick_ends_a_stale_row_of_a_launch_not_offered_and_keeps_a_fresh_row(liftoff_settings):
+    now = NET
+    stale = row(
+        launch_key="gone",
+        state="watching",
+        started_at=now - timedelta(hours=9),
+        lease_until=None,
+        ended_at=None,
+    )
+    fresh = row(
+        launch_key="gone-too",
+        state="watching",
+        started_at=now - timedelta(hours=1),
+        lease_until=None,
+        ended_at=None,
+    )
+
+    due_watches([spec()], now)
+
+    stale.refresh_from_db()
+    fresh.refresh_from_db()
+    assert (stale.state, stale.outcome) == ("done", "host_closed")
+    assert fresh.state == "watching"
