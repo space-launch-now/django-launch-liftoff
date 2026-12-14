@@ -21,14 +21,14 @@ uv:
 dependencies = ["django-launch-liftoff[anthropic,ytdlp,whisper]"]
 
 [tool.uv.sources]
-django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff", tag = "v0.3.3" }
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff", tag = "v0.3.4" }
 ```
 
 Poetry:
 
 ```toml
 [tool.poetry.dependencies]
-django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff.git", tag = "v0.3.3", extras = ["anthropic", "ytdlp", "whisper"] }
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff.git", tag = "v0.3.4", extras = ["anthropic", "ytdlp", "whisper"] }
 ```
 
 The build needs `git` and network access to GitHub. Leave out any extra you do not use.
@@ -59,7 +59,7 @@ python manage.py migrate launch_liftoff
 | `live_check` | The live test of plan 8.3: the source says live, time moves, the start time fits, the newest frame is fresh. |
 | `services` | `due_watches`, `watch_step`, `watch_launch`, `retry_notification`, `retry_event_notification`, `disable_launch`, `enable_launch`, `purge_evidence`, `streams_from_vid_urls`. |
 | `testing` | `RecordedVision`, `FakeStream`, `FakeFrameSource`, `FakeTranscriber`, stub frames. |
-| `api` | The names a host imports, in one place (`from launch_liftoff import api`). Import it after `django.setup()` (in `AppConfig.ready` or later); before that it raises `AppRegistryNotReady`. It does not import the Django admin, so it works without `django.contrib.admin`: a host with the admin imports `LiftoffAdminSettingsAdmin` from `launch_liftoff.admin`. The old paths keep working. |
+| `api` | The names a host imports, in one place (`from launch_liftoff import api`). Import it after `django.setup()` (in `AppConfig.ready` or later); before that, the import passes but the first read of a model or services name raises `AppRegistryNotReady`. It does not import the Django admin, so it works without `django.contrib.admin`: a host with the admin imports `LiftoffAdminSettingsAdmin` from `launch_liftoff.admin`. Each name loads on first use (PEP 562), so `import launch_liftoff.api` loads no Pillow, numpy, OpenCV, whisper or engine runner. A name is not cached: `api.<name>` returns what its home module holds at the time of the read. To patch a name, read `api.<name>` at call time, or patch it in your own module: `from launch_liftoff.api import x` binds `x` once, at import, and a later patch at the home module does not reach it. `from launch_liftoff.api import *` imports every name, heavy ones included, so a host that wants a light start-up imports names one by one. The old paths keep working. |
 | `store`, `attempts`, `context`, `notify` | What both engines share: the row, the lease and the stream search, the step context, the notices. Public names; `engine/persist.py` is the only engine file that imports them. |
 
 ### The `claude` command pool
