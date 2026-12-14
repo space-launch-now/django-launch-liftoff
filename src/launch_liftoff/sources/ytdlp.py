@@ -16,8 +16,8 @@ into a rolling buffer. Audio comes from a second ``ffmpeg`` that writes 16 kHz m
 rolling buffer. ``frames`` and ``audio`` read the buffers and wait for nothing but the first
 frame.
 
-The new engine uses ``open_feed(fps)``: its own ``ffmpeg`` at ``fps`` frames a second, a
-``FrameFeed`` that it fills. ``frames`` keeps its 5 s reader for the old engine.
+The modes engine uses ``open_feed(fps)``: its own ``ffmpeg`` at ``fps`` frames a second, a
+``FrameFeed`` that it fills. ``frames`` keeps the 5 s reader that the removed rules engine used.
 """
 
 from __future__ import annotations

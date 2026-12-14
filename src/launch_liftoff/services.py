@@ -9,8 +9,10 @@ Rules of the module, also in the README:
 
 - A hold is a third kind of detection. It writes a ``LiftoffEvent`` and sends one notification
   of kind ``hold`` per episode. It never ends the watch and never gives a scrub.
-- No decision uses the clock on the screen (Caleb, 2026-12-11). Liftoff, scrub and hold come
-  from the picture, the speech and the schedule.
+- No decision uses the time that the clock on the screen shows (Caleb, 2026-12-11). The clock
+  witness says only whether it moves or stands still; a clock that stands still is one hold
+  signal. Liftoff comes from the looks at the picture, a scrub from the speech, and a hold from
+  the stopped clock, the speech, hold text on the screen or the Launch Library status.
 - ``NOTIFY=off`` runs the switches and the live check only: no frame, no model call and no
   detection row.
 - A row that ended ``disabled`` or ``host_closed`` allows a new attempt at once (it was not an

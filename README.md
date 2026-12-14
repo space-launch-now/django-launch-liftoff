@@ -94,7 +94,7 @@ that starts "You've hit your") and `NotLoggedIn` (no sign-in) are `VisionError`s
 retried. No error message or log line holds what the child printed.
 
 A host names the backend in code: it builds the pool and passes it where `AnthropicVision` goes.
-For `liftoff_replay`, `--backend` takes a dotted path (see "Replay through the modes engine" for
+For `liftoff_replay`, `--backend` takes a dotted path (see "Replay a recording" for
 the three forms and which one the command closes), for example a function that returns
 `ClaudeCliPool(...)`; the modes replay closes that pool at the end.
 
@@ -255,8 +255,8 @@ the row), so its own `--notify` and `ENABLED` always apply.
 ## How a liftoff, a scrub and a hold are decided
 
 The `modes` engine decides (see "The modes engine" below for its modes, witnesses and calls). In
-short: two yes looks in a row on the newest frames give a liftoff; a hold comes from the stopped
-clock, the speech, hold text on the screen or the Launch Library status, and sends one `hold`
+short: two yes looks in a row on the newest frames give a liftoff; a hold comes from the clock standing still
+(only whether it moves, never the time it shows), the speech, hold text on the screen or the Launch Library status, and sends one `hold`
 notification for each episode; a scrub read of the speech ends the watch with `scrub`. A hold
 never ends the watch and never counts as a scrub.
 

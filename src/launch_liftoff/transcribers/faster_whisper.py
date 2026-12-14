@@ -1,6 +1,6 @@
 """A ``Transcriber`` on faster-whisper that gives each word its time (build plan unit U9).
 
-The old engine and the new one both hand it the clip of ``stream.audio(seconds)``: 16 kHz mono
+The speech witness hands it the clip of ``stream.audio(seconds)``: 16 kHz mono
 16-bit WAV bytes. It cuts the clip into overlapping windows, so that a word at the edge of
 one window sits whole in the next, asks the model for word times in each window, moves the
 times to the start of the clip, and drops a word that an earlier window gave. The times in the
