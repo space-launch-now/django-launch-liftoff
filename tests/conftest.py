@@ -64,7 +64,9 @@ def make_spec():
 
 @pytest.fixture
 def liftoff_settings(settings, db):
-    """Switch the module on with NOTIFY live and the rules engine (the tests that use it run the old loop). Call it again with overrides to change them.
+    """Switch the module on with NOTIFY live and the rules engine, so these tests run the old loop.
+
+    Call it again with overrides to change them.
 
     The settings row wins once it exists, so each call drops the row. The next read makes it
     again from the new dict.
