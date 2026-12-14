@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from django.db import transaction
 
+from launch_liftoff.context import StepContext
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent
-from launch_liftoff.notify import _notify_event, _svc_of, finish_and_notify
+from launch_liftoff.notify import finish_and_notify, notify_event, svc_of
 from launch_liftoff.timeutil import iso
 from launch_liftoff.types import (
     Decision,
@@ -21,14 +22,11 @@ from launch_liftoff.types import (
     StreamRef,
 )
 
-if TYPE_CHECKING:
-    from launch_liftoff.services import _Ctx
-
 LEASE_MIN_S = 180.0
 EVIDENCE_KEEP = 20
 
 
-def _money(value: Decimal) -> Decimal:
+def round_money(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
 
 
@@ -36,19 +34,19 @@ def _lease_seconds(next_in_s: float) -> float:
     return max(3 * next_in_s, LEASE_MIN_S)
 
 
-def _streams(deps: Deps) -> dict[str, tuple[StreamRef, LiveStream]]:
+def open_streams(deps: Deps) -> dict[str, tuple[StreamRef, LiveStream]]:
     return deps.state.setdefault("streams", {})
 
 
-def _held(deps: Deps) -> set[str]:
+def held_keys(deps: Deps) -> set[str]:
     return deps.state.setdefault("held", set())
 
 
-def _release(deps: Deps, key: str) -> None:
+def release_stream(deps: Deps, key: str) -> None:
     held = deps.state.get("held")
     if held is not None:
         held.discard(key)
-    cur = _streams(deps).pop(key, None)
+    cur = open_streams(deps).pop(key, None)
     if cur is not None:
         try:
             cur[1].close()
@@ -59,7 +57,7 @@ def _release(deps: Deps, key: str) -> None:
 # --- Row work ----------------------------------------------------------------------------------
 
 
-def _new_row(spec: LaunchSpec, attempt: int, now: datetime) -> LiftoffDetection:
+def new_row(spec: LaunchSpec, attempt: int, now: datetime) -> LiftoffDetection:
     progress = Progress()
     progress.extra["svc"] = {"net0": iso(spec.net), "name": spec.name}
     return LiftoffDetection.objects.create(
@@ -73,7 +71,11 @@ def _new_row(spec: LaunchSpec, attempt: int, now: datetime) -> LiftoffDetection:
 
 
 def _save_progress(
-    row: LiftoffDetection, ctx: _Ctx, progress: Progress, evidence: dict[str, Any], next_in_s: float
+    row: LiftoffDetection,
+    ctx: StepContext,
+    progress: Progress,
+    evidence: dict[str, Any],
+    next_in_s: float,
 ) -> None:
     progress.extra["svc"] = ctx.svc
     row.progress = progress.to_dict()
@@ -81,14 +83,14 @@ def _save_progress(
     row.last_step_at = ctx.now
     row.lease_until = ctx.now + timedelta(seconds=_lease_seconds(next_in_s))
     row.calls += ctx.calls
-    row.cost_usd = _money(Decimal(row.cost_usd) + ctx.cost)
+    row.cost_usd = round_money(Decimal(row.cost_usd) + ctx.cost)
     stream = ctx.svc.get("stream")
     if stream:
         row.stream_kind, row.stream_url = stream["kind"], stream["url"][:500]
     row.save()
 
 
-def _finish(
+def finish_row(
     row_id: int,
     now: datetime,
     outcome: str,
@@ -109,11 +111,11 @@ def _finish(
         row.lease_until = None
         row.save()
         row.events.filter(resolved_at__isnull=True).update(resolved_at=now)
-    _release(deps, row.launch_key)
+    release_stream(deps, row.launch_key)
     return row
 
 
-def _end_row(
+def end_row(
     row: LiftoffDetection | None,
     spec_key: str,
     outcome: str,
@@ -124,14 +126,14 @@ def _end_row(
     """End a watching row with a no-notification outcome. Without a row, only report it."""
     notified = False
     if row is not None and row.state == LiftoffDetection.State.WATCHING:
-        svc = _svc_of(row)
+        svc = svc_of(row)
         svc["detail"] = detail
         progress = Progress.from_dict(row.progress)
         progress.extra["svc"] = svc
-        finished = _finish(row.pk, now, outcome, deps, fields={"progress": progress.to_dict()})
+        finished = finish_row(row.pk, now, outcome, deps, fields={"progress": progress.to_dict()})
         notified = finish_and_notify(finished, deps)
     else:
-        _release(deps, spec_key)
+        release_stream(deps, spec_key)
     return StepResult(done=True, outcome=outcome, next_in_s=0.0, notified=notified, detail=detail)
 
 
@@ -148,11 +150,11 @@ def _apply_events(row: LiftoffDetection, decision: Decision, now: datetime, deps
             defaults={"clock_value": opened.clock_text[:32]},
         )
         if created:
-            _notify_event(event.pk, deps)
+            notify_event(event.pk, deps)
 
 
 def _finish_decision(
-    row: LiftoffDetection, ctx: _Ctx, decision: Decision, sheet: bytes | None
+    row: LiftoffDetection, ctx: StepContext, decision: Decision, sheet: bytes | None
 ) -> LiftoffDetection:
     progress = decision.progress
     progress.signals = list(decision.signals)
@@ -165,7 +167,7 @@ def _finish_decision(
         "event_seen_at": decision.event_seen_at,
         "last_step_at": ctx.now,
         "calls": row.calls + ctx.calls,
-        "cost_usd": _money(Decimal(row.cost_usd) + ctx.cost),
+        "cost_usd": round_money(Decimal(row.cost_usd) + ctx.cost),
         "lag_s": ctx.svc.get("lag_s"),
         "evidence_sheet": sheet if decision.outcome in ("liftoff", "scrub") else None,
     }
@@ -173,11 +175,11 @@ def _finish_decision(
     if stream:
         fields["stream_kind"], fields["stream_url"] = stream["kind"], stream["url"][:500]
     assert decision.outcome is not None
-    return _finish(row.pk, ctx.now, decision.outcome, ctx.deps, fields=fields)
+    return finish_row(row.pk, ctx.now, decision.outcome, ctx.deps, fields=fields)
 
 
 def _finish_with(
-    row: LiftoffDetection, ctx: _Ctx, outcome: str, progress: Progress, note: str
+    row: LiftoffDetection, ctx: StepContext, outcome: str, progress: Progress, note: str
 ) -> StepResult:
     """End on an outcome that the rules did not give (budget, timeout, stream failures...)."""
     ctx.svc["detail"] = ctx.svc.get("detail") or note
@@ -191,10 +193,10 @@ def _finish_with(
         ][-EVIDENCE_KEEP:],
         "last_step_at": ctx.now,
         "calls": row.calls + ctx.calls,
-        "cost_usd": _money(Decimal(row.cost_usd) + ctx.cost),
+        "cost_usd": round_money(Decimal(row.cost_usd) + ctx.cost),
     }
     if stream:
         fields["stream_kind"], fields["stream_url"] = stream["kind"], stream["url"][:500]
-    finished = _finish(row.pk, ctx.now, outcome, ctx.deps, fields=fields)
+    finished = finish_row(row.pk, ctx.now, outcome, ctx.deps, fields=fields)
     notified = finish_and_notify(finished, ctx.deps)
     return StepResult(done=True, outcome=outcome, next_in_s=0.0, notified=notified, detail=note)

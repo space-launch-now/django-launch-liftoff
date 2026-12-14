@@ -60,7 +60,10 @@ def get_engine(name: str) -> EngineRunner:
     try:
         return _runners[name]
     except KeyError:
-        raise LiftoffError(f"the {name} engine is not built") from None
+        raise LiftoffError(
+            f"the {name} engine is not built; call register_modes_engine() at start-up, "
+            "or set ENGINE to rules"
+        ) from None
 
 
 def run_engine(

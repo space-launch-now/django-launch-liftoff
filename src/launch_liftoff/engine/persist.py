@@ -1,10 +1,12 @@
 """The row, the lease, the stream and the notice for the modes runner (build plan U18).
 
-This is the one engine file that imports the private helpers of ``store.py``, ``notify.py`` and
-``services.py``. The runner (``runner.py``) talks only to ``WatchRow``. Everything here runs on
-the runner's loop thread, which is the only thread that touches the database, with one named
-exception: the stored event writer (``EventStore``, thread ``liftoff-eventstore``, U32) writes
-batches of events from its own thread and closes its connection when it ends.
+This is the one engine file that imports Django and the persistence modules (``store.py``,
+``notify.py``, ``attempts.py``, ``models.py``). It is the named exception in the import rules
+(``[tool.importlinter]`` in ``pyproject.toml``); it leaves ``engine/`` in Tasks#1861. The runner
+(``runner.py``) talks only to ``WatchRow``. Everything here runs on the runner's loop thread,
+which is the only thread that touches the database, with one named exception: the stored event
+writer (``EventStore``, thread ``liftoff-eventstore``, U32) writes batches of events from its
+own thread and closes its connection when it ends.
 
 It adds no table, no model field and no outcome value (the two tables of the event log and the
 calls are in ``models.py``; this file fills them): a row is made, leased, saved and ended
@@ -24,6 +26,16 @@ from django.db import DatabaseError, IntegrityError, connections, transaction
 from django.db.models import Max
 
 from launch_liftoff import conf
+from launch_liftoff.attempts import (
+    LEASED,
+    acquire,
+    globally_enabled,
+    latest_rows,
+    live_check_only,
+    may_start_attempt,
+    take_lease,
+)
+from launch_liftoff.context import StepContext
 from launch_liftoff.engine.actions import Call
 from launch_liftoff.engine.eventlog import StoredEventWriter
 from launch_liftoff.engine.hook import MODES
@@ -36,26 +48,16 @@ from launch_liftoff.models import (
     LiftoffSwitch,
     LiftoffWitnessEvent,
 )
-from launch_liftoff.notify import _notify_event, finish_and_notify
-from launch_liftoff.services import (
-    LEASED,
-    _acquire,
-    _Ctx,
-    _globally_enabled,
-    _latest_rows,
-    _live_check_only,
-    _may_start_attempt,
-    _take_lease,
-)
+from launch_liftoff.notify import finish_and_notify, notify_event
 from launch_liftoff.store import (
     EVIDENCE_KEEP,
     LEASE_MIN_S,
-    _end_row,
-    _finish,
-    _held,
-    _money,
-    _new_row,
-    _release,
+    end_row,
+    finish_row,
+    held_keys,
+    new_row,
+    release_stream,
+    round_money,
 )
 from launch_liftoff.timeutil import iso, parse_iso
 from launch_liftoff.types import Deps, LaunchSpec, LiveStream, Progress, WatchResult
@@ -179,7 +181,7 @@ class WatchRow:
         self._deps = deps
         self._sleep = sleep
         self._row: LiftoffDetection | None = None
-        self._ctx: _Ctx | None = None
+        self._ctx: StepContext | None = None
         self.saved_engine: dict[str, Any] = {}
 
     # -- begin ------------------------------------------------------------------------------
@@ -187,7 +189,7 @@ class WatchRow:
     def begin(self, now: datetime) -> Refused | None:
         """Take or make the row and the lease. None when the watch may run; else why not."""
         spec, deps = self._spec, self._deps
-        latest = _latest_rows([spec.key]).get(spec.key)
+        latest = latest_rows([spec.key]).get(spec.key)
         if latest is not None and latest.state == LiftoffDetection.State.DONE:
             if latest.outcome in ("liftoff", "scrub"):
                 # A restart after the call. The claim makes this send nothing a second time; it
@@ -195,12 +197,12 @@ class WatchRow:
                 finish_and_notify(latest, deps)
                 return Refused(latest.outcome, "already done")
         if self.switched_off(spec):
-            return self._ended(_end_row(latest, spec.key, "disabled", now, deps, "switched off"))
+            return self._ended(end_row(latest, spec.key, "disabled", now, deps, "switched off"))
         if not spec.open:
             host = "the host closed the launch"
-            return self._ended(_end_row(latest, spec.key, "host_closed", now, deps, host))
+            return self._ended(end_row(latest, spec.key, "host_closed", now, deps, host))
         if conf.notify_mode() == "off":
-            return self._ended(_live_check_only(spec, deps, now, self._sleep))
+            return self._ended(live_check_only(spec, deps, now, self._sleep))
 
         attempt = latest.attempt if latest is not None else 1
         created = False
@@ -208,12 +210,12 @@ class WatchRow:
             row = latest
         else:
             if latest is not None:
-                if not _may_start_attempt(spec, latest, MODES):
+                if not may_start_attempt(spec, latest, MODES):
                     return Refused(latest.outcome, "already done")
                 attempt = latest.attempt + 1
             try:
                 with transaction.atomic():
-                    row = _new_row(spec, attempt, now)
+                    row = new_row(spec, attempt, now)
                 created = True
             except IntegrityError:
                 found = LiftoffDetection.objects.filter(
@@ -226,18 +228,18 @@ class WatchRow:
             not created
             and row.lease_until is not None
             and row.lease_until > now
-            and spec.key not in _held(deps)
+            and spec.key not in held_keys(deps)
         ):
             return Refused(None, LEASED)
-        if not _take_lease(row, now):
+        if not take_lease(row, now):
             return Refused(None, LEASED)
-        _held(deps).add(spec.key)
+        held_keys(deps).add(spec.key)
 
         self._row = row
         svc = ((row.progress or {}).get("extra") or {}).get("svc") or {}
         svc["name"] = spec.name
         svc.setdefault("net0", iso(spec.net))
-        self._ctx = _Ctx(
+        self._ctx = StepContext(
             spec=spec,
             deps=deps,
             now=now,
@@ -281,7 +283,7 @@ class WatchRow:
     def switched_off(self, spec: LaunchSpec) -> bool:
         """True when the global switch, the spec or the per-launch switch turned the watch off."""
         return (
-            not _globally_enabled()
+            not globally_enabled()
             or not spec.enabled
             or LiftoffSwitch.objects.filter(launch_key=spec.key, enabled=False).exists()
         )
@@ -292,7 +294,7 @@ class WatchRow:
         """Find a live stream with the existing search (breaker and dead list included)."""
         assert self._ctx is not None
         self._ctx.now = now
-        found = _acquire(self._ctx)
+        found = acquire(self._ctx)
         return Acquired(found.stream, found.wait_s, found.outcome, found.detail)
 
     @property
@@ -390,7 +392,7 @@ class WatchRow:
             detection=row, kind=LiftoffEvent.Kind.HOLD, first_seen_at=call.at
         )
         signals = (FROM_THE_RECORD,) if call.from_record else tuple(call.signals)
-        return _notify_event(event.pk, self._deps, signals=signals, detection=row)
+        return notify_event(event.pk, self._deps, signals=signals, detection=row)
 
     def close_holds(self, now: datetime) -> None:
         """The watch left ``HOLD``: every open hold of this row is resolved."""
@@ -412,7 +414,7 @@ class WatchRow:
         row.progress = progress.to_dict()
         row.last_step_at = now
         row.lease_until = now + timedelta(seconds=LEASE_MIN_S)
-        row.cost_usd = _money(cost)
+        row.cost_usd = round_money(cost)
         stream = ctx.svc.get("stream")
         if stream:
             row.stream_kind, row.stream_url = stream["kind"], stream["url"][:500]
@@ -441,7 +443,7 @@ class WatchRow:
         progress.extra["svc"] = ctx.svc
         progress.extra["engine"] = engine
         entry: dict[str, Any] = {"at": iso(now), "ended": outcome, "note": detail}
-        fields: dict[str, Any] = {"last_step_at": now, "cost_usd": _money(cost)}
+        fields: dict[str, Any] = {"last_step_at": now, "cost_usd": round_money(cost)}
         if call is not None:
             progress.signals = list(call.signals)
             entry["call"] = {
@@ -460,12 +462,12 @@ class WatchRow:
         stream = ctx.svc.get("stream")
         if stream:
             fields["stream_kind"], fields["stream_url"] = stream["kind"], stream["url"][:500]
-        finished = _finish(row.pk, now, outcome, self._deps, fields=fields)
+        finished = finish_row(row.pk, now, outcome, self._deps, fields=fields)
         return finish_and_notify(finished, self._deps)
 
     def release(self) -> None:
         """Let go of the lease marker and the stream held by this process."""
-        _release(self._deps, self._spec.key)
+        release_stream(self._deps, self._spec.key)
 
     def result(self, outcome: str | None, steps: int, *, stopped: bool = False) -> WatchResult:
         row = (
