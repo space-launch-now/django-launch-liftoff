@@ -7,12 +7,16 @@ times to the start of the clip, and drops a word that an earlier window gave. Th
 answer count from the start of the clip, as the ``Transcriber`` protocol says; the caller adds
 ``clip.started_at``.
 
-The transcriber remembers the windows it has done (Tasks#1894). The witness asks for the newest
-30 s each ``speech_chunk_s`` (5 s), so most of each clip is audio that an earlier call saw: a
-later call keeps the words of the finished windows and gives the model only the windows that
-reach new audio. The window grid is fixed at the first clip, so a window holds the same audio
-in every call. A clip as short as one step would hold, once its start drifts past a grid point,
-only a few milliseconds of the next window (Tasks#1946).
+The transcriber remembers the windows it has done (Tasks#1894). The speech witness asks for
+more audio than one step (``CLIP_S`` at least, and the time since its last listen plus
+``OVERLAP_S``), so most of each clip is audio that an earlier call saw: a later call keeps the
+words of the finished windows and gives the model only the windows that reach new audio. The
+window grid is fixed at the first clip, so a window holds the same audio in every call. A clip
+shorter than one window that starts after a grid point would give the model only the part after
+the next grid point, so the caller must not ask for clips of the length of its listen period
+(Tasks#1946). A window that the clip cuts short is done again at the next call: its words come
+with their end at the cut, and again with their true end when the window is whole. The caller
+treats two words that hold the same time as one word.
 
 The model gets a float32 numpy array (PCM / 32768) and never a file, so ``av`` does not run
 (faster-whisper 1.2.1 calls ``av.open(..., metadata_errors=...)``, which ``av`` 19 refuses).

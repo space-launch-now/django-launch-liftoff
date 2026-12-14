@@ -41,6 +41,8 @@ FRAME_EVERY_S = 5.0
 BUFFER_FRAMES = 40
 AUDIO_RATE = 16000
 AUDIO_BUFFER_S = 150
+# The most that the time of the audio may fall behind the wall clock before a new run starts.
+AUDIO_MAX_LAG_S = 15.0
 YTDLP_TIMEOUT_S = 60.0
 WARMUP_S = 25.0
 
@@ -169,21 +171,58 @@ class _JpegBuffer:
 
 
 class _PcmBuffer:
-    def __init__(self, keep_s: int = AUDIO_BUFFER_S):
+    """The newest ``keep_s`` seconds of audio, with the time of each sample.
+
+    ffmpeg reads the stream in lumps (a segment at a time) and has no ``-re``, so the instant a
+    lump arrives says little about the time of its samples: the same audio would get a different
+    time in each clip. The time of a sample here is counted in samples: the time of the first
+    sample of the run plus its index over the rate. The time of the run is the earliest guess
+    seen: each lump says the newest sample is no older than "now", so ``now`` minus the audio
+    fed so far bounds the time of the first sample from above, and the least bound is kept.
+
+    The sample clock may fall behind the wall clock (a stall: ffmpeg lost the stream and went on
+    at the live edge). When the guess for the run is more than ``AUDIO_MAX_LAG_S`` later than the
+    kept one, a new run starts at this lump, so the stream time follows the wall clock to within
+    that limit. A clip never crosses the start of a run.
+    """
+
+    def __init__(self, keep_s: int = AUDIO_BUFFER_S, clock: Callable[[], datetime] | None = None):
         self._lock = threading.Lock()
         self._data = bytearray()
         self._keep = keep_s * AUDIO_RATE * 2
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._first = 0  # bytes fed before the first byte of ``_data``
+        self._fed = 0  # bytes fed in all
+        self._run_start = 0  # the byte index where the current run starts
+        self._run_time: datetime | None = None  # the time of that byte
 
     def feed(self, chunk: bytes) -> None:
+        now = self._clock()
         with self._lock:
             self._data += chunk
+            self._fed += len(chunk)
             if len(self._data) > self._keep:
-                del self._data[: len(self._data) - self._keep]
+                drop = len(self._data) - self._keep
+                del self._data[:drop]
+                self._first += drop
+            guess = now - timedelta(seconds=(self._fed - self._run_start) / (AUDIO_RATE * 2))
+            if self._run_time is None or guess < self._run_time:
+                self._run_time = guess
+            elif (guess - self._run_time).total_seconds() > AUDIO_MAX_LAG_S:
+                self._run_start = self._fed - len(chunk)
+                self._run_time = now - timedelta(seconds=len(chunk) / (AUDIO_RATE * 2))
 
-    def tail(self, seconds: float) -> bytes:
+    def tail(self, seconds: float) -> tuple[bytes, datetime]:
+        """The newest ``seconds`` of the current run, and the time of its first sample."""
         size = int(seconds * AUDIO_RATE) * 2
         with self._lock:
-            return bytes(self._data[-size:]) if size else b""
+            if not size or self._run_time is None:
+                return b"", self._clock()
+            begin = max(self._fed - size, self._run_start, self._first)
+            started = self._run_time + timedelta(
+                seconds=(begin - self._run_start) / (AUDIO_RATE * 2)
+            )
+            return bytes(self._data[begin - self._first :]), started
 
 
 def _pump(
@@ -221,7 +260,7 @@ class YtDlpStream:
         self._timeout, self._warmup_s = timeout, warmup_s
         self._url: str | None = None
         self._video = _JpegBuffer(clock)
-        self._pcm = _PcmBuffer()
+        self._pcm = _PcmBuffer(clock=clock)
         self._procs: dict[str, Any] = {}
         self._feeds: dict[float, FrameFeed] = {}
         self._threads: list[threading.Thread] = []
@@ -365,7 +404,7 @@ class YtDlpStream:
 
     def audio(self, seconds: float) -> AudioClip | None:
         self._start_audio()
-        pcm = self._pcm.tail(seconds)
+        pcm, started_at = self._pcm.tail(seconds)
         if not pcm:
             return None
         out = io.BytesIO()
@@ -377,7 +416,7 @@ class YtDlpStream:
         duration = len(pcm) / (AUDIO_RATE * 2)
         return AudioClip(
             data=out.getvalue(),
-            started_at=self._clock() - timedelta(seconds=duration),
+            started_at=started_at,
             duration_s=duration,
             sample_rate=AUDIO_RATE,
             encoding="wav",

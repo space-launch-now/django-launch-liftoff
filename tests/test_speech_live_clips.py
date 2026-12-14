@@ -1,0 +1,370 @@
+"""The speech witness on a simulated live stream (Tasks#1946). Made-up audio, no model, no network.
+
+The stream is a function of time: second ``s`` of the stream holds the sample value ``s + 1``. The
+fake model hears by content: it gives one word for each second that it finds in a chunk, with times
+counted from the start of the chunk, and a second that the chunk cuts short gets a word that ends
+at the cut (a real model does the same, and later gives the word its true end). So a test can say
+which stream second each stored word came from, and whether a second was stored once.
+
+The real ``SpeechWitness``, the real ``FasterWhisperTranscriber`` and the real
+``YtDlpStream.audio`` run; only the model and the ffmpeg pipe are fakes. Lumps of audio reach the
+buffer when ffmpeg reads a segment of the stream, not sample by sample.
+"""
+
+import io
+import logging
+import types
+import wave
+from datetime import UTC, datetime, timedelta
+
+import numpy as np
+import pytest
+
+from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.speech_read import HeardWord
+from launch_liftoff.engine.witnesses import speech
+from launch_liftoff.engine.witnesses.speech import SpeechWitness, find_countdowns
+from launch_liftoff.sources import ytdlp
+from launch_liftoff.sources.ytdlp import YtDlpStream
+from launch_liftoff.testing import RecordedVision
+from launch_liftoff.transcribers import FasterWhisperTranscriber
+from launch_liftoff.types import StreamRef
+from tests.helpers import NET
+
+RATE = 16000
+COUNT_FROM = 100  # the spoken count "ten" ... "one" fills the stream seconds 100 to 109
+COUNT = dict(
+    zip(
+        range(COUNT_FROM, COUNT_FROM + 10),
+        "ten nine eight seven six five four three two one".split(),
+        strict=True,
+    )
+)
+SECOND_OF = {name: second for second, name in COUNT.items()}
+
+
+def second_of(text: str) -> int:
+    return SECOND_OF[text] if text in SECOND_OF else int(text[1:])
+
+
+class ContentModel:
+    """A fake model that hears the stream second in the samples."""
+
+    def __init__(self):
+        self.heard_s = 0.0
+
+    def transcribe(self, audio, **_kwargs):
+        self.heard_s += len(audio) / RATE
+        labels = np.rint(audio * 32768).astype(int) - 1
+        total_s = len(audio) / RATE
+        words = []
+        for second in dict.fromkeys(labels.tolist()):
+            at = np.flatnonzero(labels == second)
+            front_cut = at[0] == 0 and len(at) < RATE
+            begin_s = (at[-1] + 1 - RATE) / RATE if front_cut else at[0] / RATE
+            start, end = max(0.0, begin_s + 0.1), min(total_s, begin_s + 0.8)
+            if end - start >= 0.05:
+                text = COUNT.get(second, f"w{second}")
+                words.append(
+                    types.SimpleNamespace(start=start, end=end, word=f" {text}", probability=0.9)
+                )
+        if not words:
+            return iter(()), types.SimpleNamespace(language="en")
+        segment = types.SimpleNamespace(
+            start=words[0].start,
+            end=words[-1].end,
+            text="".join(w.word for w in words),
+            words=words,
+        )
+        return iter([segment]), types.SimpleNamespace(language="en")
+
+
+class Sim:
+    """A live stream, a wall clock and the ``YtDlpStream`` that reads it in lumps.
+
+    Lump ``k`` holds the audio of ``[k * lump_s, (k + 1) * lump_s)`` and reaches the buffer at the
+    end of that span plus ``jitter[k % len(jitter)]``. A stall from ``a`` to ``b`` (wall seconds)
+    holds the lumps that fall inside it back until ``b`` (``hold``: ffmpeg catches up) or drops
+    them (``skip``: the live edge moved on). The stream starts at ``start_s``.
+    """
+
+    def __init__(self, lump_s, *, jitter=(0.0,), stall=None, mode="hold", start_s=0.0):
+        self.now_s = 0.0
+        self.lump_s, self.jitter, self.stall, self.mode = lump_s, jitter, stall, mode
+        self.next_lump = 0
+        self.begin = round(start_s * RATE)
+        self.stream = YtDlpStream(
+            StreamRef("youtube", "https://example.invalid/watch"),
+            ytdlp="yt-dlp",
+            ffmpeg="ffmpeg",
+            runner=lambda *_: None,
+            popen=None,
+            clock=self.clock,
+            sleep=lambda _s: None,
+            timeout=1.0,
+            warmup_s=0.0,
+        )
+        self.stream._procs["audio"] = object()  # the audio process is a fake: no ffmpeg starts
+
+    def clock(self):
+        return NET + timedelta(seconds=self.now_s)
+
+    def _delivery(self, k):
+        at = (k + 1) * self.lump_s + self.jitter[k % len(self.jitter)]
+        if self.stall and self.stall[0] < at < self.stall[1]:
+            return None if self.mode == "skip" else self.stall[1]
+        return at
+
+    def advance_to(self, t):
+        """Deliver every lump that is due by wall second ``t``, then set the clock to ``t``."""
+        while True:
+            at = self._delivery(self.next_lump)
+            k = self.next_lump
+            if at is None:
+                self.next_lump += 1
+                continue
+            if at > t:
+                break
+            self.now_s = max(self.now_s, at)
+            self.next_lump += 1
+            size = round(self.lump_s * RATE)
+            index = np.arange(k * size, (k + 1) * size) + self.begin
+            self.stream._pcm.feed((index // RATE + 1).astype("<i2").tobytes())
+        self.now_s = max(self.now_s, t)
+
+
+class Watch:
+    """One speech witness on a ``Sim``. ``listen(t)`` runs one step at wall second ``t``."""
+
+    def __init__(self, sim, *, params=None):
+        self.sim, self.asked, self.pulses = sim, [], []
+        self.model = ContentModel()
+        self.witness = SpeechWitness(
+            self._audio,
+            FasterWhisperTranscriber(lambda: self.model),
+            RecordedVision([]),
+            params=params,
+            now=sim.clock,
+            spawn=lambda task: task(),
+        )
+
+    def _audio(self, seconds):
+        self.asked.append(seconds)
+        return self.sim.stream.audio(seconds)
+
+    def listen(self, t):
+        self.sim.advance_to(t)
+        self.witness.step(self.pulses.append)
+
+    def run(self, period, end_s, first_s=6.0):
+        t = first_s
+        while t <= end_s:
+            self.listen(t)
+            t += period
+
+    @property
+    def seconds(self):
+        """The stream second of each stored word, in stored order."""
+        return [second_of(w.text) for w in self.witness._words]
+
+
+def assert_each_second_once(watch):
+    seconds = watch.seconds
+    assert seconds, "no word was stored"
+    assert seconds == sorted(set(seconds)), f"a second was stored twice or out of order: {seconds}"
+
+
+def assert_no_gap(watch):
+    assert_each_second_once(watch)
+    seconds = watch.seconds
+    assert seconds == list(range(seconds[0], seconds[-1] + 1)), seconds
+
+
+def assert_one_count_of_ten(watch):
+    runs = find_countdowns(watch.witness._words)
+    assert [[n for n, _ in run] for run in runs] == [list(range(10, 0, -1))]
+
+
+# --- 1. Each second is stored once, whatever the listen period ----------------------------------
+
+PERIODS = [5.0, 5.8, 7.3, 12.0]
+
+
+@pytest.mark.parametrize("period", PERIODS)
+@pytest.mark.parametrize("start_s", [0.0, 0.37])
+def test_each_stream_second_is_stored_once_and_a_count_is_found(period, start_s):
+    # lumps of 0.05 s: the audio comes as it is made, so the clip time is right at any listen
+    watch = Watch(Sim(0.05, start_s=start_s))
+    watch.run(period, 150.0)
+    assert_no_gap(watch)
+    assert watch.seconds[0] <= 150 - 60 + 2  # the witness keeps its last minute
+    assert_one_count_of_ten(watch)
+
+
+def test_a_word_that_a_cut_window_ended_early_and_the_whole_window_ends_later_is_one_word():
+    watch = Watch(Sim(0.05))
+    watch.run(5.8, 60.0)
+    spans = [(w.start, w.end) for w in watch.witness._words]
+    lengths = [(end - start).total_seconds() for start, end in spans]
+    assert lengths[:-1] == [pytest.approx(0.7, abs=0.01)] * (len(lengths) - 1)
+
+
+def test_a_word_heard_again_with_other_text_for_the_same_time_is_one_word():
+    t = datetime(2026, 12, 20, tzinfo=UTC)
+
+    def word(text, start, end):
+        return HeardWord(t + timedelta(seconds=start), t + timedelta(seconds=end), text)
+
+    witness = SpeechWitness(lambda s: None, None, RecordedVision([]))
+    assert [
+        w.text for w in witness._remember([word("to", 10.0, 10.4), word("go", 11.0, 11.4)])
+    ] == [
+        "to",
+        "go",
+    ]
+    new = witness._remember([word("two", 10.05, 10.45), word("go", 11.0, 11.4)])
+    assert [w.text for w in new] == ["two"]  # a correction is new text; the repeat is not
+    assert [w.text for w in witness._words] == ["two", "go"]
+
+
+# --- 2. The time stamp of a clip follows the samples, not the instant of the listen -------------
+
+
+@pytest.mark.parametrize("lump_s", [2.0, 5.0])
+def test_audio_that_arrives_in_lumps_gets_the_same_time_in_every_clip(lump_s):
+    watch = Watch(Sim(lump_s, jitter=(0.0, 0.5, 0.2, 0.7)))
+    watch.run(5.8, 150.0)
+    assert_no_gap(watch)
+    assert_one_count_of_ten(watch)
+
+
+def test_the_clip_time_does_not_depend_on_when_the_listen_is():
+    sim = Sim(5.0, jitter=(0.0, 0.5, 0.2, 0.7))
+    sim.advance_to(41.0)
+    first = sim.stream.audio(10.0)
+    sim.advance_to(44.0)  # no lump came: the same audio, asked 4 s later
+    again = sim.stream.audio(10.0)
+    assert again.started_at == first.started_at
+    assert again.duration_s == first.duration_s
+
+
+@pytest.mark.parametrize("mode", ["hold", "skip"])
+def test_a_stall_of_the_stream_is_followed_by_right_times(mode):
+    sim = Sim(5.0, stall=(60.0, 95.0), mode=mode)
+    watch = Watch(sim)
+    watch.run(5.8, 150.0)
+    assert_each_second_once(watch)
+    assert_one_count_of_ten(watch)
+    if mode == "hold":  # ffmpeg caught up: nothing was lost
+        assert_no_gap(watch)
+    clip = sim.stream.audio(30.0)
+    end_lag = (sim.clock() - (clip.started_at + timedelta(seconds=clip.duration_s))).total_seconds()
+    assert 0 <= end_lag <= ytdlp.AUDIO_MAX_LAG_S
+
+
+def test_the_sample_clock_never_runs_more_than_the_limit_behind_the_wall_clock():
+    sim = Sim(5.0, stall=(30.0, 80.0), mode="skip")
+    sim.advance_to(29.0)
+    before = sim.stream.audio(10.0)
+    sim.advance_to(86.0)
+    after = sim.stream.audio(10.0)
+    assert (after.started_at - before.started_at).total_seconds() >= 50.0  # moved with the wall
+    end = after.started_at + timedelta(seconds=after.duration_s)
+    assert 0 <= (sim.clock() - end).total_seconds() <= ytdlp.AUDIO_MAX_LAG_S
+
+
+# --- 3. The model hears most of the audio when each listen asks for 30 s -----------------------
+
+
+def test_the_model_hears_most_of_the_audio_when_each_listen_asks_for_30_seconds():
+    watch = Watch(Sim(0.05))
+    watch.run(5.005, 75.0)
+    span_s = watch.sim.now_s
+    assert watch.model.heard_s >= 0.8 * span_s, f"{watch.model.heard_s:.2f} s of {span_s:.2f} s"
+
+
+# --- 4. The clip reaches back to the last listen ------------------------------------------------
+
+
+def test_a_clip_is_at_least_the_clip_length_and_reaches_back_past_the_last_listen():
+    watch = Watch(Sim(0.05))
+    for t in (6.0, 11.0, 61.0, 111.0):
+        watch.listen(t)
+    # the first listen asks CLIP_S; then the time since the last listen plus the overlap
+    assert watch.asked == [30.0, 30.0, 60.0, 60.0]
+
+
+def test_a_listen_period_of_50_seconds_loses_no_audio():
+    watch = Watch(Sim(0.05))
+    watch.run(50.0, 260.0, first_s=30.0)
+    assert_no_gap(watch)
+    assert watch.seconds[-1] >= 230 - 12
+
+
+def test_a_stall_of_the_witness_for_35_seconds_loses_no_audio():
+    watch = Watch(Sim(0.05))
+    for t in (6.0, 11.0, 16.0, 51.0, 56.0, 61.0):
+        watch.listen(t)
+    assert watch.asked[3] == 45.0  # 35 s since the last listen, plus the overlap
+    assert_no_gap(watch)
+    assert watch.seconds[-1] >= 60 - 12
+
+
+def test_a_stall_longer_than_the_buffer_says_how_much_audio_was_lost(caplog):
+    sim = Sim(0.05)
+    sim.stream._pcm = ytdlp._PcmBuffer(keep_s=40, clock=sim.clock)
+    watch = Watch(sim)
+    for t in (6.0, 11.0, 16.0):
+        watch.listen(t)
+    with caplog.at_level(logging.WARNING, logger=speech.__name__):
+        watch.listen(150.0)  # 134 s without a listen; the buffer holds the last 40 s
+        watch.listen(155.0)
+    lost = [r for r in caplog.records if "lost" in r.getMessage()]
+    assert len(lost) == 1  # one line for the gap, none for the listen after it
+    assert "94 s" in lost[0].getMessage()
+    assert_each_second_once(watch)
+
+
+# --- the listen period ---------------------------------------------------------------------------
+
+
+class Stop:
+    """A stop event that lets ``run`` loop twice and records each wait between listens."""
+
+    def __init__(self):
+        self.waits = []
+
+    def is_set(self):
+        return len(self.waits) >= 2
+
+    def wait(self, seconds):
+        self.waits.append(seconds)
+
+
+@pytest.mark.parametrize(
+    ("chunk_s", "wait_s"),
+    [
+        (5.0, 5.0),
+        (8.0, 8.0),
+        (50.0, 50.0),
+        (0.1, speech.MIN_LISTEN_S),
+    ],
+)
+def test_the_wait_between_listens_is_the_speech_chunk_with_a_floor(chunk_s, wait_s):
+    watch = Watch(Sim(0.05), params=EngineParams(speech_chunk_s=chunk_s))
+    watch.sim.advance_to(10.0)
+    stop = Stop()
+    watch.witness.run(watch.pulses.append, stop)
+    assert stop.waits == [wait_s, wait_s]
+
+
+def test_the_largest_clip_fits_in_the_audio_buffer():
+    assert speech.MAX_CLIP_S <= ytdlp.AUDIO_BUFFER_S
+
+
+def test_a_wav_clip_of_the_stream_is_16_khz_mono():
+    sim = Sim(0.05)
+    sim.advance_to(8.0)
+    clip = sim.stream.audio(5.0)
+    with wave.open(io.BytesIO(clip.data)) as wav:
+        assert (wav.getnchannels(), wav.getframerate()) == (1, RATE)

@@ -22,6 +22,7 @@ from launch_liftoff.engine.witness import WitnessGroup
 from launch_liftoff.engine.witnesses import speech
 from launch_liftoff.engine.witnesses.speech import (
     AUDIO_ERROR_KIND,
+    CLIP_S,
     COUNTDOWN_KIND,
     SPEECH,
     SpeechWitness,
@@ -180,17 +181,11 @@ def kinds(out):
     return [p.kind for p in out]
 
 
-def test_each_listen_asks_for_the_newest_30_seconds_whatever_the_speech_chunk():
+def test_each_listen_asks_for_the_clip_length_whatever_the_speech_chunk():
     script = Script()
     witness, out, _ = make(script, params=EngineParams(speech_chunk_s=8.0))
     step(witness, out)
-    assert script.asked == [30.0]
-
-
-def test_the_listen_period_is_the_speech_chunk_of_the_params():
-    witness, _, _ = make(Script(), params=EngineParams(speech_chunk_s=8.0))
-    assert witness._listen_every_s == 8.0
-    assert make(Script())[0]._listen_every_s == 5.0
+    assert script.asked == [CLIP_S]
 
 
 def test_an_explicit_clip_s_wins_over_the_default():
