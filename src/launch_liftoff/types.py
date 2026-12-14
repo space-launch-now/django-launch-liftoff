@@ -229,6 +229,15 @@ class Notification:
     # ``07:26:08 look yes 0.95: <the model's reason>``. At most 8 lines of 200 characters.
     reasons: tuple[str, ...] = ()
     replay: bool = False  # True when the watch read a recording, not a live stream
+    # What the commentary said (Tasks#1957): the last lines the speech witness heard before the
+    # call, oldest first, each with its time (``07:26:03 "...the words..."``; at most 6 lines of
+    # 160 characters, none older than 90 s before the call).
+    heard: tuple[str, ...] = ()
+    # ``agrees``, ``disagrees``, ``silent``, ``not_run``, or "" for a row with no such data.
+    speech_verdict: str = ""
+    speech_note: str = (
+        ""  # one plain line of why, for example ``heard liftoff words 2 s after ...``
+    )
 
 
 Clock = Callable[[], datetime]

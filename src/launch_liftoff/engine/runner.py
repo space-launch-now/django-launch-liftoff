@@ -69,6 +69,7 @@ from typing import Any
 from launch_liftoff import conf
 from launch_liftoff.engine import hook
 from launch_liftoff.engine.actions import Call, EndWatch, EnterMode
+from launch_liftoff.engine.commentary import HeardLog
 from launch_liftoff.engine.decider import Decider, TreeError
 from launch_liftoff.engine.eventlog import EngineParts, EventLogError, EventWriter, read_events
 from launch_liftoff.engine.evidence import EVIDENCE_WITNESSES, Evidence, gather
@@ -79,6 +80,7 @@ from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.persist import WatchRow
 from launch_liftoff.engine.pulses import Event, Pulse, Sequencer
 from launch_liftoff.engine.registry import WitnessFactory, WitnessRegistry
+from launch_liftoff.engine.speech_read import HeardWord
 from launch_liftoff.engine.spend import SpendMeter
 from launch_liftoff.engine.statuses import IN_FLIGHT, launch_status_name
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
@@ -257,6 +259,8 @@ class WitnessContext:
     params: EngineParams
     meter: SpendMeter
     clock: Callable[[], datetime]
+    # Called with the words the speech witness keeps after each listen (``SpeechWitness``).
+    on_heard: Callable[[list[HeardWord]], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -292,7 +296,12 @@ def _speech_witness(ctx: WitnessContext) -> WitnessFactory | None:
         logger.warning("the host has no transcriber; the speech witness does not run")
         return None
     return speech_factory(
-        audio, ctx.deps.transcriber, ctx.deps.vision, params=ctx.params, now=ctx.clock
+        audio,
+        ctx.deps.transcriber,
+        ctx.deps.vision,
+        params=ctx.params,
+        now=ctx.clock,
+        on_heard=ctx.on_heard,
     )
 
 
@@ -588,6 +597,7 @@ class _Watch:
         self._wires = _WireLog()
         self._calls: list[dict[str, Any]] = []
         self._memory: deque[Event] = deque(maxlen=EVIDENCE_KEEP)  # for the reasons of a call
+        self._heard = HeardLog()  # what the speech witness heard, for the commentary of a call
         self._frames_seen = _Counter()
         self._unsubscribe_frames: Callable[[], None] | None = None
         self._stream: LiveStream | None = None
@@ -831,7 +841,9 @@ class _Watch:
         witnesses of the current mode."""
         self._group.stop_all()
         witnesses = self._build_witnesses(
-            WitnessContext(stream, self._deps, self._params, self._meter, self._clock)
+            WitnessContext(
+                stream, self._deps, self._params, self._meter, self._clock, self._heard.set
+            )
         )
         for name, factory in witnesses.factories.items():
             self._registry.register(name, factory, replace=True)
@@ -986,11 +998,27 @@ class _Watch:
         try:
             events = tuple(self._memory)
             frames = self._feed_frames()
+            words, ran = self._heard.snapshot()
             if call is None:
-                return gather(None, None, (), events, frames)
-            return gather(
-                call.kind, call.at, call.signals, events, frames, from_record=call.from_record
+                found = gather(None, None, (), events, frames, words=words, speech_ran=ran)
+            else:
+                found = gather(
+                    call.kind,
+                    call.at,
+                    call.signals,
+                    events,
+                    frames,
+                    from_record=call.from_record,
+                    words=words,
+                    speech_ran=ran,
+                )
+            logger.info(
+                "speech %s at the %s: %s",
+                found.speech_verdict or "unknown",
+                call.kind if call is not None else "end",
+                found.speech_note,
             )
+            return found
         except Exception as exc:
             logger.warning("the evidence of a call was not made: %s", type(exc).__name__)
             return Evidence()

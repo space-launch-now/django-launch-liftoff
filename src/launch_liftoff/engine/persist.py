@@ -49,7 +49,14 @@ from launch_liftoff.models import (
     LiftoffSwitch,
     LiftoffWitnessEvent,
 )
-from launch_liftoff.notify import REASONS_KEY, REPLAY_KEY, finish_and_notify, notify_event
+from launch_liftoff.notify import (
+    HEARD_KEY,
+    REASONS_KEY,
+    REPLAY_KEY,
+    SPEECH_KEY,
+    finish_and_notify,
+    notify_event,
+)
 from launch_liftoff.store import (
     EVIDENCE_KEEP,
     LEASE_MIN_S,
@@ -434,6 +441,8 @@ class WatchRow:
             detection=row,
             reasons=evidence.reasons,
             sheet=evidence.sheet,
+            heard=evidence.heard,
+            speech=(evidence.speech_verdict, evidence.speech_note),
         )
 
     def close_holds(self, now: datetime) -> None:
@@ -478,8 +487,9 @@ class WatchRow:
         ``call`` is the liftoff or the scrub call: its frame time becomes ``event_seen_at``, the
         time that the notice shows, and its signals go to the notice. The level of a scrub call
         (``medium`` or ``high``) is kept as the confidence of the row, so the notice shows it.
-        ``evidence`` is the picture (kept in ``evidence_sheet``) and the reason lines (kept in
-        ``progress.extra["reasons"]``) of the call or of the no-result end.
+        ``evidence`` is the picture (kept in ``evidence_sheet``), the reason lines (kept in
+        ``progress.extra["reasons"]``) and the commentary (``heard`` and ``speech`` in the same
+        place) of the call or of the no-result end.
         """
         row, ctx = self._row, self._ctx
         assert row is not None and ctx is not None
@@ -506,6 +516,8 @@ class WatchRow:
             if evidence.sheet:
                 fields["evidence_sheet"] = evidence.sheet
             progress.extra[REASONS_KEY] = list(evidence.reasons)
+            progress.extra[HEARD_KEY] = list(evidence.heard)
+            progress.extra[SPEECH_KEY] = [evidence.speech_verdict, evidence.speech_note]
         fields["progress"] = progress.to_dict()
         fields["evidence"] = [*list(row.evidence or []), entry][-EVIDENCE_KEEP:]
         stream = ctx.svc.get("stream")

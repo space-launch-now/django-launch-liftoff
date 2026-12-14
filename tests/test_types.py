@@ -124,7 +124,14 @@ def test_frames_and_notification_are_plain_data():
     assert note.detail == "T-00:03:12"
     # The fields of Tasks#1957 come last and have defaults, so a host on the old shape works.
     assert note.reasons == () and note.replay is False
-    assert [f.name for f in dataclasses.fields(Notification)][-2:] == ["reasons", "replay"]
+    assert (note.heard, note.speech_verdict, note.speech_note) == ((), "", "")
+    assert [f.name for f in dataclasses.fields(Notification)][-5:] == [
+        "reasons",
+        "replay",
+        "heard",
+        "speech_verdict",
+        "speech_note",
+    ]
 
 
 def test_launch_spec_status_is_optional():

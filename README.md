@@ -326,23 +326,45 @@ replay; with `--keep` the row holds it in `notify_error`. A class or factory res
 `Notification` has these fields at the end, both optional, so a host written for the older shape
 works unchanged:
 
-- `sheet`: one JPEG of the frames the call rests on, side by side (three in a row), each with its
-  frame time (UTC, `HH:MM:SS`) drawn on it. At most 6 frames and 900 000 bytes: the quality falls,
-  then the tiles shrink, until it fits. A liftoff shows the newest frame of each of the two yes
-  looks that made the call and the frame 4 seconds before the first. A hold or a scrub shows the
-  frame at the call. A no-result shows the newest frame of the feed. With no frame at hand, `None`.
+- `sheet`: one JPEG film strip of the run-up to the call, in time order (left to right, then top to
+  bottom): up to 8 frames one second apart, the frame of the call last. Each frame is 480 pixels
+  wide with a caption under it: its time (UTC, `HH:MM:SS`) and, when a look read that frame, the
+  answer and its confidence (`no 0.90`, `yes 0.95`). A frame that a look read as yes has a bright
+  border, and the last caption ends in `CALL`. Up to four frames stay in one row; more go in two
+  rows (eight frames: 1920 by about 600 pixels). The strip is at most 900 000 bytes: the JPEG
+  quality falls from 80 to 40 first, then the frames shrink. A liftoff, a hold and a scrub get a
+  strip when the look feed holds a frame near the call (a hold or a scrub that came from speech or
+  the record alone still shows the frames, which may show nothing); a no-result shows the newest
+  frames. With no frame at hand, `None`. The strip reads the look feed's own buffer (the newest 60
+  seconds, one frame a second) when the call is made and keeps no frame of its own.
 - `reasons`: one readable line for each signal behind the call, in time order, at most 8 lines of
   200 characters, for example `07:26:08 look yes 0.95: <the model's reason>`. Speech gives the
   words heard, an on-screen card its text, the Launch Library record its status (a hold that only
   the record gave says so). The clock witness never keeps the clock's reading, so a clock line says
   that the clock stopped. A no-result shows its last three looks.
 - `replay`: `True` when the watch read a recording.
+- `heard`: the last lines of commentary the speech witness heard, oldest first, each with its time
+  (`07:26:03 "...the words..."`): at most 6 lines of 160 characters, none older than 90 s before the
+  call.
+- `speech_verdict`: `agrees` (the audio gave the same event near the call: liftoff words for a
+  liftoff, hold words or a hold read for a hold, called-off words for a scrub), `disagrees` (it
+  gave another event: hold or scrub words near a liftoff; liftoff words or a count running on after
+  a hold; liftoff, resume or counting words for a scrub; any event words when the watch ended with
+  no call), `silent` (it listened and heard nothing that bears on the call), `not_run` (it never
+  finished a listen: no audio, no transcriber, a recording with no sound) or `""` (a row with no
+  such data). `speech_note` is one plain line of why. The verdict uses the phrase lists and the
+  `read` and `countdown` pulses of the speech witness, no model call, and only what was heard before
+  the notice went out; speech that comes later changes nothing and sends no second notice. The
+  window is 15 s before to 10 s after the frame of the call (audio and frames are two time lines,
+  measured 0.4 to 1.6 s apart, and a commentator speaks a few seconds either side of the first
+  movement). The phrase lists are English, and so is the transcriber's default language (`"en"`).
 
 The row keeps them in the columns and JSON it already had, so `retry_notification` and
 `retry_event_notification` send the same notice: the picture of a liftoff or a scrub in
-`evidence_sheet`, its lines in `progress.extra["reasons"]`, and the lines and the picture of each
-hold in `progress.extra["hold_reasons"]` and `["hold_sheets"]` (base64; the pictures of the newest
-three holds stay). The picture is made by `engine/evidence.py`, which imports Pillow inside the
+`evidence_sheet`, its lines in `progress.extra["reasons"]`, its commentary in `["heard"]` and
+`["speech"]` (`[verdict, note]`), and the same for each hold in `progress.extra["hold_reasons"]`,
+`["hold_sheets"]` (base64; the pictures of the newest three holds stay), `["hold_heard"]` and
+`["hold_speech"]`. The commentary adds about 1 KB to a row. The picture is made by `engine/evidence.py`, which imports Pillow inside the
 function that draws it: the host's API process, which imports `types` and `notify`, never loads
 Pillow.
 

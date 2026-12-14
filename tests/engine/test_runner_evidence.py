@@ -23,8 +23,7 @@ from tests.engine.test_end_to_end import Launch, called_off, look, scrub_card, s
 
 pytestmark = pytest.mark.django_db
 
-LOOK_WIDTH = 3 * 480  # the two yes frames and the frame before them, 480 pixels each
-SINGLE_WIDTH = 720
+STRIP_WIDTH = 4 * 480  # eight frames: two rows of four, 480 pixels each
 
 
 @pytest.fixture
@@ -85,7 +84,7 @@ def test_a_liftoff_notice_has_the_picture_and_the_reason_of_each_yes_look(live):
     launch.run()
 
     (notice,) = launch.sent
-    assert size_of(notice.sheet)[0] == LOOK_WIDTH
+    assert size_of(notice.sheet)[0] == STRIP_WIDTH
     assert notice.reasons == ("14:00:01 look yes 0.90", "14:00:02 look yes 0.90")
     assert notice.signals == ("look",)
     assert notice.replay is False
@@ -168,7 +167,7 @@ def test_a_hold_notice_has_the_frame_and_the_lines_and_a_retry_sends_the_same(li
     assert notice.kind == "hold" and notice.replay is True
     assert notice.signals == ("clock",)
     assert notice.reasons == ("13:59:20 clock stopped (the reading is not kept)",)
-    assert size_of(notice.sheet)[0] == SINGLE_WIDTH
+    assert size_of(notice.sheet)[0] == STRIP_WIDTH
     event = LiftoffEvent.objects.get()
 
     assert retry_event_notification(event.pk, launch.deps) is True
@@ -204,7 +203,7 @@ def test_a_scrub_notice_has_the_called_off_words_and_the_card(live):
     scrub = launch.sent[1]
     assert scrub.kind == "scrub"
     assert scrub.reasons == ("13:59:39 on-screen scrub card", "13:59:40 speech called off")
-    assert size_of(scrub.sheet)[0] == SINGLE_WIDTH
+    assert size_of(scrub.sheet)[0] == STRIP_WIDTH
     assert bytes(launch.row().evidence_sheet) == scrub.sheet
 
 
@@ -238,7 +237,7 @@ def test_a_no_result_notice_shows_the_last_looks_and_the_newest_frame(live):
         "13:59:50 look no 0.90",
         "13:59:51 look no 0.90",
     )
-    assert size_of(notice.sheet)[0] == SINGLE_WIDTH
+    assert size_of(notice.sheet)[0] == STRIP_WIDTH
 
 
 def test_an_end_that_sends_no_notice_keeps_no_picture(live):

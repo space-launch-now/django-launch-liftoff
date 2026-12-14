@@ -16,11 +16,14 @@ from launch_liftoff.engine.evidence import (
     REASON_CHARS,
     REASONS_MAX,
     SHEET_MAX_BYTES,
-    SHEET_MAX_FRAMES,
-    build_sheet,
+    STRIP_FRAMES,
+    TILE_WIDTH,
+    Tile,
+    build_strip,
     gather,
-    pick_frames,
     reason_lines,
+    strip_frames,
+    tiles,
 )
 from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.testing import stub_frame
@@ -155,7 +158,7 @@ def test_a_call_with_no_matching_pulse_gives_no_line():
     assert reason_lines("hold", at(2), ("clock",), [look(1, 2)]) == ()
 
 
-# --- The picture --------------------------------------------------------------------------------
+# --- The film strip ----------------------------------------------------------------------------
 
 
 def size_of(jpeg):
@@ -164,95 +167,141 @@ def size_of(jpeg):
         return image.size
 
 
-def test_pick_frames_takes_the_nearest_frame_within_the_tolerance_once():
-    feed = frames(0, 1, 2, 3, 10)
+def test_the_strip_frames_are_one_second_apart_and_end_at_the_call():
+    feed = frames(*range(-20, 11))
 
-    picked = pick_frames(feed, [at(2.2), at(1.8), at(5), at(20)], tolerance_s=3.0)
+    picked = strip_frames("liftoff", at(2), feed)
 
-    assert [f.taken_at for f in picked] == [at(2), at(3)]
-    assert pick_frames(feed, [at(100)], tolerance_s=3.0) == []
-    assert pick_frames([], [at(1)]) == []
+    assert [f.taken_at for f in picked] == [at(s) for s in range(-5, 3)]
+    assert len(picked) == STRIP_FRAMES
 
 
-def test_a_sheet_puts_the_frames_side_by_side_and_draws_the_frame_time_on_each():
-    sheet = build_sheet(frames(0, 1, 2))
+def test_a_feed_with_fewer_frames_gives_what_is_there():
+    assert [f.taken_at for f in strip_frames("hold", at(2), frames(0, 1, 2))] == [
+        at(0),
+        at(1),
+        at(2),
+    ]
+
+
+def test_no_strip_when_the_feed_holds_no_frame_near_the_call():
+    assert strip_frames("hold", at(30), frames(0, 1, 2)) == []
+    assert strip_frames("hold", at(30), []) == []
+
+
+def test_a_no_result_strip_ends_at_the_newest_frame():
+    picked = strip_frames(None, None, frames(*range(0, 20)))
+
+    assert picked[-1].taken_at == at(19) and len(picked) == STRIP_FRAMES
+
+
+def test_each_tile_has_the_time_and_the_answer_of_the_look_that_read_it():
+    events = [
+        look(1, 0, yes=False, confidence=0.9),
+        look(2, 1, yes=True, confidence=0.6),
+        look(3, 2, yes=True, confidence=0.95),
+    ]
+    made = tiles(frames(-1, 0, 1, 2), events, call=True)
+
+    assert [(t.caption, t.yes) for t in made] == [
+        ("13:59:59", False),  # no look read this frame
+        ("14:00:00 no 0.90", False),
+        ("14:00:01 yes 0.60", True),
+        ("14:00:02 yes 0.95 CALL", True),
+    ]
+
+
+def test_a_notice_with_no_call_has_no_call_mark():
+    made = tiles(frames(0), [], call=False)
+
+    assert made[0].caption == "14:00:00"
+
+
+def test_a_strip_of_eight_is_two_rows_of_four_with_a_caption_bar_under_each_frame():
+    sheet = build_strip(tiles(frames(*range(8)), [], call=True))
 
     width, height = size_of(sheet)
-    assert (width, height) == (3 * 480, round(480 * 180 / 320))
-    with Image.open(io.BytesIO(sheet)) as image:
+    tile_h = round(TILE_WIDTH * 180 / 320)
+    assert (width, height) == (4 * TILE_WIDTH, 2 * (tile_h + 34))
+
+
+def test_up_to_four_frames_stay_in_one_row_and_one_frame_is_larger():
+    four = size_of(build_strip(tiles(frames(0, 1, 2, 3), [], call=False)))
+    assert four[0] == 4 * TILE_WIDTH and four[1] == round(TILE_WIDTH * 180 / 320) + 34
+    assert size_of(build_strip(tiles(frames(0), [], call=False)))[0] == 720
+    assert size_of(build_strip(tiles(frames(*range(6)), [], call=False)))[0] == 3 * TILE_WIDTH
+
+
+def test_a_yes_frame_has_a_bright_border_and_every_frame_has_a_drawn_caption():
+    made = tiles(frames(0, 1), [look(1, 1, yes=True)], call=True)
+
+    with Image.open(io.BytesIO(build_strip(made))) as image:
         rgb = image.convert("RGB")
-        label_box = (6, height - 40, 6 + 120, height - 10)
-        yellow = sum(
-            1
-            for x in range(label_box[0], label_box[2])
-            for y in range(label_box[1], label_box[3])
-            if rgb.getpixel((x, y))[0] > 200 and rgb.getpixel((x, y))[2] < 120
-        )
-    assert yellow > 20  # the label is drawn: yellow text on its own black box
+        tile_h = round(TILE_WIDTH * 180 / 320)
+
+        def green(x, y):
+            r, g, b = rgb.getpixel((x, y))
+            return g > 200 and r < 100
+
+        assert green(TILE_WIDTH + 3, tile_h // 2)  # the border of the yes frame (the second)
+        assert not green(3, tile_h // 2)  # the first frame has none
+        for index in range(2):  # a caption is drawn in each bar
+            bar = [
+                rgb.getpixel((index * TILE_WIDTH + x, tile_h + y))
+                for x in range(6, 200)
+                for y in range(4, 30)
+            ]
+            assert any(sum(pixel) > 300 for pixel in bar)
 
 
-def test_one_and_two_frames_use_larger_tiles_and_more_than_three_go_in_two_rows():
-    assert size_of(build_sheet(frames(0)))[0] == 720
-    assert size_of(build_sheet(frames(0, 1)))[0] == 2 * 640
-    four = size_of(build_sheet(frames(0, 1, 2, 3)))
-    assert four[0] == 3 * 480 and four[1] == 2 * round(480 * 180 / 320)
-
-
-def test_a_sheet_holds_at_most_six_frames():
-    width, height = size_of(build_sheet(frames(*range(10))))
-    assert width == 3 * 480 and height == 2 * round(480 * 180 / 320)
-    assert SHEET_MAX_FRAMES == 6
-
-
-def test_a_sheet_is_kept_under_the_byte_limit_by_lowering_quality_then_size(monkeypatch):
+def test_a_strip_is_kept_under_the_byte_limit_by_lowering_quality_then_size(monkeypatch):
     noisy = Image.effect_noise((1280, 720), 90).convert("RGB")
     out = io.BytesIO()
     noisy.save(out, format="JPEG", quality=95)
-    big = [Frame(jpeg=out.getvalue(), taken_at=at(n)) for n in range(6)]
+    big = [Frame(jpeg=out.getvalue(), taken_at=at(n)) for n in range(8)]
 
-    sheet = build_sheet(big)
+    sheet = build_strip(tiles(big, [], call=True))
     assert sheet is not None and len(sheet) <= SHEET_MAX_BYTES
 
     monkeypatch.setattr(evidence, "SHEET_MAX_BYTES", 60_000)
-    small = build_sheet(big)
+    small = build_strip(tiles(big, [], call=True))
     assert small is not None and len(small) <= 60_000
     assert size_of(small)[0] < size_of(sheet)[0]  # the tiles shrank
 
 
-def test_no_frame_or_an_unreadable_frame_gives_no_sheet_and_one_warning(caplog):
-    assert build_sheet([]) is None
+def test_no_tile_or_an_unreadable_frame_gives_no_strip_and_one_warning(caplog):
+    assert build_strip([]) is None
     with caplog.at_level("WARNING"):
-        assert build_sheet([Frame(jpeg=b"not an image", taken_at=at(0))]) is None
+        assert build_strip([Tile(Frame(jpeg=b"not an image", taken_at=at(0)), "x")]) is None
     assert "UnidentifiedImageError" in caplog.text
 
 
 # --- gather -------------------------------------------------------------------------------------
 
 
-def test_a_liftoff_sheet_has_the_two_yes_frames_and_one_frame_before():
-    events = [look(1, 1), look(2, 2)]
-    feed = frames(*range(-10, 6))
-
-    result = gather("liftoff", at(2), ("look",), events, feed)
+def test_a_liftoff_gets_the_reasons_and_the_strip_with_the_run_up():
+    events = [look(n + 10, n, yes=n >= 1) for n in range(-5, 3)]
+    result = gather("liftoff", at(2), ("look",), events, frames(*range(-20, 6)))
 
     assert len(result.reasons) == 2
-    assert size_of(result.sheet)[0] == 3 * 480  # at(-3), at(1), at(2)
+    assert size_of(result.sheet)[0] == 4 * TILE_WIDTH
+    assert result.speech_verdict == "not_run"
 
 
-def test_a_hold_sheet_is_the_frame_at_the_call_when_the_feed_has_one():
+def test_a_hold_gets_a_strip_when_the_feed_has_frames_and_none_when_it_has_not():
     events = [event(1, "clock", "stopped", {}, 10)]
 
-    with_frame = gather("hold", at(10), ("clock",), events, frames(8, 9, 10, 11))
-    no_frame = gather("hold", at(10), ("clock",), events, [])
+    with_frames = gather("hold", at(10), ("clock",), events, frames(*range(0, 12)))
+    without = gather("hold", at(10), ("clock",), events, [])
 
-    assert size_of(with_frame.sheet)[0] == 720
-    assert no_frame.sheet is None and no_frame.reasons == with_frame.reasons
+    assert size_of(with_frames.sheet)[0] == 4 * TILE_WIDTH
+    assert without.sheet is None and without.reasons == with_frames.reasons
 
 
-def test_a_no_result_sheet_is_the_newest_frame():
+def test_a_no_result_gets_the_last_looks_and_a_strip_of_the_newest_frames():
     result = gather(None, None, (), [look(1, 1, yes=False)], frames(1, 2, 3))
 
-    assert size_of(result.sheet)[0] == 720
+    assert size_of(result.sheet)[0] == 3 * TILE_WIDTH
     assert result.reasons == ("14:00:01 look no 0.95: the rocket rises",)
 
 

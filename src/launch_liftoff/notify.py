@@ -101,6 +101,10 @@ REASONS_KEY = "reasons"  # the lines of the call that ended the row
 REPLAY_KEY = "replay"  # True on the row of a watch that read a recording
 HOLD_REASONS_KEY = "hold_reasons"  # ``{<event pk>: [line, ...]}``
 HOLD_SHEETS_KEY = "hold_sheets"  # ``{<event pk>: <base64 of the JPEG>}``
+HEARD_KEY = "heard"  # the commentary lines of the call that ended the row
+SPEECH_KEY = "speech"  # ``[verdict, note]`` of the call that ended the row
+HOLD_HEARD_KEY = "hold_heard"  # ``{<event pk>: [line, ...]}``
+HOLD_SPEECH_KEY = "hold_speech"  # ``{<event pk>: [verdict, note]}``
 HOLD_SHEETS_KEEP = 3  # the newest holds that keep a picture: the row is saved every 15 seconds
 
 
@@ -130,6 +134,8 @@ def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Not
         detail=detail,
         reasons=tuple(extra_of(row).get(REASONS_KEY) or ()),
         replay=is_replay(row),
+        heard=tuple(extra_of(row).get(HEARD_KEY) or ()),
+        **_speech_fields(extra_of(row).get(SPEECH_KEY)),
     )
 
 
@@ -179,6 +185,12 @@ def _hold_signals(detection: LiftoffDetection, event_pk: int) -> tuple[str, ...]
     return tuple(kept.get(str(event_pk)) or ())
 
 
+def _speech_fields(kept: Any) -> dict[str, str]:
+    """``speech_verdict`` and ``speech_note`` from the stored ``[verdict, note]`` pair."""
+    verdict, note = (list(kept) + ["", ""])[:2] if isinstance(kept, list | tuple) else ("", "")
+    return {"speech_verdict": verdict, "speech_note": note}
+
+
 def _hold_reasons(detection: LiftoffDetection, event_pk: int) -> tuple[str, ...]:
     kept = extra_of(detection).get(HOLD_REASONS_KEY) or {}
     return tuple(kept.get(str(event_pk)) or ())
@@ -201,9 +213,11 @@ def _store_hold_signals(
     signals: tuple[str, ...],
     reasons: tuple[str, ...] = (),
     sheet: bytes | None = None,
+    heard: tuple[str, ...] = (),
+    speech: tuple[str, str] = ("", ""),
 ) -> None:
-    """Keep the signals, the reason lines and the picture of a hold on the watch row, so a retry
-    sends the same notice.
+    """Keep the signals, the reason lines, the picture and the commentary of a hold on the watch
+    row, so a retry sends the same notice.
 
     ``LiftoffEvent`` has no field for them and takes no new one. The change goes into the
     row object the caller holds, so a later save of that object keeps it. The pictures of the
@@ -214,6 +228,8 @@ def _store_hold_signals(
     for key, value in (
         (HOLD_SIGNALS_KEY, list(signals)),
         (HOLD_REASONS_KEY, list(reasons)),
+        (HOLD_HEARD_KEY, list(heard)),
+        (HOLD_SPEECH_KEY, list(speech)),
     ):
         kept = dict(extra.get(key) or {})
         kept[str(event_pk)] = value
@@ -244,6 +260,8 @@ def event_notification(event: LiftoffEvent) -> Notification:
         detail=event.clock_value,
         reasons=_hold_reasons(detection, event.pk),
         replay=is_replay(detection),
+        heard=tuple((extra_of(detection).get(HOLD_HEARD_KEY) or {}).get(str(event.pk)) or ()),
+        **_speech_fields((extra_of(detection).get(HOLD_SPEECH_KEY) or {}).get(str(event.pk))),
     )
 
 
@@ -255,18 +273,21 @@ def notify_event(
     detection: LiftoffDetection | None = None,
     reasons: tuple[str, ...] = (),
     sheet: bytes | None = None,
+    heard: tuple[str, ...] = (),
+    speech: tuple[str, str] = ("", ""),
 ) -> bool:
     """Claim and send the hold notification for one episode, on the event row.
 
-    ``signals`` (the engine's hold), its ``reasons`` and its ``sheet`` (the picture) are stored
-    first, on ``detection`` when the caller holds that row, so a retry sends them again. A caller
-    with no signals passes none.
+    ``signals`` (the engine's hold), its ``reasons``, its ``sheet`` (the picture) and its
+    commentary (``heard`` and the ``speech`` verdict and note) are stored first, on ``detection``
+    when the caller holds that row, so a retry sends them again. A caller with no signals
+    passes none.
     """
     if signals is not None:
         owner = (
             detection or LiftoffEvent.objects.select_related("detection").get(pk=event_id).detection
         )
-        _store_hold_signals(owner, event_id, signals, reasons, sheet)
+        _store_hold_signals(owner, event_id, signals, reasons, sheet, heard, speech)
     return _claim_and_send(
         LiftoffEvent,
         event_id,
