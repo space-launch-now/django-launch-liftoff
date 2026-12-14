@@ -280,3 +280,20 @@ def test_the_replay_command_passes_the_switch():
     from launch_liftoff.management.commands import liftoff_replay
 
     assert "store_events=False" in inspect.getsource(liftoff_replay)
+
+
+def test_a_timeout_after_a_not_open_in_flight_launch_scores_missed(live):
+    # Tasks#1950: the host calls an In Flight launch not open; the watch runs to the limit.
+    base = reader(in_flight_at=30)
+
+    def over(spec, now):
+        flown = base(spec, now)
+        return replace(flown, open=flown.status != "In Flight")
+
+    harness = Harness(-60, rows=(), spec_over=over)
+
+    result = harness.run()
+
+    assert result.outcome == "timeout"
+    assert harness.row().ended_at == sec(90)
+    assert [(s.kind, s.label) for s in LiftoffScore.objects.all()] == [("liftoff", "missed")]
