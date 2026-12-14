@@ -22,5 +22,6 @@ jobs:
         run: |
           uv run --python ${{ matrix.python-version }} ruff check .
           uv run --python ${{ matrix.python-version }} ruff format --check .
+          uv run --python ${{ matrix.python-version }} lint-imports
       - name: Test
         run: uv run --python ${{ matrix.python-version }} pytest

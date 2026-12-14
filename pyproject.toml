@@ -33,6 +33,7 @@ dev = [
     "ruff>=0.8",
     "numpy>=2.1",
     "opencv-python-headless>=4.10",
+    "import-linter>=2.17",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -53,3 +54,67 @@ select = ["E", "F", "I", "UP", "B", "DJ"]
 
 [tool.ruff.lint.per-file-ignores]
 "**/migrations/*.py" = ["E501"]
+
+# Import rules (Tasks#1939). Run by ``make lint`` and CI as ``uv run lint-imports``.
+[tool.importlinter]
+root_packages = ["launch_liftoff"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "The engine imports no Django and no persistence module"
+type = "forbidden"
+source_modules = ["launch_liftoff.engine"]
+forbidden_modules = [
+    "django",
+    "launch_liftoff.models",
+    "launch_liftoff.services",
+    "launch_liftoff.store",
+    "launch_liftoff.attempts",
+    "launch_liftoff.notify",
+]
+# Direct imports only: the engine reaches ``django.conf`` and the models through ``conf``,
+# ``scorer`` and ``truth``, which have not moved yet.
+allow_indirect_imports = true
+ignore_imports = [
+    # The one allowed exception, until Tasks#1861 moves ``persist.py`` out of ``engine/``.
+    "launch_liftoff.engine.persist -> django",
+    "launch_liftoff.engine.persist -> launch_liftoff.models",
+    "launch_liftoff.engine.persist -> launch_liftoff.store",
+    "launch_liftoff.engine.persist -> launch_liftoff.attempts",
+    "launch_liftoff.engine.persist -> launch_liftoff.notify",
+]
+
+[[tool.importlinter.contracts]]
+name = "Sources, transcribers and backends import nothing from the engine but its feeds"
+type = "forbidden"
+source_modules = [
+    "launch_liftoff.sources",
+    "launch_liftoff.transcribers",
+    "launch_liftoff.backends",
+]
+forbidden_modules = ["launch_liftoff.engine"]
+ignore_imports = [
+    # ``engine.feeds`` moves out of ``engine/`` later (the frame feed is a source's part).
+    "launch_liftoff.sources.* -> launch_liftoff.engine.feeds",
+]
+
+[[tool.importlinter.contracts]]
+name = "No import cycles"
+type = "acyclic_siblings"
+ancestors = ["launch_liftoff"]
+# A package that holds a module-level cycle is flagged too (siblings are checked one level at a
+# time). Each import below closes a cycle that this task did not break; none is hidden: the
+# fix and its owner are named.
+ignore_imports = [
+    # ``engine/persist.py`` uses the store; the store side uses ``engine.hook``. It leaves
+    # ``engine/`` in Tasks#1861, which ends this cycle.
+    "launch_liftoff.engine.persist -> launch_liftoff.attempts",
+    # ``conf.py`` reads the settings row with an import inside a function (it cannot import the
+    # models at load time). ``models`` -> ``admin_settings`` -> ``conf`` closes the loop.
+    "launch_liftoff.conf -> launch_liftoff.models",
+    # ``truth.py`` reads ``engine.statuses`` (constants only) while ``engine.runner`` uses
+    # ``truth``. ``engine/statuses.py`` moves out of ``engine/`` in Tasks#1861.
+    "launch_liftoff.truth -> launch_liftoff.engine.statuses",
+    # ``engine/registry.py`` imports ``Witness`` under ``TYPE_CHECKING`` only (an annotation).
+    "launch_liftoff.engine.registry -> launch_liftoff.engine.witness",
+]

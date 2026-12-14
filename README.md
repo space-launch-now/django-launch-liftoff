@@ -59,6 +59,8 @@ python manage.py migrate launch_liftoff
 | `live_check` | The live test of plan 8.3: the source says live, time moves, the start time fits, the newest frame is fresh. |
 | `services` | `due_watches`, `watch_step`, `watch_launch`, `retry_notification`, `retry_event_notification`, `disable_launch`, `enable_launch`, `purge_evidence`, `streams_from_vid_urls`. |
 | `testing` | `RecordedVision`, `FakeStream`, `FakeFrameSource`, `FakeTranscriber`, stub frames. |
+| `api` | The names a host imports, in one place (`from launch_liftoff import api`). Import it after Django has loaded its apps. The old paths keep working. |
+| `store`, `attempts`, `context`, `notify` | What both engines share: the row, the lease and the stream search, the step context, the notices. Public names; `engine/persist.py` is the only engine file that imports them. |
 
 ### The `claude` command pool
 
@@ -415,5 +417,10 @@ The host chooses the engine for each call; nothing in the database selects it.
 ## Tests
 
 `uv run pytest`. No test opens a network connection or starts `yt-dlp` or `ffmpeg`.
+
+`make lint` runs `ruff` and `lint-imports`. The import rules are in `pyproject.toml`
+(`[tool.importlinter]`): the engine imports no Django and no persistence module (`engine/persist.py`
+is the one exception, until Tasks#1861), sources, transcribers and backends import nothing from
+the engine but its feeds, and the modules have no import cycles.
 
 Licence: Apache 2.0.
