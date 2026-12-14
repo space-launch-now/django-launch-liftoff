@@ -121,23 +121,11 @@ def test_a_directory_of_jpegs_is_read_in_time_order(tmp_path):
     assert [f.taken_at for f in frames] == [NET + timedelta(seconds=s) for s in (0, 5, 10)]
 
 
-def test_the_file_source_never_reveals_a_frame_after_now():
-    clock = {"t": NET + timedelta(seconds=12)}
+def test_the_file_stream_has_no_audio():
     frames = [stub_frame(NET + timedelta(seconds=s)) for s in range(0, 60, 5)]
-    source = FileFrameSource(frames, lambda: clock["t"], simulate_live=True)
-    stream = source.open(StreamRef("youtube", "u"))
-    shown = stream.frames(9, 5.0)
-    assert [f.taken_at for f in shown] == [NET + timedelta(seconds=s) for s in (0, 5, 10)]
-    clock["t"] = NET + timedelta(seconds=31)
-    shown = stream.frames(3, 5.0)
-    assert shown[-1].taken_at == NET + timedelta(seconds=30)
-    assert all(f.taken_at <= clock["t"] for f in shown)
-    clock["t"] = NET - timedelta(seconds=1)
-    with pytest.raises(StreamError):
-        stream.frames(1, 5.0)
-    clock["t"] = NET + timedelta(minutes=5)
-    with pytest.raises(StreamEnded):
-        stream.frames(1, 5.0)
+    stream = FileFrameSource(frames, lambda: NET, simulate_live=True).open(
+        StreamRef("youtube", "u")
+    )
     assert stream.audio(10) is None
 
 
@@ -149,6 +137,34 @@ def test_the_file_source_is_live_only_when_it_simulates_it():
     hot = FileFrameSource(frames, clock, simulate_live=True).open(StreamRef("youtube", "u"))
     check = hot.live_check()
     assert check.live is True and check.position_s == 20.0 and check.newest_frame_age_s == 0.0
+
+
+def test_the_file_stream_is_upcoming_before_its_first_frame():
+    """Catches: dropping the ``now < first`` branch (``visible[-1]`` then raises IndexError), or
+    returning ``live`` or ``ended`` there."""
+    clock = {"t": NET - timedelta(seconds=1)}
+    frames = [stub_frame(NET + timedelta(seconds=s)) for s in range(0, 60, 5)]
+    stream = FileFrameSource(frames, lambda: clock["t"], simulate_live=True).open(
+        StreamRef("youtube", "u")
+    )
+    check = stream.live_check()
+    assert (check.live, check.status, check.reason) == (False, "upcoming", "before the first frame")
+    clock["t"] = NET
+    assert stream.live_check().live is True
+
+
+def test_the_file_stream_ends_a_minute_after_its_last_frame():
+    """Catches: a moved or missing end rule (live forever, or ended at the last frame), and
+    ``>`` turned into ``>=`` at the 60 s edge."""
+    clock = {"t": NET + timedelta(seconds=55 + 60)}  # the last frame is at 55 s
+    frames = [stub_frame(NET + timedelta(seconds=s)) for s in range(0, 60, 5)]
+    stream = FileFrameSource(frames, lambda: clock["t"], simulate_live=True).open(
+        StreamRef("youtube", "u")
+    )
+    assert stream.live_check().live is True  # exactly 60 s after: still live
+    clock["t"] = NET + timedelta(seconds=55 + 61)
+    check = stream.live_check()
+    assert (check.live, check.status, check.reason) == (False, "ended", "out of frames")
 
 
 # --- yt-dlp ---------------------------------------------------------------
@@ -260,7 +276,7 @@ def test_ytdlp_never_uses_a_cookie_proxy_login_header_or_user_agent_option():
 
     stream = stream_for(runner, popen)
     stream.live_check()
-    stream._start_video()
+    stream.open_feed(1.0)
     stream._start_audio()
     banned = ("cookie", "proxy", "user", "pass", "login", "header", "agent", "referer", "netrc")
     every_arg = [a for call in [*(c[0] for c in runner.calls), *popen_args] for a in call]
@@ -302,35 +318,6 @@ class FakeProc:
 
     def wait(self, timeout=None):
         return 0 if self._exit is None else self._exit
-
-
-def test_frames_come_from_the_rolling_buffer_the_ffmpeg_pipe_fills():
-    jpegs = [stub_jpeg(str(i)) for i in range(4)]
-    proc = FakeProc(b"".join(jpegs))
-    started = []
-
-    def popen(args, **kw):
-        started.append(list(args))
-        return proc
-
-    stream = stream_for(Runner(info()), popen)
-    stream.live_check()
-    frames = stream.frames(3, 0.0)
-    assert len(started) == 1 and started[0][0] == "ffmpeg"
-    assert [f.jpeg for f in frames] == jpegs[1:]
-    assert stream.frames(1, 5.0)[0].jpeg == jpegs[3]
-    assert len(started) == 1  # one process, reused
-    stream.close()
-    assert proc.terminated
-
-
-def test_a_refusal_from_ffmpeg_is_stream_refused():
-    proc = FakeProc(b"", exit_code=1, stderr=b"Server returned 403 Forbidden (access denied)")
-
-    stream = stream_for(Runner(info()), lambda args, **kw: proc)
-    stream.live_check()
-    with pytest.raises(StreamRefused):
-        stream.frames(1, 5.0)
 
 
 def test_audio_is_the_tail_of_the_pcm_buffer_as_wav():
@@ -412,7 +399,7 @@ def test_a_child_that_floods_stderr_is_not_blocked_by_it():
         stream.close()
 
 
-def test_only_a_bounded_tail_of_stderr_is_kept_and_it_still_classifies_a_refusal():
+def test_only_a_bounded_tail_of_stderr_is_kept_and_the_end_of_it_survives():
     script = (
         "import sys; sys.stderr.write('x'*(1<<20) + 'Server returned 403 Forbidden'); "
         "sys.stderr.flush(); sys.exit(1)"
@@ -420,8 +407,10 @@ def test_only_a_bounded_tail_of_stderr_is_kept_and_it_still_classifies_a_refusal
     stream = stream_for(Runner(info()), _child(script))
     stream.live_check()
     try:
-        with pytest.raises(StreamRefused):
-            stream.frames(1, 5.0)
+        stream.open_feed(1.0)
+        assert _wait_for(
+            lambda: "403 Forbidden" in "".join(t.text() for t in stream._stderr.values())
+        )
         tails = [t.text() for t in stream._stderr.values()]
         assert all(len(t) <= STDERR_TAIL_BYTES for t in tails) and "403 Forbidden" in tails[0]
     finally:

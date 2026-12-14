@@ -125,17 +125,6 @@ def test_the_app_is_still_named_launch_liftoff():
     assert apps.get_app_config(HOST_APP).label == "launch_liftoff"
 
 
-# The private names that ``engine/persist.py`` borrowed, before they were public. Tests of this
-# repo import three of them; they stay importable from their old place for now.
-def test_the_old_private_names_that_tests_import_still_resolve_to_the_public_ones():
-    from launch_liftoff import attempts, notify, services
-
-    assert services._take_lease is attempts.take_lease
-    assert services._notify_event is notify.notify_event
-    assert notify._notify_event is notify.notify_event
-    assert services.LEASED is attempts.LEASED
-
-
 NO_ADMIN_SETTINGS = """
 SECRET_KEY = "x"
 USE_TZ = True

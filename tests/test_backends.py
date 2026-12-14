@@ -19,7 +19,7 @@ from launch_liftoff.backends.claude_cli import (
     ClaudeCliVision,
     read_rule,
 )
-from launch_liftoff.errors import StreamEnded, VisionError
+from launch_liftoff.errors import VisionError
 from launch_liftoff.testing import (
     FakeFrameSource,
     FakeStream,
@@ -28,7 +28,6 @@ from launch_liftoff.testing import (
     RecordedVision,
     image_digest,
     scrub_reply,
-    stub_frames,
     stub_jpeg,
     tiles_reply,
 )
@@ -169,12 +168,9 @@ def test_reply_helpers_round_trip_through_parse():
     assert parse_speech_call(scrub_reply(True, "scrub")).called_off
 
 
-def test_fake_stream_scripts_frames_checks_and_audio():
-    first = stub_frames(NET, ["pad"] * 2)
-    second = stub_frames(NET, ["rising"] * 2)
+def test_fake_stream_scripts_checks_and_audio():
     clip = AudioClip(data=b"x", started_at=NET, duration_s=1.0)
     stream = FakeStream(
-        frames_script=[first, second],
         live_checks=[LiveCheck(live=True), LiveCheck(live=False, status="stalled")],
         audio_script=[clip],
     )
@@ -182,11 +178,6 @@ def test_fake_stream_scripts_frames_checks_and_audio():
     assert stream.live_check().live
     assert stream.live_check().status == "stalled"
     assert stream.live_check().status == "stalled"  # the last repeats
-    assert stream.frames(2, 5.0) == first
-    assert stream.frames(2, 5.0) == second
-    assert stream.frames_calls == [(2, 5.0), (2, 5.0)]
-    with pytest.raises(StreamEnded):
-        stream.frames(2, 5.0)
     assert stream.audio(30) is clip
     assert stream.audio(30) is None
     stream.close()

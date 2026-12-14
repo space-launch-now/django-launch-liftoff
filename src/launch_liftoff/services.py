@@ -32,31 +32,25 @@ from urllib.parse import urlparse
 
 from launch_liftoff import conf
 from launch_liftoff.attempts import (
-    LEASED,
     globally_enabled,
     latest_rows,
     may_start_attempt,
-    take_lease,
 )
-from launch_liftoff.engine.hook import MODES, run_engine
+from launch_liftoff.engine.hook import run_engine
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.statuses import is_go_for_launch
 from launch_liftoff.models import LiftoffDetection, LiftoffSwitch
 from launch_liftoff.notify import (
-    NO_RESULT_REASONS,  # noqa: F401  re-exported
     finish_and_notify,
     is_replay,
     lag_note,
-    notify_event,
     retry_event_notification,
     retry_notification,
 )
-from launch_liftoff.store import EVIDENCE_KEEP  # noqa: F401  re-exported
 from launch_liftoff.switches import disable_launch, enable_launch, purge_evidence
 from launch_liftoff.types import Deps, LaunchSpec, StreamRef, VisionReply, WatchResult
 
 __all__ = [
-    "LEASED",
     "disable_launch",
     "due_watches",
     "enable_launch",
@@ -69,11 +63,6 @@ __all__ = [
     "streams_from_vid_urls",
     "watch_launch",
 ]
-
-# The names these had before they became public in ``attempts.py`` and ``notify.py``; the host
-# contract test (``tests/test_host_contract.py``) pins them.
-_take_lease = take_lease
-_notify_event = notify_event
 
 NO_STATUS_LOG_EVERY = timedelta(hours=1)
 
@@ -208,7 +197,7 @@ def due_watches(
             if row.state == LiftoffDetection.State.WATCHING:
                 if row.lease_until is not None and row.lease_until > now:
                     continue
-            elif not may_start_attempt(spec, row, MODES):
+            elif not may_start_attempt(spec, row):
                 continue
         due.append(spec)
     return due

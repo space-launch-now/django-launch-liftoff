@@ -6,7 +6,6 @@ import pytest
 from launch_liftoff import errors, types
 from launch_liftoff.types import (
     ClockReading,
-    Decision,
     Frame,
     LiveCheck,
     Notification,
@@ -97,13 +96,6 @@ def test_speech_call_defaults():
 def test_progress_from_empty_and_unknown_keys():
     assert Progress.from_dict(None) == Progress()
     assert Progress.from_dict({"mode": "close", "future_key": 1}).mode == "close"
-
-
-def test_decision_defaults_do_not_end_the_watch():
-    decision = Decision(progress=Progress())
-    assert decision.done is False
-    assert decision.outcome is None
-    assert decision.hold_opened is None
 
 
 def test_frames_and_notification_are_plain_data():
