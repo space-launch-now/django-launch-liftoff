@@ -29,7 +29,7 @@ from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.engine.table import TreeRegistry
 from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, latest_net, now_of
-from launch_liftoff.engine.witnesses.wires import LIGHT_NAME, MOTION_NAME
+from launch_liftoff.engine.witnesses.wires import LIGHT_NAME, MOTION_NAME, blind_kind
 
 __all__ = [
     "BASELINE_KIND",
@@ -175,6 +175,24 @@ def _wire_on(window: tuple[Event, ...], name: str) -> bool:
     return newest is not None and newest.value.get(WIRE_ON_KEY) is True
 
 
+def _newest_seq(window: tuple[Event, ...], witness: str, kind: str) -> int | None:
+    """The ``seq`` of the newest event of ``witness`` with ``kind`` in the window, or None."""
+    return max(
+        (e.seq for e in window if e.pulse.witness == witness and e.pulse.kind == kind),
+        default=None,
+    )
+
+
+def _wire_blind(window: tuple[Event, ...], name: str) -> bool:
+    """True when wire ``name`` is blind: its newest blind pulse came after its newest state pulse,
+    or it has a blind pulse and no state pulse in the window."""
+    blind = _newest_seq(window, name, blind_kind(name))
+    if blind is None:
+        return False
+    state = _newest_seq(window, name, name)
+    return state is None or blind > state
+
+
 def _no_wire_deadline_passed(
     window: tuple[Event, ...],
     net: datetime | None,
@@ -184,10 +202,15 @@ def _no_wire_deadline_passed(
 ) -> bool:
     """D17, P17, P16: ``climb_after_s`` after the NET (or after the entry, when the mode opened
     later than that) and no wire on. The wires are read from the window each time (the tree has no
-    state): a wire that is on keeps the mode open, and the first run after it goes off closes it."""
+    state): a wire that is on keeps the mode open, and the first run after it goes off closes it.
+    A blind wire is unknown, not off: while any wire is blind the deadline does not run."""
     if net is None or now is None:
         return False
     deadline = net + timedelta(seconds=params.climb_after_s)
     if mode.entered_at is not None and mode.entered_at > deadline:
         deadline = mode.entered_at + timedelta(seconds=params.climb_after_s)
-    return now >= deadline and not any(_wire_on(window, name) for name in WIRE_NAMES)
+    return (
+        now >= deadline
+        and not any(_wire_on(window, name) for name in WIRE_NAMES)
+        and not any(_wire_blind(window, name) for name in WIRE_NAMES)
+    )

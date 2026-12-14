@@ -400,6 +400,80 @@ def test_one_wire_on_at_the_deadline_keeps_countdown_open_until_it_goes_off(name
     assert decider.mode == PRE_LAUNCH
 
 
+def blind(name, sec, state="stalled"):
+    """A ``<wire>.blind`` pulse: the wire feed is stalled or ended (Tasks#1960)."""
+    return pulse(name, f"{name}.blind", {"state": state, "since": None}, at(sec))
+
+
+@pytest.mark.parametrize("state", ["stalled", "ended"])
+def test_blind_wires_are_not_off_the_deadline_does_not_close_countdown(state):
+    # Mutation: drop the ``_wire_blind`` term of ``_no_wire_deadline_passed``: this exits.
+    decider = make_decider()
+    out = feed_all(
+        decider,
+        [baseline(), blind("light", 118, state), blind("motion", 119, state), tick(120)],
+    )
+    assert out == []
+    # The witness repeats the blind pulse each second, so the window always holds one.
+    each_second = [p for sec in range(120, 301) for p in (blind("light", sec, state), tick(sec))]
+    feed_all(decider, each_second, first_seq=20)
+    assert decider.mode == COUNTDOWN
+
+
+def test_a_blind_wire_after_an_off_pulse_is_unknown_not_off():
+    # The newest word of the wire is "blind", not the "off" before it. Mutation: read the blind
+    # pulse as older than the state pulse (compare ``blind < state``): this exits.
+    decider = make_decider()
+    feed_all(
+        decider,
+        [baseline(), wire("light", 110, False), wire("motion", 110, False), blind("light", 115)]
+        + [blind("motion", 115), tick(120)],
+    )
+    assert decider.mode == COUNTDOWN
+
+
+def test_one_blind_wire_holds_countdown_open_even_when_the_other_is_off():
+    decider = make_decider()
+    feed_all(decider, [baseline(), wire("light", 118, False), blind("motion", 119), tick(120)])
+    assert decider.mode == COUNTDOWN
+
+
+def test_the_deadline_runs_again_when_a_state_pulse_follows_the_blind_one():
+    # Mutation: a blind pulse that never clears (ignore ``seq`` and keep it forever): no exit.
+    decider = make_decider()
+    feed_all(decider, [baseline(), blind("light", 119), blind("motion", 119), tick(120)])
+    assert decider.mode == COUNTDOWN
+    out = feed_all(
+        decider,
+        [wire("light", 121, False), wire("motion", 121, False), tick(122)],
+        first_seq=10,
+    )
+    assert out == [EnterMode(PRE_LAUNCH)]
+
+
+def test_a_blind_wire_changes_no_liftoff_call_and_no_net_exit():
+    decider = make_decider()
+    feed_all(decider, [baseline(), blind("light", 9), look(10, True), look(11, True)])
+    assert [c.at for c in liftoff_calls(decider)] == [at(11)]
+    moved = make_decider()
+    out = feed_all(moved, [baseline(), blind("light", 5), tick(10), net_move(11, 600), tick(12)])
+    assert out == [EnterMode(PRE_LAUNCH)]  # a NET move still exits, wires blind or not
+
+
+def test_a_blind_wire_takes_no_part_in_the_prelaunch_time_rule():
+    # PRE_LAUNCH reads no wire: with or without a blind pulse, the same tick opens COUNTDOWN.
+    def opens(extra):
+        trees = TreeRegistry()
+        prelaunch.register(trees)
+        trees.register(TREE_NAME, lambda window, mode, params: [])
+        trees.register("hold", lambda window, mode, params: [])
+        table = ModeTable(DEFAULT_ROWS, trees, start=PRE_LAUNCH)
+        decider = Decider(table, trees, EngineParams(), keep_latest=KEEP_LATEST_KINDS)
+        return feed_all(decider, [baseline(), *extra, tick(-20)])
+
+    assert opens([blind("light", -25)]) == opens([]) == [EnterMode(COUNTDOWN)]
+
+
 def test_the_newest_pulse_of_a_wire_counts_not_an_older_one():
     decider = make_decider()
     feed_all(decider, [baseline(), wire("light", 110, True), wire("light", 119, False), tick(120)])

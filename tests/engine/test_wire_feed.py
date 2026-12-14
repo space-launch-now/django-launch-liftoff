@@ -11,12 +11,12 @@ from datetime import timedelta
 
 import pytest
 
-from launch_liftoff.engine.feeds import FrameFeed
+from launch_liftoff.engine.feeds import STALLED, FeedHealth, FrameFeed
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.runner import WIRE_FEED_FPS, WitnessContext, default_witnesses
 from launch_liftoff.engine.spend import SpendMeter
 from launch_liftoff.engine.witnesses import wires
-from launch_liftoff.engine.witnesses.wires import LightWitness
+from launch_liftoff.engine.witnesses.wires import LightWitness, MotionWitness
 from launch_liftoff.errors import NotLive, StreamError, StreamRefused
 from launch_liftoff.sources.file import FileFrameSource
 from launch_liftoff.testing import stub_frame
@@ -27,6 +27,7 @@ from tests.engine.test_wires import (
     Scripted,
     jpeg,
     needs_wires,
+    push,
     scene,
     with_patch,
 )
@@ -169,7 +170,10 @@ def test_a_wire_feed_that_ends_early_logs_once_and_the_wires_send_nothing(caplog
     out, ticks = [], Ticks(stop_at=4)
     with caplog.at_level(logging.WARNING):
         LightWitness(feed, now=lambda: at(0)).run(out.append, ticks)
-    assert out == [] and ticks.polls == 4
+    # No state pulse (no frame came); one blind pulse (the fake clock never moves, so the pace of
+    # one a second lets only the first through). Tasks#1960: a dead feed is told, not silent.
+    assert [(p.kind, p.value["state"]) for p in out] == [("light.blind", "ended")]
+    assert ticks.polls == 4
     assert len([r for r in caplog.records if "wire feed" in r.getMessage()]) == 1
 
 
@@ -347,3 +351,73 @@ def test_ten_fires_in_a_row_give_one_extra_pulse_not_ten():
     assert [(t, on) for t, on in got if t >= at(11 * STEP)] == [
         (at(i * STEP), i < 36) for i in (11, 16, 21, 26, 31, 36)
     ]  # the hold renews at each fire: on until 3.0 s after the last one (4.0 s)
+
+
+# --- a blind wire (Tasks#1960) -----------------------------------------------------------------
+
+
+class Moving:
+    """A clock that a test moves by hand."""
+
+    def __init__(self):
+        self.now = at(0)
+
+    def __call__(self):
+        return self.now
+
+
+def stalled(feed, since=0):
+    feed.set_health(FeedHealth(STALLED, at(since), "no frame"))
+
+
+def test_a_stalled_feed_gives_a_blind_pulse_with_the_time_of_the_last_frame():
+    # Mutation: ``_feed_state`` returns None for a stalled feed: no blind pulse.
+    clock, feed = Moving(), FrameFeed()
+    witness = LightWitness(feed, Scripted([]), now=clock)
+    push(feed, 0)
+    push(feed, 3)
+    assert witness.blind_pulse() is None  # a feed that is fine gives none
+    witness.pulses()
+    stalled(feed)
+    clock.now = at(40)
+    blind = witness.blind_pulse()
+    assert (blind.witness, blind.kind) == ("light", "light.blind")
+    assert blind.value == {"state": "stalled", "since": at(3 * STEP).isoformat()}
+    assert blind.frame_at == at(40)  # the wall time, like a tick: it stays in the window
+
+
+def test_a_blind_pulse_comes_once_a_second_and_stops_when_the_feed_is_fine_again():
+    # Mutation: no pace check (every poll pulses): the second call below gives a pulse.
+    clock, feed = Moving(), FrameFeed()
+    witness = LightWitness(feed, Scripted([]), now=clock)
+    stalled(feed)
+    assert witness.blind_pulse() is not None
+    clock.now = at(0.5)
+    assert witness.blind_pulse() is None
+    clock.now = at(1.0)
+    assert witness.blind_pulse() is not None
+    feed.set_health(FeedHealth())  # the reader has frames again
+    clock.now = at(5)
+    assert witness.blind_pulse() is None
+
+
+def test_a_wire_that_saw_no_frame_says_since_null():
+    feed = FrameFeed()
+    stalled(feed)
+    blind = MotionWitness(feed, Scripted([]), now=lambda: at(0)).blind_pulse()
+    assert blind.kind == "motion.blind" and blind.value["since"] is None
+
+
+def test_a_feed_with_no_health_and_no_end_is_never_blind():
+    # A replay feed has neither ``health`` nor ``ended``: the wires of a replay never go blind.
+    class Bare:
+        def latest(self, count, step_s, *, slack_s=0.0):
+            return []
+
+        def newest_age_s(self):
+            return None
+
+        def subscribe(self, callback):
+            return lambda: None
+
+    assert LightWitness(Bare(), Scripted([]), now=lambda: at(0)).blind_pulse() is None
