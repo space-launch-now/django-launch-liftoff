@@ -3,35 +3,36 @@ import json
 import pytest
 
 from launch_liftoff.errors import VisionError
-from launch_liftoff.parse import (
-    extract_json,
-    parse_clock,
-    parse_frame,
-    parse_speech_call,
-    parse_tiles,
-)
+from launch_liftoff.parse import extract_json, parse_frame, parse_speech_call
 
 from .helpers import at
-
-TIMES = [at(0), at(5), at(10)]
 
 
 def reply(*entries):
     return json.dumps({"tiles": list(entries)})
 
 
-def test_parse_tiles_maps_by_tile_number():
-    text = reply(
-        {"tile": 2, "state": "rising", "clock": "T+00:00:03", "overlay_text": ["LIFTOFF"]},
-        {"tile": 1, "state": "ignition", "clock": "T-00:00:01", "scrub_card": False},
+def frame(*entries):
+    return parse_frame(reply(*entries), at(0))
+
+
+def test_parse_frame_reads_every_field_of_the_entry_for_tile_1():
+    tile = frame(
+        {"tile": 2, "state": "flying"},
+        {
+            "tile": 1,
+            "state": "rising",
+            "clock": "T+00:00:03",
+            "overlay_text": ["LIFTOFF"],
+            "hold_card": True,
+        },
     )
-    tiles = parse_tiles(text, TIMES)
-    assert [t.state for t in tiles] == ["ignition", "rising"]
-    assert tiles[0].taken_at == at(0)
-    assert tiles[1].clock.seconds == 3
-    assert tiles[1].clock.is_plus
-    assert tiles[0].clock.is_minus
-    assert tiles[1].overlay_text == ("LIFTOFF",)
+    assert tile.state == "rising"
+    assert tile.taken_at == at(0)
+    assert tile.clock.seconds == 3
+    assert tile.clock.is_plus
+    assert tile.overlay_text == ("LIFTOFF",)
+    assert tile.hold_card is True
 
 
 def test_parse_tolerates_fences_and_prose():
@@ -41,30 +42,27 @@ def test_parse_tolerates_fences_and_prose():
         f"Here you go:\n```\n{body}\n```\nDone.",
         f"Sure. {body}",
     ):
-        assert parse_tiles(text, TIMES)[0].state == "pad"
+        assert parse_frame(text, at(0)).state == "pad"
 
 
-def test_parse_accepts_a_bare_list_and_positions():
+def test_parse_accepts_a_bare_list_and_takes_the_first_by_position():
     text = json.dumps([{"state": "pad"}, {"state": "none"}])
-    assert [t.state for t in parse_tiles(text, TIMES)] == ["pad", "none"]
+    assert parse_frame(text, at(0)).state == "pad"
 
 
 def test_unknown_state_means_ignition():
-    assert parse_tiles(reply({"tile": 1, "state": "exploding"}), TIMES)[0].state == "ignition"
-    assert parse_tiles(reply({"tile": 1}), TIMES)[0].state == "ignition"
+    assert frame({"tile": 1, "state": "exploding"}).state == "ignition"
+    assert frame({"tile": 1}).state == "ignition"
 
 
-def test_tiles_outside_the_sheet_are_dropped():
-    tiles = parse_tiles(reply({"tile": 1, "state": "pad"}, {"tile": 9, "state": "pad"}), TIMES)
-    assert len(tiles) == 1
+def test_an_entry_for_another_tile_is_no_reading():
+    with pytest.raises(VisionError, match="no usable tile"):
+        frame({"tile": 9, "state": "pad"})
 
 
 def test_scrub_card_must_be_true():
-    assert (
-        parse_tiles(reply({"tile": 1, "state": "pad", "scrub_card": "yes"}), TIMES)[0].scrub_card
-        is False
-    )
-    assert parse_tiles(reply({"tile": 1, "state": "pad", "scrub_card": True}), TIMES)[0].scrub_card
+    assert frame({"tile": 1, "state": "pad", "scrub_card": "yes"}).scrub_card is False
+    assert frame({"tile": 1, "state": "pad", "scrub_card": True}).scrub_card
 
 
 @pytest.mark.parametrize(
@@ -78,18 +76,18 @@ def test_scrub_card_must_be_true():
         (7, 7, "T+00:00:07"),
     ],
 )
-def test_parse_clock(value, seconds, text):
-    reading = parse_clock(value)
+def test_the_clock_of_a_frame_is_read(value, seconds, text):
+    reading = frame({"tile": 1, "state": "pad", "clock": value}).clock
     assert (reading.seconds, reading.text) == (seconds, text)
 
 
 @pytest.mark.parametrize("value", [None, "", "none", "12:30 PM", {}, True])
-def test_parse_clock_rejects_non_clocks(value):
-    assert parse_clock(value) is None
+def test_a_clock_that_is_no_clock_is_none(value):
+    assert frame({"tile": 1, "state": "pad", "clock": value}).clock is None
 
 
 def test_t_minus_zero_is_still_minus():
-    assert parse_clock("T-00:00:00").is_minus
+    assert frame({"tile": 1, "state": "pad", "clock": "T-00:00:00"}).clock.is_minus
 
 
 @pytest.mark.parametrize(
@@ -107,7 +105,7 @@ def test_t_minus_zero_is_still_minus():
 )
 def test_junk_raises_vision_error(junk):
     with pytest.raises(VisionError):
-        parse_tiles(junk, TIMES)
+        parse_frame(junk, at(0))
 
 
 def test_parse_frame_single():
@@ -152,11 +150,6 @@ def test_parse_speech_call_reads_all_four_answers_and_each_needs_its_quote():
 def test_parse_speech_call_takes_a_reply_with_only_some_keys():
     call = parse_speech_call('{"hold": true, "hold_quote": "we are holding"}')
     assert call.hold and not call.lifted_off and not call.called_off
-
-
-def test_hold_card_is_read_from_a_tile():
-    tiles = parse_tiles('{"tiles": [{"state": "pad", "hold_card": true}, {"state": "pad"}]}', TIMES)
-    assert [t.hold_card for t in tiles] == [True, False]
 
 
 def test_extract_json_raises_on_empty():

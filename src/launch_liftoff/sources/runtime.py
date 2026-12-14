@@ -29,7 +29,8 @@ raised). While the line is above ``target`` it is a debt that each unit pays: th
 units is ``(1 - slew) / rate`` instead of ``1 / rate``, and the line never goes below ``target``.
 So a catch-up group that shows the line 4.2 s too late is paid off over the next ``4.2 / slew``
 seconds of units, also by units that are not themselves ahead. The first catch-up group of a run
-is still stamped late by that much (up to one saw-tooth, about 5 s measured). No unit that was
+is still stamped late by that much: about 5 s measured, and in principle up to
+``max_lag_s`` (15 s), beyond which a new run starts. No unit that was
 handed out changes, and the times still rise. A new run restarts the minimum. Audio passes
 ``slew=0``: its frozen line never moves (Tasks#1949 owns the audio side). There is no upward
 slew: a stream that truly runs slow lets the lag grow, and when it has stayed over ``max_lag_s``

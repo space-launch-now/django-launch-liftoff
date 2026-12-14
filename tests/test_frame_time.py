@@ -332,7 +332,7 @@ TOOTH = 75  # segments in one saw-tooth: the lag rises 0.8 s a minute for 6 minu
 # segment), then two segments arrive together (a group of 50 frames at 5 fps) and it drops 4.9 s
 
 
-def sawtooth_groups(segments: int, first: int = 0) -> list[tuple[float, int]]:
+def sawtooth_groups(segments: int, first: int = 0, nudge: float = 0.0) -> list[tuple[float, int]]:
     """``(wall second, segments)`` for ``segments`` segments of the measured saw-tooth, starting
     at position ``first`` of the tooth (0 is the low point of the lag, 72 the high point)."""
     out: list[tuple[float, int]] = []
@@ -342,13 +342,15 @@ def sawtooth_groups(segments: int, first: int = 0) -> list[tuple[float, int]]:
             continue  # this segment comes together with the next one
         out.append((SEGMENT_S * s + 6.2 + (0.8 / 12) * j, 2 if j == TOOTH - 1 else 1))
         if j == TOOTH - 1:
-            out[-1] = (SEGMENT_S * s + 6.2, 2)
+            out[-1] = (SEGMENT_S * s + 6.2 + nudge, 2)
     return out
 
 
-def play(item: Live, rate: float, groups: list[tuple[float, int]]) -> None:
+def play(
+    item: Live, rate: float, groups: list[tuple[float, int]], spread: float = SPREAD_S
+) -> None:
     for at, segments in groups:
-        item.group(rate, at, round(segments * SEGMENT_S * rate))
+        item.group(rate, at, round(segments * SEGMENT_S * rate), spread)
 
 
 def late_by(item: Live, rate: float) -> list[float]:
@@ -362,6 +364,30 @@ def moved_down(stamps: list[float], rate: float, after: int) -> float:
     return sum(
         1 / rate - (b - a) for a, b in zip(stamps[after:], stamps[after + 1 :], strict=False)
     )
+
+
+def assert_not_below_target(item: Live) -> float:
+    """No stamp is below the target line: the least guess so far, as the rule counts it (the
+    arrival minus the frames counted so far over the rate), plus the frame's own place. Returns
+    the least distance to it."""
+    stamps, arrivals = item.stamps(), item.arrivals()
+    low, least = float("inf"), float("inf")
+    for n, (stamp, arrival) in enumerate(zip(stamps, arrivals, strict=True)):
+        low = min(low, arrival - (n + 1) / 5.0)
+        least = min(least, stamp - (low + n / 5.0))
+        assert stamp >= low + n / 5.0 - 2 * MICRO, n
+    return least
+
+
+@pytest.mark.parametrize("nudge", [0.0, 0.0037, 0.0071, 0.0113])
+@pytest.mark.parametrize("spread", [0.0066, 0.0071, 0.0113])
+def test_the_slew_never_pays_more_than_the_debt(live, nudge, spread):
+    """The last step of a payment is capped at what is left. Without the cap the line dips below
+    the target by the rest of a step (up to 0.01 s at 5 fps) unless the debt is a whole number of
+    steps, which ``nudge`` (the double group arrives a little later) makes unlikely."""
+    item = live(5.0)
+    play(item, 5.0, sawtooth_groups(3 * TOOTH, 72, nudge), spread)
+    assert assert_not_below_target(item) >= -2 * MICRO
 
 
 @pytest.mark.parametrize("first", [0, 72], ids=["from_the_low_point", "from_the_high_point"])
@@ -380,6 +406,7 @@ def test_a_frozen_line_that_is_ahead_pays_its_debt_at_once_and_is_never_ahead_ag
     assert min(gaps) >= (1 - ytdlp.FRAME_SLEW) / 5.0 - 2 * MICRO  # the smallest gap: 0.19 s
     assert max(gaps) <= 0.2 + 2 * MICRO  # the largest gap: 0.2 s
     assert jumps(stamps) == []  # one run
+    assert_not_below_target(item)
     tooth = TOOTH * 25
     worst = [max(ahead[k * tooth : (k + 1) * tooth]) for k in range(7)]
     total = moved_down(stamps, 5.0, 100)
@@ -818,14 +845,15 @@ def test_run_time_pays_a_debt_to_the_least_guess_in_slew_steps_and_a_new_run_res
     rule = RunTime(1.0, max_lag_s=15.0, settle_s=10.0, first_settle_s=2.0, slew=0.05)
     rule.observe(1, at(10.0))
     rule.freeze()  # the line is at 9 s
-    rule.observe(21, at(11.0))  # 20 units in a second: the least guess is -10 s, a debt of 19 s
+    rule.observe(21, at(10.97))  # 20 units in 0.97 s: the least guess is -10.03 s, debt 19.03 s
     assert rule.time_at(0) == at(9.0 - 0.05 * 20)  # one slew step for each of the 20 units
     rule.observe(22, at(12.0))  # a unit that is not ahead on its own still pays one step
     assert rule.time_at(0) == at(9.0 - 0.05 * 21)
     assert rule.moved_s == pytest.approx(1.05)
     for position in range(23, 400):  # the debt is paid in full and not more
         rule.observe(position, at(12.0 + position - 22))
-    assert rule.time_at(0) == at(-10.0) and rule.moved_s == pytest.approx(19.0)
+        assert rule.time_at(0) >= at(-10.03)  # never below the target: the cap of the last step
+    assert rule.time_at(0) == at(-10.03) and rule.moved_s == pytest.approx(19.03)
     rule.start_run(400, 401, at(500.0))
     rule.observe(402, at(501.0))  # the minimum restarted: nothing is owed in the new run
     assert rule.time_at(400) == at(499.0)

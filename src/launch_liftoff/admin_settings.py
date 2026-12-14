@@ -7,7 +7,7 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 
 from launch_liftoff import conf
-from launch_liftoff.conf import DEFAULTS, ENGINE_NAMES, NOTIFY_MODES
+from launch_liftoff.conf import DEFAULTS, NOTIFY_MODES
 from launch_liftoff.settings_fields import (
     _count,
     _duration,
@@ -100,11 +100,14 @@ class LiftoffAdminSettings(SingletonModel):
         ),
     )
 
-    # The engine switch and the engine numbers (build plan section 3.5). Nothing reads them yet.
+    # The engine column and the engine numbers (build plan section 3.5). The rules engine was
+    # removed, but its choice stays in the column: a change to ``choices`` is a migration, and the
+    # column is dropped with the other unused ones (Tasks#1942). ``conf.engine_name`` runs
+    # ``modes`` for a row that still says ``rules``.
     engine = models.CharField(
         max_length=8,
         default=DEFAULTS["ENGINE"],
-        choices=[(name, name.capitalize()) for name in ENGINE_NAMES],
+        choices=[("rules", "Rules"), ("modes", "Modes")],
         help_text=_help("ENGINE", "mode", "Which engine decides a watch: rules or modes."),
     )
     countdown_opens_s = _seconds(

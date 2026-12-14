@@ -181,7 +181,7 @@ def _finish_decision(
 def _finish_with(
     row: LiftoffDetection, ctx: StepContext, outcome: str, progress: Progress, note: str
 ) -> StepResult:
-    """End on an outcome that the rules did not give (budget, timeout, stream failures...)."""
+    """End on an outcome that no decision gave (budget, timeout, stream failures...)."""
     ctx.svc["detail"] = ctx.svc.get("detail") or note
     progress.extra["svc"] = ctx.svc
     stream = ctx.svc.get("stream")

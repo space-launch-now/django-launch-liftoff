@@ -217,7 +217,6 @@ def test_prelaunch_then_countdown_then_two_yes_looks_gives_one_liftoff_notice(li
         clock=harness.clock,
         sleep=harness.sleep,
         stop=harness.stop,
-        engine="modes",
     )
 
     row = harness.row()

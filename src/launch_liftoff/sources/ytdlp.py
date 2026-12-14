@@ -16,10 +16,10 @@ into a rolling buffer. Audio comes from a second ``ffmpeg`` that writes 16 kHz m
 rolling buffer. ``frames`` and ``audio`` read the buffers and wait for nothing but the first
 frame.
 
-The new engine uses ``open_feed(fps)``: its own ``ffmpeg`` at ``fps`` frames a second, a
-``FrameFeed`` that it fills. ``frames`` keeps its 5 s reader for the old engine, and stamps each
-frame with the time it leaves the pipe. A frame of a feed gets its picture time, counted in
-frames from a run time by the rule that the audio uses (``RunTime``).
+The modes engine uses ``open_feed(fps)``: its own ``ffmpeg`` at ``fps`` frames a second, a
+``FrameFeed`` that it fills. ``frames`` keeps the 5 s reader that the removed rules engine used,
+and stamps each frame with the time it leaves the pipe. A frame of a feed gets its picture time,
+counted in frames from a run time by the rule that the audio uses (``RunTime``).
 """
 
 from __future__ import annotations
@@ -327,8 +327,9 @@ class _FrameStamper:
     least guess seen in the run (the run froze late in the saw-tooth of the lag, and a catch-up
     group showed it) is a debt that every frame pays: each frame is ``(1 - FRAME_SLEW) / fps``
     after the one before until the line is at the least guess. The first catch-up group of a run
-    is still stamped up to one saw-tooth late (about 5 s measured); the debt of 4.2 s is paid in
-    84 s of frames, and later teeth start right.
+    is still stamped late by the size of that drop: about 5 s measured, and in principle up to the
+    new-run limit (``RUN_MAX_LAG_S``, 15 s), beyond which a new run starts. The debt of 4.2 s is
+    paid in 84 s of frames, and later teeth start right.
 
     The times of a feed rise by at least one microsecond from frame to frame, also when the
     clock goes back. One reader thread calls it: it takes no lock.

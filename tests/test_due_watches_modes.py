@@ -11,7 +11,7 @@ import pytest
 from launch_liftoff import services
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.models import LiftoffDetection
-from launch_liftoff.services import due_watches
+from launch_liftoff.services import disable_launch, due_watches
 from launch_liftoff.types import StreamRef
 from tests.scenario import NET, Rig, timeline
 
@@ -69,52 +69,39 @@ def clean_log_memory():
 )
 def test_the_start_rule_over_status_and_net_distance(liftoff_settings, status, seconds_before, due):
     s = spec(status=status)
-    assert due_watches([s], before_net(seconds_before), engine="modes") == ([s] if due else [])
+    assert due_watches([s], before_net(seconds_before)) == ([s] if due else [])
 
 
 def test_the_limit_after_the_window_stays(liftoff_settings):
     s = spec(status=GO)
-    assert due_watches([s], s.window_end + timedelta(minutes=30), engine="modes") == [s]
-    assert due_watches([s], s.window_end + timedelta(minutes=31), engine="modes") == []
+    assert due_watches([s], s.window_end + timedelta(minutes=30)) == [s]
+    assert due_watches([s], s.window_end + timedelta(minutes=31)) == []
 
 
 def test_the_lead_comes_from_the_engine_params(liftoff_settings):
     s = spec(status=GO)
     params = EngineParams(watch_start_before_s=120.0)
-    assert due_watches([s], before_net(119), engine="modes", params=params) == [s]
-    assert due_watches([s], before_net(121), engine="modes", params=params) == []
+    assert due_watches([s], before_net(119), params=params) == [s]
+    assert due_watches([s], before_net(121), params=params) == []
 
 
-def test_the_old_engine_ignores_the_status_and_keeps_the_30_minute_lead(liftoff_settings):
-    for engine in (None, "rules"):
-        for status in (None, "Hold", "TBD", GO):
-            s = spec(status=status)
-            assert due_watches([s], before_net(1800), engine=engine) == [s]
-            assert due_watches([s], before_net(1801), engine=engine) == []
-
-
-def test_an_unknown_engine_name_is_refused(liftoff_settings):
-    with pytest.raises(ValueError):
-        due_watches([spec(status=GO)], NET, engine="nope")
+def test_an_engine_argument_is_gone(liftoff_settings):
+    with pytest.raises(TypeError):
+        due_watches([spec(status=GO)], NET, engine="modes")
 
 
 def test_a_net_moved_row_allows_a_new_watch_for_a_net_3_minutes_later(liftoff_settings):
     row(outcome="net_moved", ended_at=NET - timedelta(minutes=1))
     moved = spec(status=GO, net=NET + timedelta(minutes=3))
     now = moved.net - timedelta(minutes=2)
-    assert due_watches([moved], now, engine="modes") == [moved]
-    # the same row holds the old engine back: the 15-minute gap applies
-    assert due_watches([moved], now) == []
+    assert due_watches([moved], now) == [moved]
 
 
 def test_a_net_moved_row_still_needs_go_and_the_5_minute_lead(liftoff_settings):
     row(outcome="net_moved", ended_at=NET - timedelta(minutes=1))
     later = NET + timedelta(minutes=3)
-    assert due_watches([spec(status="Hold", net=later)], later, engine="modes") == []
-    assert (
-        due_watches([spec(status=GO, net=later)], later - timedelta(minutes=6), engine="modes")
-        == []
-    )
+    assert due_watches([spec(status="Hold", net=later)], later) == []
+    assert due_watches([spec(status=GO, net=later)], later - timedelta(minutes=6)) == []
 
 
 @pytest.mark.parametrize(
@@ -134,48 +121,95 @@ def test_other_outcomes_keep_the_15_minute_gap(liftoff_settings, outcome):
     s = spec(status=GO)
     row(outcome=outcome, ended_at=NET - timedelta(minutes=14))
     now = before_net(60)
-    assert due_watches([s], now, engine="modes") == []
+    assert due_watches([s], now) == []
     LiftoffDetection.objects.update(ended_at=NET - timedelta(minutes=15))
-    assert due_watches([s], now, engine="modes") == [s]
+    assert due_watches([s], now) == [s]
 
 
 def test_liftoff_and_a_live_lease_still_block(liftoff_settings):
     s = spec(status=GO)
     row(outcome="liftoff")
-    assert due_watches([s], before_net(60), engine="modes") == []
+    assert due_watches([s], before_net(60)) == []
     LiftoffDetection.objects.all().delete()
     now = before_net(60)
     row(state="watching", ended_at=None, lease_until=now + timedelta(minutes=2))
-    assert due_watches([s], now, engine="modes") == []
+    assert due_watches([s], now) == []
 
 
 def test_a_row_that_ended_disabled_or_host_closed_allows_a_new_watch(liftoff_settings):
     s = spec(status=GO)
     row(outcome="disabled", ended_at=NET - timedelta(minutes=1))
-    assert due_watches([s], before_net(60), engine="modes") == [s]
+    assert due_watches([s], before_net(60)) == [s]
 
 
 def test_a_spec_with_no_status_is_logged_once_an_hour(liftoff_settings, caplog):
     s = spec(status=None, window_end=NET + timedelta(hours=3))
     now = before_net(600)
     with caplog.at_level(logging.WARNING, logger="launch_liftoff.services"):
-        due_watches([s], now, engine="modes")
-        due_watches([s], now + timedelta(minutes=1), engine="modes")
-        due_watches([s], now + timedelta(minutes=59), engine="modes")
+        due_watches([s], now)
+        due_watches([s], now + timedelta(minutes=1))
+        due_watches([s], now + timedelta(minutes=59))
         assert len(caplog.records) == 1
         assert "launch-1" in caplog.records[0].getMessage()
-        due_watches([s], now + timedelta(minutes=61), engine="modes")
+        due_watches([s], now + timedelta(minutes=61))
         assert len(caplog.records) == 2
 
 
-def test_no_log_for_a_status_or_for_the_old_engine(liftoff_settings, caplog):
+def test_no_log_for_a_status_or_for_a_spec_that_is_not_open(liftoff_settings, caplog):
     with caplog.at_level(logging.DEBUG, logger="launch_liftoff.services"):
-        due_watches([spec(status=GO)], before_net(60), engine="modes")
-        due_watches([spec(status=None)], before_net(60))
-        due_watches([spec(status=None, open=False)], before_net(60), engine="modes")
+        due_watches([spec(status=GO)], before_net(60))
+        due_watches([spec(status=None, open=False)], before_net(60))
     assert caplog.records == []
 
 
 def test_due_watches_writes_no_row(liftoff_settings):
-    due_watches([spec(status=GO)], before_net(60), engine="modes")
+    due_watches([spec(status=GO)], before_net(60))
     assert LiftoffDetection.objects.count() == 0
+
+
+# --- The rules of ``due_watches`` that do not depend on the status (moved from the first engine) --
+
+
+def test_not_due_when_the_module_is_off(liftoff_settings):
+    liftoff_settings(ENABLED=False)
+    assert due_watches([spec(status=GO)], before_net(60)) == []
+
+
+@pytest.mark.parametrize(
+    "over",
+    [{"open": False}, {"enabled": False}, {"streams": ()}, {"streams": (StreamRef("x", "u"),)}],
+)
+def test_not_due_for_a_closed_disabled_or_streamless_spec(liftoff_settings, over):
+    if over.get("streams") and over["streams"][0].kind == "x":
+        liftoff_settings(SITES=["youtube"])  # a site not in SITES is never read
+    assert due_watches([spec(status=GO, **over)], before_net(60)) == []
+
+
+def test_not_due_for_a_launch_switched_off(liftoff_settings):
+    disable_launch("launch-1", "no", "me")
+    assert due_watches([spec(status=GO)], before_net(60)) == []
+
+
+def test_an_old_lease_does_not_block(liftoff_settings):
+    s = spec(status=GO)
+    now = before_net(60)
+    row(state="watching", ended_at=None, lease_until=now + timedelta(minutes=2))
+    assert due_watches([s], now) == []
+    assert due_watches([s], now + timedelta(minutes=3)) == [s]  # the watch resumes
+
+
+def test_a_liftoff_row_blocks_every_later_attempt(liftoff_settings):
+    row(outcome="liftoff")
+    row(attempt=2, outcome="scrub", ended_at=NET - timedelta(days=2))
+    assert due_watches([spec(status=GO)], before_net(60)) == []
+
+
+def test_a_launch_that_is_due_stays_due_for_a_scrubbed_day_later_attempt(liftoff_settings):
+    row(outcome="window_closed", started_at=NET, ended_at=NET + timedelta(hours=1))
+    later = spec(
+        status=GO,
+        net=NET + timedelta(days=1),
+        window_start=NET + timedelta(days=1),
+        window_end=NET + timedelta(days=1, hours=1),
+    )
+    assert due_watches([later], later.net - timedelta(minutes=4)) == [later]
