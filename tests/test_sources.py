@@ -121,23 +121,11 @@ def test_a_directory_of_jpegs_is_read_in_time_order(tmp_path):
     assert [f.taken_at for f in frames] == [NET + timedelta(seconds=s) for s in (0, 5, 10)]
 
 
-def test_the_file_source_never_reveals_a_frame_after_now():
-    clock = {"t": NET + timedelta(seconds=12)}
+def test_the_file_stream_has_no_audio():
     frames = [stub_frame(NET + timedelta(seconds=s)) for s in range(0, 60, 5)]
-    source = FileFrameSource(frames, lambda: clock["t"], simulate_live=True)
-    stream = source.open(StreamRef("youtube", "u"))
-    shown = stream.frames(9, 5.0)
-    assert [f.taken_at for f in shown] == [NET + timedelta(seconds=s) for s in (0, 5, 10)]
-    clock["t"] = NET + timedelta(seconds=31)
-    shown = stream.frames(3, 5.0)
-    assert shown[-1].taken_at == NET + timedelta(seconds=30)
-    assert all(f.taken_at <= clock["t"] for f in shown)
-    clock["t"] = NET - timedelta(seconds=1)
-    with pytest.raises(StreamError):
-        stream.frames(1, 5.0)
-    clock["t"] = NET + timedelta(minutes=5)
-    with pytest.raises(StreamEnded):
-        stream.frames(1, 5.0)
+    stream = FileFrameSource(frames, lambda: NET, simulate_live=True).open(
+        StreamRef("youtube", "u")
+    )
     assert stream.audio(10) is None
 
 
@@ -304,35 +292,6 @@ class FakeProc:
         return 0 if self._exit is None else self._exit
 
 
-def test_frames_come_from_the_rolling_buffer_the_ffmpeg_pipe_fills():
-    jpegs = [stub_jpeg(str(i)) for i in range(4)]
-    proc = FakeProc(b"".join(jpegs))
-    started = []
-
-    def popen(args, **kw):
-        started.append(list(args))
-        return proc
-
-    stream = stream_for(Runner(info()), popen)
-    stream.live_check()
-    frames = stream.frames(3, 0.0)
-    assert len(started) == 1 and started[0][0] == "ffmpeg"
-    assert [f.jpeg for f in frames] == jpegs[1:]
-    assert stream.frames(1, 5.0)[0].jpeg == jpegs[3]
-    assert len(started) == 1  # one process, reused
-    stream.close()
-    assert proc.terminated
-
-
-def test_a_refusal_from_ffmpeg_is_stream_refused():
-    proc = FakeProc(b"", exit_code=1, stderr=b"Server returned 403 Forbidden (access denied)")
-
-    stream = stream_for(Runner(info()), lambda args, **kw: proc)
-    stream.live_check()
-    with pytest.raises(StreamRefused):
-        stream.frames(1, 5.0)
-
-
 def test_audio_is_the_tail_of_the_pcm_buffer_as_wav():
     pcm = b"\x01\x00" * 16000 * 4  # 4 seconds of 16 kHz mono
     procs = {}
@@ -412,7 +371,7 @@ def test_a_child_that_floods_stderr_is_not_blocked_by_it():
         stream.close()
 
 
-def test_only_a_bounded_tail_of_stderr_is_kept_and_it_still_classifies_a_refusal():
+def test_only_a_bounded_tail_of_stderr_is_kept_and_the_end_of_it_survives():
     script = (
         "import sys; sys.stderr.write('x'*(1<<20) + 'Server returned 403 Forbidden'); "
         "sys.stderr.flush(); sys.exit(1)"
@@ -420,8 +379,10 @@ def test_only_a_bounded_tail_of_stderr_is_kept_and_it_still_classifies_a_refusal
     stream = stream_for(Runner(info()), _child(script))
     stream.live_check()
     try:
-        with pytest.raises(StreamRefused):
-            stream.frames(1, 5.0)
+        stream.open_feed(1.0)
+        assert _wait_for(
+            lambda: "403 Forbidden" in "".join(t.text() for t in stream._stderr.values())
+        )
         tails = [t.text() for t in stream._stderr.values()]
         assert all(len(t) <= STDERR_TAIL_BYTES for t in tails) and "403 Forbidden" in tails[0]
     finally:

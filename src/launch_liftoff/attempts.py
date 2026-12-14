@@ -15,7 +15,6 @@ from django.db.models import Max
 
 from launch_liftoff import conf
 from launch_liftoff.context import Acquisition, StepContext
-from launch_liftoff.engine.hook import MODES
 from launch_liftoff.errors import NotLive, StreamEnded, StreamError, StreamRefused
 from launch_liftoff.live_check import UPCOMING_RECHECK_S, check_live
 from launch_liftoff.models import LiftoffDetection
@@ -47,10 +46,10 @@ __all__ = [
 LEASED = "leased"  # the detail of a step that did not run because another watch holds the lease
 
 
-def may_start_attempt(spec: LaunchSpec, row: LiftoffDetection, engine: str | None = None) -> bool:
+def may_start_attempt(spec: LaunchSpec, row: LiftoffDetection) -> bool:
     """Plan 12: the latest row is done and the spec asks for a new attempt.
 
-    For the ``modes`` engine a row that ended ``net_moved`` (D22) allows a new attempt at once:
+    A row that ended ``net_moved`` (D22) allows a new attempt at once:
     the gap does not apply to it (P25). Every other outcome keeps the gap.
     """
     if row.outcome == "liftoff":
@@ -59,7 +58,7 @@ def may_start_attempt(spec: LaunchSpec, row: LiftoffDetection, engine: str | Non
         return True
     if row.outcome not in RETRYABLE_OUTCOMES:
         return False
-    if engine == MODES and row.outcome == "net_moved":
+    if row.outcome == "net_moved":
         return True
     ended = row.ended_at or row.last_step_at or row.started_at
     return spec.net >= ended + conf.get("NEW_ATTEMPT_GAP")

@@ -690,26 +690,6 @@ class YtDlpStream:
         error = classify_error(stderr, self.site)
         return error if isinstance(error, StreamRefused) else StreamEnded("ffmpeg has stopped")
 
-    def frames(self, count: int, step_s: float) -> list[Frame]:
-        self._start_video()
-        deadline = time.monotonic() + self._warmup_s
-        while not self._video.snapshot():
-            error = self._exit_error("video")
-            if error is not None:
-                raise error
-            if time.monotonic() >= deadline:
-                raise StreamError("no frame arrived from ffmpeg")
-            self._sleep(0.5)
-        buffered = self._video.snapshot()
-        picked = [buffered[-1]]
-        for frame in reversed(buffered[:-1]):
-            if len(picked) >= count:
-                break
-            if (picked[-1].taken_at - frame.taken_at).total_seconds() >= step_s - 1.0:
-                picked.append(frame)
-        picked.reverse()
-        return picked
-
     def audio(self, seconds: float) -> AudioClip | None:
         self._start_audio()
         reader = self._readers.get("audio")
