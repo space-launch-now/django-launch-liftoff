@@ -1,4 +1,4 @@
-"""Time helpers shared by the rules and the services. No Django import."""
+"""Time helpers shared by the services and the engine. No Django import."""
 
 from __future__ import annotations
 

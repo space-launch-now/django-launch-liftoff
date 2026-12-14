@@ -21,14 +21,14 @@ uv:
 dependencies = ["django-launch-liftoff[anthropic,ytdlp,whisper]"]
 
 [tool.uv.sources]
-django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff", tag = "v0.3.3" }
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff", tag = "v0.3.4" }
 ```
 
 Poetry:
 
 ```toml
 [tool.poetry.dependencies]
-django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff.git", tag = "v0.3.3", extras = ["anthropic", "ytdlp", "whisper"] }
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff.git", tag = "v0.3.4", extras = ["anthropic", "ytdlp", "whisper"] }
 ```
 
 The build needs `git` and network access to GitHub. Leave out any extra you do not use.
@@ -59,7 +59,7 @@ python manage.py migrate launch_liftoff
 | `live_check` | The live test of plan 8.3: the source says live, time moves, the start time fits, the newest frame is fresh. |
 | `services` | `due_watches`, `watch_launch`, `retry_notification`, `retry_event_notification`, `disable_launch`, `enable_launch`, `purge_evidence`, `streams_from_vid_urls`. |
 | `testing` | `RecordedVision`, `FakeStream`, `FakeFrameSource`, `FakeTranscriber`, stub frames. |
-| `api` | The names a host imports, in one place (`from launch_liftoff import api`). Import it after `django.setup()` (in `AppConfig.ready` or later); before that it raises `AppRegistryNotReady`. It does not import the Django admin, so it works without `django.contrib.admin`: a host with the admin imports `LiftoffAdminSettingsAdmin` from `launch_liftoff.admin`. The old paths keep working. |
+| `api` | The names a host imports, in one place (`from launch_liftoff import api`). Import it after `django.setup()` (in `AppConfig.ready` or later); before that, the import passes but the first read of a model or services name raises `AppRegistryNotReady`. It does not import the Django admin, so it works without `django.contrib.admin`: a host with the admin imports `LiftoffAdminSettingsAdmin` from `launch_liftoff.admin`. Each name loads on first use (PEP 562), so `import launch_liftoff.api` loads no Pillow, numpy, OpenCV, whisper or engine runner. A name is not cached: `api.<name>` returns what its home module holds at the time of the read. To patch a name, read `api.<name>` at call time, or patch it in your own module: `from launch_liftoff.api import x` binds `x` once, at import, and a later patch at the home module does not reach it. `from launch_liftoff.api import *` imports every name, heavy ones included, so a host that wants a light start-up imports names one by one. The old paths keep working. |
 | `store`, `attempts`, `context`, `notify` | The row, the lease and the stream search, the step context and the notices. Public names; `engine/persist.py` is the only engine file that imports them. |
 
 ### The `claude` command pool
@@ -94,7 +94,7 @@ that starts "You've hit your") and `NotLoggedIn` (no sign-in) are `VisionError`s
 retried. No error message or log line holds what the child printed.
 
 A host names the backend in code: it builds the pool and passes it where `AnthropicVision` goes.
-For `liftoff_replay`, `--backend` takes a dotted path (see "Replay through the modes engine" for
+For `liftoff_replay`, `--backend` takes a dotted path (see "Replay a recording" for
 the three forms and which one the command closes), for example a function that returns
 `ClaudeCliPool(...)`; the modes replay closes that pool at the end.
 
@@ -255,8 +255,8 @@ the row), so its own `--notify` and `ENABLED` always apply.
 ## How a liftoff, a scrub and a hold are decided
 
 The `modes` engine decides (see "The modes engine" below for its modes, witnesses and calls). In
-short: two yes looks in a row on the newest frames give a liftoff; a hold comes from the stopped
-clock, the speech, hold text on the screen or the Launch Library status, and sends one `hold`
+short: two yes looks in a row on the newest frames give a liftoff; a hold comes from the clock standing still
+(only whether it moves, never the time it shows), the speech, hold text on the screen or the Launch Library status, and sends one `hold`
 notification for each episode; a scrub read of the speech ends the watch with `scrub`. A hold
 never ends the watch and never counts as a scrub.
 

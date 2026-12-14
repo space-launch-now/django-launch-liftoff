@@ -196,7 +196,7 @@ class LiftoffAdminSettingsAdmin(admin.ModelAdmin):
             "Engine",
             {
                 "description": (
-                    "ENGINE picks the detector for a new watch. The numbers are read once, when "
+                    "ENGINE names the engine (only modes exists). The numbers are read once, when "
                     "a watch starts: a change applies to the next watch, not to one in progress."
                 ),
                 "fields": ENGINE_FIELDS,

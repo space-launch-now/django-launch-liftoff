@@ -1,7 +1,7 @@
-"""What both engines do before and while a step runs: the attempt rule, the lease and the stream.
+"""What a watch does before and while it runs: the attempt rule, the lease and the stream.
 
-The old engine (``services.py``) and the modes engine (``engine/persist.py``) share these. They
-were private names in ``services.py``; here they are public. Nothing here runs a step or reads a
+The modes engine (``engine/persist.py``) uses these. They were private names in ``services.py``
+(of the removed rules engine); here they are public. Nothing here runs a step or reads a
 frame: it decides whether a watch may start, takes the lease, and finds a live stream.
 """
 

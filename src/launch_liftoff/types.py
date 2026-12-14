@@ -1,7 +1,7 @@
-"""Plain, Django-free types for the module (plan section 4, plus the pure-rule inputs).
+"""Plain, Django-free types for the module (plan section 4).
 
-Nothing here imports Django. Part B (rules, sheet, prompts, parse, backends) and part C
-(services) build on these names.
+Nothing here imports Django. The prompts, the parsers, the backends and the services build on
+these names.
 """
 
 from __future__ import annotations
@@ -288,7 +288,7 @@ class Deps:
     state: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
-# --- Pure-rule inputs and outputs (rules.py) ---------------------------------------------
+# --- Readings, speech calls, observations and decisions ----------------------------------
 
 
 @dataclass(frozen=True)

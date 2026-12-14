@@ -259,7 +259,8 @@ def notify_event(
     """Claim and send the hold notification for one episode, on the event row.
 
     ``signals`` (the engine's hold), its ``reasons`` and its ``sheet`` (the picture) are stored
-    first, on ``detection`` when the caller holds that row, so a retry sends them again.
+    first, on ``detection`` when the caller holds that row, so a retry sends them again. A caller
+    with no signals passes none.
     """
     if signals is not None:
         owner = (
