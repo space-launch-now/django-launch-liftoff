@@ -15,13 +15,30 @@ from launch_liftoff.types import (
     Deps,
     LaunchSpec,
     LiveStream,
-    Progress,
     StepResult,
     StreamRef,
 )
 
 LEASE_MIN_S = 180.0
 EVIDENCE_KEEP = 20
+
+
+def progress_of(row: LiftoffDetection | None) -> dict[str, Any]:
+    """The ``progress`` JSON of a row, ready to change: a copy that holds ``signals`` and ``extra``.
+
+    A modes row keeps only these two keys (a new row has no others; ``signals`` and ``extra`` are
+    the keys that the module and the host read). A row written before the change still holds the
+    keys of the removed rules engine (``mode``, ``tiles``, ``hold`` and the like): they are left
+    as they are, never read and never written back with a new value. It never raises: a
+    ``progress`` or an ``extra`` that is not a dict, or ``signals`` that is not a list or a tuple,
+    gives the empty shape."""
+    stored = row.progress if row is not None else None
+    data = dict(stored) if isinstance(stored, dict) else {}
+    signals = data.get("signals")
+    data["signals"] = list(signals) if isinstance(signals, (list, tuple)) else []
+    extra = data.get("extra")
+    data["extra"] = dict(extra) if isinstance(extra, dict) else {}
+    return data
 
 
 def round_money(value: Decimal) -> Decimal:
@@ -52,15 +69,15 @@ def release_stream(deps: Deps, key: str) -> None:
 
 
 def new_row(spec: LaunchSpec, attempt: int, now: datetime) -> LiftoffDetection:
-    progress = Progress()
-    progress.extra["svc"] = {"net0": iso(spec.net), "name": spec.name}
+    progress = progress_of(None)
+    progress["extra"]["svc"] = {"net0": iso(spec.net), "name": spec.name}
     return LiftoffDetection.objects.create(
         launch_key=spec.key,
         attempt=attempt,
         started_at=now,
         last_step_at=now,
         lease_until=now + timedelta(seconds=LEASE_MIN_S),
-        progress=progress.to_dict(),
+        progress=progress,
     )
 
 
@@ -102,9 +119,9 @@ def end_row(
     if row is not None and row.state == LiftoffDetection.State.WATCHING:
         svc = svc_of(row)
         svc["detail"] = detail
-        progress = Progress.from_dict(row.progress)
-        progress.extra["svc"] = svc
-        finished = finish_row(row.pk, now, outcome, deps, fields={"progress": progress.to_dict()})
+        progress = progress_of(row)
+        progress["extra"]["svc"] = svc
+        finished = finish_row(row.pk, now, outcome, deps, fields={"progress": progress})
         notified = finish_and_notify(finished, deps)
     else:
         release_stream(deps, spec_key)

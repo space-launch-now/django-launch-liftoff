@@ -651,7 +651,8 @@ class _Watch:
             conf.get("PRICES"), conf.get("MAX_COST_USD"), initial=row.base_cost
         )
         saved = row.saved_engine if row.saved_engine.get("name") == hook.MODES else {}
-        self._model_calls = _ModelCalls(_saved_model_calls(saved))
+        # The count never goes down: a row with calls in the column and no engine state keeps them.
+        self._model_calls = _ModelCalls(max(_saved_model_calls(saved), row.saved_calls))
         self._deps = replace(deps, vision=_CountedVision(deps.vision, self._model_calls))
         saved_seq = saved.get("seq") if isinstance(saved.get("seq"), int) else 0
         self._table = parts.table
@@ -830,6 +831,7 @@ class _Watch:
             detail=ending.detail,
             engine=self._engine_state(now, self._end_record(ending, now)),
             cost=self._meter.cost,
+            model_calls=self._model_calls.count,
             call=ending.call,
             evidence=self._final_evidence(ending),
         )
@@ -1297,7 +1299,9 @@ class _Watch:
         return record
 
     def _checkpoint(self, now: datetime) -> None:
-        if not self._row.checkpoint(now, self._engine_state(now), self._meter.cost):
+        if not self._row.checkpoint(
+            now, self._engine_state(now), self._meter.cost, self._model_calls.count
+        ):
             self._row_lost = True  # another process ended the row; the next step ends this watch
         self._next_checkpoint = now + timedelta(seconds=CHECKPOINT_EVERY_S)
 
