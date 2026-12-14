@@ -8,7 +8,8 @@ without that approval fails here.
 
 import dataclasses
 import io
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 from django.core.exceptions import ValidationError
@@ -150,10 +151,11 @@ SETTINGS = {
     "truth_tail_s": ("FloatField", 600.0),
 }
 
-# The 21 settings columns that exist before this change (migrations 0001 and 0002).
+# The 17 settings columns that exist before the engine columns (migrations 0001 and 0002), less
+# the four that migration 0005 dropped.
 OLD_SETTINGS = {
-    "enabled", "notify", "sites", "lead", "grace", "close_before", "close_after", "long_delay",
-    "new_attempt_gap", "step_far", "step_close", "max_frame_age", "live_check_every",
+    "enabled", "notify", "sites", "lead", "grace", "long_delay",
+    "new_attempt_gap", "max_frame_age", "live_check_every",
     "max_parallel", "max_watch_h", "refusal_breaker_h", "vision_errors_max", "evidence_days",
     "max_cost_usd", "transcriber", "prices",
 }  # fmt: skip
@@ -291,13 +293,15 @@ def test_each_new_settings_column_has_the_type_and_default_of_section_3_5(name):
     assert field.null is False
 
 
-def test_engine_is_rules_or_modes_and_rejects_the_rest():
+def test_engine_is_modes_and_rejects_the_rest():
     field = LiftoffAdminSettings._meta.get_field("engine")
     assert field.max_length == 8
-    assert [value for value, _ in field.choices] == ["rules", "modes"]
+    assert [value for value, _ in field.choices] == ["modes"]
+    assert "rules" not in field.help_text
     field.clean("modes", None)
-    with pytest.raises(ValidationError):
-        field.clean("fast", None)
+    for bad in ("rules", "fast"):
+        with pytest.raises(ValidationError):
+            field.clean(bad, None)
 
 
 @pytest.mark.parametrize("name", NUMBER_COLUMNS)
@@ -354,13 +358,14 @@ def test_makemigrations_check_is_clean():
     assert "No changes detected" in out.getvalue()
 
 
-def test_there_is_one_new_migration_after_0002():
+def test_the_migrations_are_the_five_known_files():
     executor = MigrationExecutor(connection)
     names = sorted(n for app, n in executor.loader.disk_migrations if app == "launch_liftoff")
     assert names[:3] == ["0001_initial", "0002_liftoffadminsettings", names[2]]
     assert names[2].startswith("0003_")
     assert names[3].startswith("0004_")  # the engine default and a help text: no column changes
-    assert len(names) == 4
+    assert names[4] == "0005_drop_rules_settings"  # the four rules settings and the rules choice
+    assert len(names) == 5
 
 
 @pytest.mark.django_db(transaction=True)
@@ -373,20 +378,103 @@ def test_the_migration_keeps_a_settings_row_and_gives_it_the_defaults():
         old_apps = MigrationExecutor(connection).loader.project_state(old).apps
         settings_row = old_apps.get_model("launch_liftoff", "LiftoffAdminSettings")
         detection = old_apps.get_model("launch_liftoff", "LiftoffDetection")
-        settings_row.objects.create(pk=1, step_far=42.0, enabled=True, notify="log")
+        settings_row.objects.create(pk=1, max_frame_age=42.0, enabled=True, notify="log")
         detection.objects.create(launch_key="k", started_at="2026-12-13T00:00:00Z")
 
         executor = MigrationExecutor(connection)
         executor.migrate(latest)
         row = LiftoffAdminSettings.objects.get(pk=1)
-        assert (row.step_far, row.enabled, row.notify) == (42.0, True, "log")
+        assert (row.max_frame_age, row.enabled, row.notify) == (42.0, True, "log")
         for name, (_, default) in SETTINGS.items():
-            # An existing row keeps the "rules" that 0003 gave it: 0004 only alters the field
-            # default and does not touch a row.
-            expected = "rules" if name == "engine" else default
-            assert getattr(row, name) == expected, name
+            # The "rules" that 0003 gave the row became "modes" in 0005.
+            assert getattr(row, name) == default, name
         assert liftoff_models.LiftoffDetection.objects.filter(launch_key="k").count() == 1
         assert LiftoffWitnessEvent.objects.count() == 0
+    finally:
+        MigrationExecutor(connection).migrate(latest)
+
+
+# --- Migration 0005: forward and backward ------------------------------------
+
+AT_0004 = [("launch_liftoff", "0004_engine_modes_default_speech_chunk_help")]
+AT_0005 = [("launch_liftoff", "0005_drop_rules_settings")]
+DROPPED = {
+    "close_before": timedelta(minutes=10),
+    "close_after": timedelta(minutes=10),
+    "step_far": 60.0,
+    "step_close": 15.0,
+}
+# Kept columns, each set to a value that is not its default.
+KEPT = {
+    "enabled": True,
+    "notify": "log",
+    "sites": ["x"],
+    "lead": timedelta(minutes=7),
+    "grace": timedelta(minutes=8),
+    "long_delay": timedelta(hours=2),
+    "max_frame_age": 33.0,
+    "live_check_every": 44.0,
+    "max_parallel": 2,
+    "max_cost_usd": Decimal("0.500000"),
+    "transcriber": "pkg.Name",
+    "look_every_s": 2.5,
+    "speech_chunk_s": 7.0,
+    "event_log_days": 12,
+}
+
+
+def _row_at(target):
+    apps = MigrationExecutor(connection).loader.project_state(target).apps
+    return apps.get_model("launch_liftoff", "LiftoffAdminSettings").objects.values().get(pk=1)
+
+
+def _columns():
+    table = LiftoffAdminSettings._meta.db_table
+    with connection.cursor() as cursor:
+        return {c.name for c in connection.introspection.get_table_description(cursor, table)}
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("stored", ["rules", "modes"])
+def test_0005_forward_and_back_keeps_values_and_turns_rules_into_modes(stored):
+    latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
+    try:
+        MigrationExecutor(connection).migrate(AT_0004)
+        assert set(DROPPED) <= _columns()
+        old = MigrationExecutor(connection).loader.project_state(AT_0004).apps
+        model = old.get_model("launch_liftoff", "LiftoffAdminSettings")
+        odd = {name: value for name, value in DROPPED.items()}
+        odd.update(close_before=timedelta(minutes=3), step_far=11.0)
+        model.objects.create(pk=1, engine=stored, **odd, **KEPT)
+
+        MigrationExecutor(connection).migrate(AT_0005)
+        assert not set(DROPPED) & _columns()
+        row = _row_at(AT_0005)
+        assert {name: row[name] for name in KEPT} == KEPT
+        assert row["engine"] == "modes"
+
+        MigrationExecutor(connection).migrate(AT_0004)
+        assert set(DROPPED) <= _columns()
+        row = _row_at(AT_0004)
+        assert {name: row[name] for name in KEPT} == KEPT
+        assert row["engine"] == "modes"  # backward changes no data
+        assert {name: row[name] for name in DROPPED} == DROPPED  # the old defaults
+
+        MigrationExecutor(connection).migrate(AT_0005)
+        assert _row_at(AT_0005)["engine"] == "modes"
+    finally:
+        MigrationExecutor(connection).migrate(latest)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_0005_runs_with_no_settings_row():
+    latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
+    try:
+        MigrationExecutor(connection).migrate(AT_0004)
+        MigrationExecutor(connection).migrate(AT_0005)
+        MigrationExecutor(connection).migrate(AT_0004)
+        MigrationExecutor(connection).migrate(AT_0005)
+        assert not LiftoffAdminSettings.objects.exists()
     finally:
         MigrationExecutor(connection).migrate(latest)
 

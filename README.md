@@ -173,12 +173,8 @@ of model names, each with an `input` and an `output` price of zero or more.
 | `SITES` | `["youtube", "x"]` | yes | Sites the module may read: `youtube`, `x`. |
 | `LEAD` | 30 minutes | yes | How long before the window start a watch may begin. |
 | `GRACE` | 30 minutes | yes | How long after the window end a watch may go on. |
-| `CLOSE_BEFORE` | 10 minutes | yes | Not read since the rules engine was removed. |
-| `CLOSE_AFTER` | 10 minutes | yes | Not read since the rules engine was removed. |
 | `LONG_DELAY` | 3 hours | yes | A NET move longer than this ends the watch. |
 | `NEW_ATTEMPT_GAP` | 15 minutes | yes | A new attempt needs NET this long after the last row ended (a lost stream has its own rule: see "A new attempt" below). |
-| `STEP_FAR` | 60 seconds | yes | Not read since the rules engine was removed. |
-| `STEP_CLOSE` | 15 seconds | yes | Not read since the rules engine was removed. |
 | `MAX_FRAME_AGE` | 90 seconds | yes | The newest frame may be at most this old. |
 | `LIVE_CHECK_EVERY` | 300 seconds | yes | Time between live checks during a watch. |
 | `MAX_PARALLEL` | 3 | yes | Watches that may run at once. |
@@ -219,24 +215,24 @@ and not to one in progress. `modes` is the only engine, so `ENGINE` has one vali
 - `"ENGINE": "rules"` (or any other name) in the host's `LAUNCH_LIFTOFF` dict is a `ValueError`
   that says the engine was removed. It is raised when the settings row is made from the dict, and
   whenever the dict is read directly (`liftoff_replay`).
-- A settings row that already says `rules` (migration 0003 made `rules` the default; a host that
-  never changed the row has it) cannot name a second engine. `watch_launch` and `due_watches`
-  run `modes` for it and write one warning to the log for each process. The admin form still
-  lists `Rules` for that row (the column keeps its old choices; a later release drops the unused
-  columns): pick `Modes` there to clear the warning.
+- A settings row that says `rules` (migration 0003 made `rules` the default) is changed to
+  `modes` by migration 0005, and `rules` is no longer a choice of the column. Until a host has
+  applied 0005, `watch_launch` and `due_watches` run `modes` for such a row and write one warning
+  to the log for each process.
 - A host that never calls `register_modes_engine()` at start-up gets `LiftoffError` ("the modes
   engine is not built") from `watch_launch`.
 
-`EVENT_LOG_DAYS` and `TRUTH_TAIL_S` are stored but no engine reads them yet. The settings for the
-rules engine (`CLOSE_BEFORE`, `CLOSE_AFTER`, `STEP_FAR`, `STEP_CLOSE`) stay in the row and in the
-form, and no engine reads them.
+`EVENT_LOG_DAYS` and `TRUTH_TAIL_S` are stored but no engine reads them yet. The four settings of
+the removed rules engine (`CLOSE_BEFORE`, `CLOSE_AFTER`, `STEP_FAR`, `STEP_CLOSE`) and their
+columns were dropped by migration 0005. A host dict that still names them is not an error: the
+module reads only the names it knows and ignores the rest.
 
 The Anthropic key and the webhook URL stay in the host's secret store; the admin never holds a
 secret or a prompt.
 
 ```python
 # Host settings. Only the seed for the first row; the admin row wins after that.
-LAUNCH_LIFTOFF = {"STEP_FAR": 60, "NOTIFY": "log"}
+LAUNCH_LIFTOFF = {"MAX_PARALLEL": 2, "NOTIFY": "log"}
 ```
 
 Run `python manage.py migrate launch_liftoff` after each upgrade: the settings row needs its

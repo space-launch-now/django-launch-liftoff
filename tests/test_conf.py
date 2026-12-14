@@ -15,8 +15,6 @@ def test_defaults():
     assert conf.get("SITES") == ["youtube", "x"]
     assert conf.get("LEAD") == timedelta(minutes=30)
     assert conf.get("GRACE") == timedelta(minutes=30)
-    assert conf.get("STEP_FAR") == 60
-    assert conf.get("STEP_CLOSE") == 15
     assert conf.get("MAX_PARALLEL") == 3
     assert conf.get("MAX_COST_USD") == Decimal("1.00")
     assert conf.get("MAX_WATCH_H") == 8
@@ -33,10 +31,35 @@ def test_prices_follow_the_plan():
 
 
 def test_override(settings):
-    settings.LAUNCH_LIFTOFF = {"STEP_FAR": 30, "ENABLED": True}
-    assert conf.get("STEP_FAR") == 30
+    settings.LAUNCH_LIFTOFF = {"MAX_FRAME_AGE": 30, "ENABLED": True}
+    assert conf.get("MAX_FRAME_AGE") == 30
     assert conf.get("ENABLED") is True
-    assert conf.get("STEP_CLOSE") == 15
+    assert conf.get("LIVE_CHECK_EVERY") == 300
+
+
+@pytest.mark.parametrize("name", ["CLOSE_BEFORE", "CLOSE_AFTER", "STEP_FAR", "STEP_CLOSE"])
+def test_the_four_dropped_settings_are_unknown_names(name):
+    assert name not in conf.DEFAULTS
+    with pytest.raises(KeyError):
+        conf.get(name)
+    with pytest.raises(KeyError):
+        conf.host_value(name)
+
+
+def test_a_host_dict_that_still_names_the_dropped_settings_is_ignored(settings):
+    # An unknown key in the host dict was never checked; the rule is unchanged.
+    settings.LAUNCH_LIFTOFF = {
+        "CLOSE_BEFORE": 1,
+        "CLOSE_AFTER": 1,
+        "STEP_FAR": 1,
+        "STEP_CLOSE": 1,
+        "LEAD": timedelta(minutes=5),
+    }
+    assert conf.get("LEAD") == timedelta(minutes=5)
+    row = LiftoffAdminSettings.objects.get()
+    assert not {"close_before", "close_after", "step_far", "step_close"} & {
+        f.name for f in row._meta.concrete_fields
+    }
 
 
 def test_unknown_name():
@@ -61,17 +84,17 @@ def test_notify_mode_rejects_junk(settings):
 
 
 def test_the_row_is_seeded_from_the_dict(settings):
-    settings.LAUNCH_LIFTOFF = {"STEP_FAR": 60, "STEP_CLOSE": 20}
+    settings.LAUNCH_LIFTOFF = {"MAX_FRAME_AGE": 60, "LIVE_CHECK_EVERY": 20}
     assert not LiftoffAdminSettings.objects.exists()
-    assert conf.get("STEP_FAR") == 60
+    assert conf.get("MAX_FRAME_AGE") == 60
     row = LiftoffAdminSettings.objects.get()
-    assert (row.pk, row.step_far, row.step_close) == (1, 60, 20)
+    assert (row.pk, row.max_frame_age, row.live_check_every) == (1, 60, 20)
 
 
 def test_the_dict_value_is_what_the_row_holds_for_a_non_default_key(settings):
-    settings.LAUNCH_LIFTOFF = {"STEP_FAR": 75}
-    assert conf.get("STEP_FAR") == 75
-    assert LiftoffAdminSettings.objects.get().step_far == 75
+    settings.LAUNCH_LIFTOFF = {"MAX_FRAME_AGE": 75}
+    assert conf.get("MAX_FRAME_AGE") == 75
+    assert LiftoffAdminSettings.objects.get().max_frame_age == 75
 
 
 def test_with_no_dict_key_the_row_holds_the_defaults(settings):
@@ -87,18 +110,20 @@ def test_with_no_dict_key_the_row_holds_the_defaults(settings):
 
 def test_no_dict_at_all_uses_the_defaults(settings):
     del settings.LAUNCH_LIFTOFF
-    assert conf.get("STEP_FAR") == 60
+    assert conf.get("MAX_FRAME_AGE") == 90
 
 
 def test_an_admin_edit_wins_over_the_dict_and_a_later_dict_change_is_not_applied(settings):
-    settings.LAUNCH_LIFTOFF = {"STEP_FAR": 60}
-    conf.get("STEP_FAR")  # makes the row
-    LiftoffAdminSettings.objects.filter(pk=1).update(step_far=30)
-    assert conf.get("STEP_FAR") == 30
-    settings.LAUNCH_LIFTOFF = {"STEP_FAR": 90}  # the host changes the dict after the row exists
-    assert conf.get("STEP_FAR") == 30
+    settings.LAUNCH_LIFTOFF = {"MAX_FRAME_AGE": 60}
+    conf.get("MAX_FRAME_AGE")  # makes the row
+    LiftoffAdminSettings.objects.filter(pk=1).update(max_frame_age=30)
+    assert conf.get("MAX_FRAME_AGE") == 30
+    settings.LAUNCH_LIFTOFF = {
+        "MAX_FRAME_AGE": 90
+    }  # the host changes the dict after the row exists
+    assert conf.get("MAX_FRAME_AGE") == 30
     LiftoffAdminSettings.objects.all().delete()  # only a new row reads the dict again
-    assert conf.get("STEP_FAR") == 90
+    assert conf.get("MAX_FRAME_AGE") == 90
 
 
 def test_false_in_the_row_is_a_value(settings):
@@ -109,17 +134,17 @@ def test_false_in_the_row_is_a_value(settings):
 
 
 def test_each_call_reads_the_row_and_nothing_is_cached():
-    assert conf.get("STEP_FAR") == 60
+    assert conf.get("MAX_FRAME_AGE") == 90
     row = LiftoffAdminSettings.load()
-    row.step_far = 45
+    row.max_frame_age = 45
     row.save()
-    assert conf.get("STEP_FAR") == 45
+    assert conf.get("MAX_FRAME_AGE") == 45
 
 
 def test_one_query_per_call_once_the_row_exists(django_assert_num_queries):
     LiftoffAdminSettings.load()
     with django_assert_num_queries(1):
-        conf.get("STEP_FAR")
+        conf.get("MAX_FRAME_AGE")
     with django_assert_num_queries(1):
         conf.get("TRANSCRIBER")
     with django_assert_num_queries(1):
@@ -135,7 +160,7 @@ def test_prices_come_back_as_decimals_from_json_strings(settings):
 def test_the_model_and_the_defaults_name_the_same_settings():
     fields = {f.name for f in LiftoffAdminSettings._meta.get_fields() if f.name != "id"}
     assert fields == {name.lower() for name in conf.DEFAULTS}
-    assert len(fields) == 42
+    assert len(fields) == 38
 
 
 def test_no_field_can_be_null():
@@ -155,13 +180,13 @@ def test_notify_mode_reads_the_row_and_still_rejects_junk(settings):
 
 
 def test_ignore_admin_reads_the_dict_and_never_touches_the_row(settings, django_assert_num_queries):
-    settings.LAUNCH_LIFTOFF = {"STEP_FAR": 60}
+    settings.LAUNCH_LIFTOFF = {"MAX_FRAME_AGE": 60}
     with django_assert_num_queries(0), conf.ignore_admin():
-        assert conf.get("STEP_FAR") == 60
+        assert conf.get("MAX_FRAME_AGE") == 60
         assert conf.get("PRICES")["claude-haiku-5-5"]["input"] == Decimal("0.10")
     assert not LiftoffAdminSettings.objects.exists()
     LiftoffAdminSettings.load()
-    LiftoffAdminSettings.objects.filter(pk=1).update(step_far=30)
+    LiftoffAdminSettings.objects.filter(pk=1).update(max_frame_age=30)
     with conf.ignore_admin():
-        assert conf.get("STEP_FAR") == 60
-    assert conf.get("STEP_FAR") == 30
+        assert conf.get("MAX_FRAME_AGE") == 60
+    assert conf.get("MAX_FRAME_AGE") == 30

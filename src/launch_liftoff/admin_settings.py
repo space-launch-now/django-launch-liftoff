@@ -54,15 +54,11 @@ class LiftoffAdminSettings(SingletonModel):
 
     lead = _duration("LEAD", "How long before the window start a watch may begin.")
     grace = _duration("GRACE", "How long after the window end a watch may go on.")
-    close_before = _duration("CLOSE_BEFORE", "Close mode starts this long before NET.")
-    close_after = _duration("CLOSE_AFTER", "Close mode ends this long after NET.")
     long_delay = _duration("LONG_DELAY", "A NET move longer than this ends the watch.")
     new_attempt_gap = _duration(
         "NEW_ATTEMPT_GAP", "A new attempt needs NET at least this long after the last row ended."
     )
 
-    step_far = _seconds("STEP_FAR", "Time between steps when NET is far.")
-    step_close = _seconds("STEP_CLOSE", "Time between steps in close mode.")
     max_frame_age = _seconds("MAX_FRAME_AGE", "The newest frame may be at most this old.")
     live_check_every = _seconds("LIVE_CHECK_EVERY", "Time between live checks during a watch.")
 
@@ -100,15 +96,14 @@ class LiftoffAdminSettings(SingletonModel):
         ),
     )
 
-    # The engine column and the engine numbers (build plan section 3.5). The rules engine was
-    # removed, but its choice stays in the column: a change to ``choices`` is a migration, and the
-    # column is dropped with the other unused ones (Tasks#1942). ``conf.engine_name`` runs
-    # ``modes`` for a row that still says ``rules``.
+    # The engine column and the engine numbers (build plan section 3.5). ``modes`` is the only
+    # engine. Migration 0005 changed a stored ``rules`` to ``modes``; ``conf.engine_name`` still
+    # runs ``modes`` for a row that says ``rules`` (a host that has not migrated yet).
     engine = models.CharField(
         max_length=8,
         default=DEFAULTS["ENGINE"],
-        choices=[("rules", "Rules"), ("modes", "Modes")],
-        help_text=_help("ENGINE", "mode", "Which engine decides a watch: rules or modes."),
+        choices=[("modes", "Modes")],
+        help_text=_help("ENGINE", "mode", "Which engine decides a watch. Only modes exists."),
     )
     countdown_opens_s = _seconds(
         "COUNTDOWN_OPENS_S", "PRE_LAUNCH turns to COUNTDOWN when NET is this near."
