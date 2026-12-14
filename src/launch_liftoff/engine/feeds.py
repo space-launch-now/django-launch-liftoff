@@ -1,9 +1,12 @@
 """``FrameFeed``: the newest frames of a stream, a frame each second or faster (plan U4).
 
 A feed is a rolling buffer measured in seconds. The reader thread of a stream pushes each frame
-when it leaves the ffmpeg pipe (its ``taken_at`` is the wall time of that moment, as for
-``frames``). A witness reads with ``latest`` and ``newest_age_s``, or ``subscribe``s to be called
-on the reader thread for each new frame.
+when it leaves the ffmpeg pipe, and the frame carries its picture time in ``taken_at``: counted
+in frames from a run time, so the frames of one segment that leave the pipe together are
+``1/fps`` apart (``sources/ytdlp.py``, ``_FrameStamper``). The newest frame can therefore be
+several seconds older than the moment it arrived: a group arrives together, and its first frame
+is the oldest. A witness reads with ``latest`` and ``newest_age_s``, or ``subscribe``s to be
+called on the reader thread for each new frame.
 
 This module imports no Django and starts no thread and no process.
 """
@@ -44,10 +47,11 @@ def pick_spaced(
     ``step_s - slack_s`` seconds after the one before it. ``frames`` must be ordered oldest
     first.
 
-    Why the slack: a live frame is stamped when it leaves the pipe, so a feed at one frame a
-    second has gaps such as 0.97 s and 1.03 s. With a strict ``step_s`` the 0.97 s neighbour is
-    skipped and the picked frames cover 4 to 6 s, not the 3 s that four frames 1 s apart should.
-    A caller that wants "one frame each second" passes a small ``slack_s``, such as 0.1."""
+    Why the slack: a time that is a sum of rounded steps can fall a few microseconds short of
+    ``step_s``, and a replay or a feed that skipped has gaps such as 0.97 s and 1.03 s. With a
+    strict ``step_s`` the 0.97 s neighbour is skipped and the picked frames cover 4 to 6 s, not
+    the 3 s that four frames 1 s apart should. A caller that wants "one frame each second" passes
+    a small ``slack_s``, such as 0.1."""
     if count <= 0 or not frames:
         return []
     picked = [frames[-1]]
@@ -132,7 +136,10 @@ class FrameFeed:
         return pick_spaced(frames, count, step_s, slack_s=slack_s)
 
     def newest_age_s(self) -> float | None:
-        """Seconds since the newest frame was taken, or ``None`` before the first frame."""
+        """Seconds from the picture time of the newest frame to now, or ``None`` before the first
+        frame. A group of frames arrives together, so right after its first frame the newest frame
+        is up to one group (about 5 s on a live stream) old, and a limit on this age must be
+        wider than that."""
         with self._lock:
             newest = self._frames[-1] if self._frames else None
         if newest is None:

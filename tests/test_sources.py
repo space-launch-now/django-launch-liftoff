@@ -298,6 +298,9 @@ class FakeProc:
     def terminate(self):
         self.terminated = True
 
+    def wait(self, timeout=None):
+        return 0 if self._exit is None else self._exit
+
 
 def test_frames_come_from_the_rolling_buffer_the_ffmpeg_pipe_fills():
     jpegs = [stub_jpeg(str(i)) for i in range(4)]

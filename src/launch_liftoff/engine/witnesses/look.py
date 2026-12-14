@@ -57,7 +57,7 @@ LOOK_KIND = "look"
 LOOK_ERROR = "look_error"
 SLOW_KEY = "slow"  # in the value of a look of the slow witness (U23)
 QUEUE_FACTOR = 4  # looks held in all (running and waiting) = this many times the pool size
-FRAME_SLACK_S = 0.1  # a live frame is stamped when it leaves the pipe: gaps are 0.97 s, 1.03 s
+FRAME_SLACK_S = 0.1  # a live frame has its picture time: gaps are 1/fps, or 0.95/fps in a slew
 _MESSAGE_LIMIT = 200
 _WHY_LIMIT = 80
 _CLIMBING = re.compile(r'"climbing"\s*:\s*(true|false)')
