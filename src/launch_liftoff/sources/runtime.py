@@ -4,7 +4,10 @@ A live stream reaches ffmpeg one segment at a time, so the instant at which a pi
 a frame leaves the pipe says little about when it was on air: all the frames of a segment leave
 within milliseconds. The time of a unit here is counted in units: the time of the first unit of
 the run plus its index over the rate. The audio (``_PcmBuffer``, a unit is one byte) and the
-frames (``_FrameStamper``, a unit is one frame) use this one rule, so they cannot drift apart.
+frames (``_FrameStamper``, a unit is one frame) use this one rule, so there is one copy of it.
+Each stream is a run of its own and guesses its own run time: two runs of one stream (the audio
+and a feed, or two feeds) differ by a constant offset inside a run, which a live run measured at
+0.4 to 1.6 s between audio and frames, and tens of milliseconds between two feeds.
 
 The run time is a guess: "the newest unit is from this instant" (``observe`` takes the position
 after the newest unit and the wall time: the guess is the wall time minus the units before that
@@ -16,6 +19,19 @@ lag down again and nothing is lost. So ``observe`` does not act on a lag over ``
 once: it waits until the lag has stopped shrinking (by ``catch_up_s``) for ``settle_s``, and then
 says that a new run is due (the stream skipped). A group of units that arrives each segment is
 no stall: the lag rises by a segment at each group and falls back by the group.
+
+Where the run time freezes inside the saw-tooth of the lag is chance (a real stream: the lag rose
+0.8 s a minute for 6 minutes, then one double group dropped it by 5 s), and a line frozen too late
+puts later units after their arrival. With ``slew`` above zero a frozen line follows such a drop
+down: while the newest unit would be stamped after its arrival (``lag_s < 0``), each unit moves
+the line down by ``slew`` of its own length (never by more than the lag, so the line stops at the
+least guess). The step between two units is then ``(1 - slew) / rate`` instead of ``1 / rate``.
+No unit that was handed out changes, and the times still rise. Audio passes ``slew=0``: its
+frozen line never moves (Tasks#1949 owns the audio side). There is no upward slew: a stream that
+truly runs slow lets the lag grow, and when it has stayed over ``max_lag_s`` for ``settle_s``
+without shrinking, one new run starts and the times jump forward by about ``max_lag_s``. A real
+stream measured over 26 minutes showed no trend, so that jump is the fallback for a stream that
+runs slow for good (1 % slow reaches the limit after about 25 minutes).
 
 This module imports no Django, starts no thread and holds no lock: the caller serialises calls.
 """
@@ -39,12 +55,16 @@ class RunTime:
         settle_s: float,
         first_settle_s: float,
         catch_up_s: float = CATCH_UP_S,
+        slew: float = 0.0,
     ) -> None:
         self._rate = units_per_s
         self._max_lag_s = max_lag_s
         self._settle_s = settle_s
         self._first_settle_s = first_settle_s
         self._catch_up_s = catch_up_s
+        self._slew = slew
+        self._position = 0  # the position at the last ``observe``
+        self.moved_s = 0.0  # how far a frozen line has slewed down in all
         self.start = 0  # the index of the first unit of the current run
         self.time: datetime | None = None  # the time of that unit; None before the first guess
         self.frozen = False
@@ -69,6 +89,7 @@ class RunTime:
         then chooses the first unit of the new run and calls ``start_run``.
         """
         guess = now - self.span(position - self.start)
+        units, self._position = position - self._position, position
         if self.time is None:
             self.time, self._moved_at = guess, now
             return False
@@ -77,6 +98,10 @@ class RunTime:
             self._lag_floor = None
             if lag_s < 0 and not self.frozen:
                 self.time, self._moved_at = guess, now
+            elif lag_s < 0 and self._slew:
+                step = min(-lag_s, self._slew * units / self._rate)
+                self.time -= timedelta(seconds=step)
+                self.moved_s += step
             return False
         if self._lag_floor is None or lag_s < self._lag_floor - self._catch_up_s:
             self._lag_floor, self._lag_since = lag_s, now  # a catch-up gets its chance
@@ -87,6 +112,7 @@ class RunTime:
     def start_run(self, start: int, position: int, now: datetime) -> None:
         """Start a new run whose first unit is ``start``, with the newest unit at ``position``."""
         self.start = start
+        self._position = position
         self.time, self._moved_at = now - self.span(position - start), now
         self.frozen, self._lag_floor = False, None
         self.runs += 1

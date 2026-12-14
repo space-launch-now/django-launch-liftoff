@@ -45,15 +45,23 @@ BUFFER_FRAMES = 40
 AUDIO_RATE = 16000
 AUDIO_BUFFER_S = 150
 # The three limits below are the time rule of the audio and of the frames of a feed (``RunTime``).
-# The most that the time of the audio may fall behind the wall clock before a new run starts.
-AUDIO_MAX_LAG_S = 15.0
-# How long the lag must stay over the limit without shrinking before the audio counts as skipped
+# The most that the time of a run may fall behind the wall clock before a new run starts.
+RUN_MAX_LAG_S = 15.0
+# How long the lag must stay over the limit without shrinking before the stream counts as skipped
 # (the live edge moved on) and not as a catch-up that is still under way.
-AUDIO_SETTLE_S = 10.0
+RUN_SETTLE_S = 10.0
 # A run hands out no clip until its time guess has stayed put this long: the audio of a start-up
 # burst (15 s in under 2 s) moves the guess with each lump, and a time frozen in the middle of it
-# would be up to the length of the burst too late for the rest of the watch.
-AUDIO_FIRST_SETTLE_S = 2.0
+# would be up to the length of the burst too late for the rest of the watch. A frame is handed out
+# at once, but its run freezes after the same time.
+RUN_FIRST_SETTLE_S = 2.0
+# The old names, from when only the audio used them.
+AUDIO_MAX_LAG_S = RUN_MAX_LAG_S
+AUDIO_SETTLE_S = RUN_SETTLE_S
+AUDIO_FIRST_SETTLE_S = RUN_FIRST_SETTLE_S
+# A frozen line that is ahead of the wall clock moves down this share of each frame (``RunTime``):
+# the step between two frames is then 0.95 / fps, which the look's slack of 0.1 s covers at 1 fps.
+FRAME_SLEW = 0.05
 # A clip reaches back this far before the end of the last one, whatever length was asked, so that
 # audio that came in a burst (a catch-up after a stall) is not skipped. It is the overlap that the
 # speech witness asks for (``OVERLAP_S``): a test holds the two together.
@@ -146,13 +154,14 @@ def media_url(info: dict[str, Any]) -> str:
     return str(max(small, key=lambda f: f.get("height") or 0)["url"])
 
 
-def _run_time(units_per_s: float) -> RunTime:
+def _run_time(units_per_s: float, slew: float = 0.0) -> RunTime:
     """The time rule of this module for a stream of ``units_per_s`` units a second."""
     return RunTime(
         units_per_s,
-        max_lag_s=AUDIO_MAX_LAG_S,
-        settle_s=AUDIO_SETTLE_S,
-        first_settle_s=AUDIO_FIRST_SETTLE_S,
+        max_lag_s=RUN_MAX_LAG_S,
+        settle_s=RUN_SETTLE_S,
+        first_settle_s=RUN_FIRST_SETTLE_S,
+        slew=slew,
     )
 
 
@@ -214,14 +223,14 @@ class _PcmBuffer:
     A run starts with a guess: "the newest sample is from this instant" (each lump gives one: now
     minus the audio fed so far). Until the first clip is handed out the run keeps the least guess,
     so a burst of audio at the start settles, and ``tail`` gives no clip until the guess has stayed
-    put for ``AUDIO_FIRST_SETTLE_S``. The first clip freezes the time of the run: after that, the
+    put for ``RUN_FIRST_SETTLE_S``. The first clip freezes the time of the run: after that, the
     time of a sample never changes in its run, and a new run never starts before the first sample
     that no clip has held, so the stream time does not go back.
 
     A stall makes the stream time fall behind the wall clock. A catch-up after the stall brings
     the lag down again, and nothing is lost. So the buffer does not act on a lag over
-    ``AUDIO_MAX_LAG_S`` at once: it waits until the lag has stopped shrinking for
-    ``AUDIO_SETTLE_S``. A catch-up that gains less than ``CATCH_UP_S`` in that time (under about
+    ``RUN_MAX_LAG_S`` at once: it waits until the lag has stopped shrinking for
+    ``RUN_SETTLE_S``. A catch-up that gains less than ``CATCH_UP_S`` in that time (under about
     1.02 times real time) counts as no catch-up. A second stall while the lag is still over the
     limit is not seen as one: real audio comes in groups with the rhythm of the stream segments,
     and the lag rises by a segment at each group. When the lag has stopped shrinking, the audio
@@ -276,7 +285,7 @@ class _PcmBuffer:
 
         The clip starts earlier when that is needed to hold the audio since the newest clip, and
         ``AUDIO_REACH_BACK_S`` before it. Empty bytes and no time when the run holds no audio, or
-        has not settled (``AUDIO_FIRST_SETTLE_S``).
+        has not settled (``RUN_FIRST_SETTLE_S``).
         """
         size = int(seconds * AUDIO_RATE) * 2
         with self._lock:
@@ -306,8 +315,19 @@ class _FrameStamper:
     group of frames arrives faster than real time). Such a frame is never earlier than its
     settled time and never later than the moment it left the pipe, minus one frame: the frames
     of one burst (the start of a feed, or of a new run) get nearly one time, and the error is
-    at most the length of the burst. After the guess has stayed put ``AUDIO_FIRST_SETTLE_S``
-    the run time freezes and every later frame is exactly ``1/fps`` after the one before.
+    at most the length of the burst: up to 12.7 s at 5 fps (11.7 s at 1 fps) for the first 71
+    (13) frames of a feed, all within about 1.5 s of wall time. A feed that is opened again in
+    the middle of a watch has that start-up too: a liftoff in the first group after the re-open
+    can be mis-timed by up to that much, and a look sees one or two frames during the burst.
+    A new run can also start in the middle of a group (a skip ends at some frame): the rest of
+    that group is stamped like a burst, at most one group (about 5 s) late and almost at one time.
+
+    After the guess has stayed put ``RUN_FIRST_SETTLE_S`` the run time freezes and every later
+    frame is exactly ``1/fps`` after the one before, except that a frozen line that is ahead of
+    the wall clock (a stamp after its arrival, where the run froze late in the saw-tooth of the
+    lag) slews down: each frame is ``(1 - FRAME_SLEW) / fps`` after the one before until the
+    line is at the least guess. The total move is at most the size of the saw-tooth (about 5 s
+    on a live stream, converged in about 100 s of video); it does not repeat.
 
     The times of a feed rise by at least one microsecond from frame to frame, also when the
     clock goes back. One reader thread calls it: it takes no lock.
@@ -315,7 +335,7 @@ class _FrameStamper:
 
     def __init__(self, fps: float, clock: Callable[[], datetime]) -> None:
         self._clock = clock
-        self._time = _run_time(fps)
+        self._time = _run_time(fps, FRAME_SLEW)
         self._count = 0  # frames stamped so far
         self._last: datetime | None = None
 
@@ -397,24 +417,29 @@ def _pump(
             on_end()
 
 
-def _reap(proc: Any, deadline: float) -> None:
-    """Wait for ``proc`` to end until ``deadline`` (a ``time.monotonic`` value); if it is still
-    alive, kill it and wait for it. A fake without ``wait`` is only killed when it is alive."""
-    wait = getattr(proc, "wait", None)
+def _now() -> float:
+    """The clock of ``close``; a test replaces it."""
+    return time.monotonic()
+
+
+def _try(call: Callable[[], Any]) -> None:
     try:
-        if wait is None:
-            if proc.poll() is None:
-                proc.kill()
-            return
-        try:
-            wait(timeout=max(0.0, deadline - time.monotonic()))
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        proc.kill()
-        wait(timeout=CLOSE_WAIT_S)
+        call()
     except Exception:  # noqa: BLE001, S110
         pass
+
+
+def _wait_all(procs: Sequence[Any], deadline: float) -> list[Any]:
+    """Wait for each process until ``deadline`` (a ``_now`` value) and return those still alive."""
+    alive = []
+    for proc in procs:
+        try:
+            proc.wait(timeout=max(0.0, deadline - _now()))
+        except subprocess.TimeoutExpired:
+            alive.append(proc)
+        except Exception:  # noqa: BLE001, S110
+            pass
+    return alive
 
 
 class YtDlpStream:
@@ -603,25 +628,24 @@ class YtDlpStream:
         """Stop every ``ffmpeg``, end every feed (no subscriber runs again) and leave no process
         and no thread behind.
 
-        Each process gets ``CLOSE_WAIT_S`` (all together) to end after ``terminate``; one that is
-        still alive is killed, and every process is waited for, so none stays as a zombie. A
-        reader thread ends when its pipe closes, which is when the process is gone: the threads
-        get ``CLOSE_WAIT_S`` in all, not each, and a thread of a dead process ends at once.
+        Every process gets ``terminate`` and then ``CLOSE_WAIT_S`` (all together) to end. Each
+        one that is still alive is killed and waited for (``CLOSE_WAIT_S`` for all of them), so
+        none stays as a zombie. A reader thread ends when its pipe closes, which is when the
+        process is gone: the threads get ``CLOSE_WAIT_S`` in all. The worst case is three times
+        ``CLOSE_WAIT_S``; with processes that end at once it is a few milliseconds.
         """
         for feed in self._feeds.values():
             feed.finish()
         procs = list(self._procs.values())
         for proc in procs:
-            try:
-                proc.terminate()
-            except Exception:  # noqa: BLE001, S110
-                pass
-        deadline = time.monotonic() + CLOSE_WAIT_S
-        for proc in procs:
-            _reap(proc, deadline)
-        deadline = time.monotonic() + CLOSE_WAIT_S
+            _try(proc.terminate)
+        alive = _wait_all(procs, _now() + CLOSE_WAIT_S)
+        for proc in alive:
+            _try(proc.kill)
+        _wait_all(alive, _now() + CLOSE_WAIT_S)
+        deadline = _now() + CLOSE_WAIT_S
         for thread in [*self._threads, *(t.thread for t in self._stderr.values())]:
-            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            thread.join(timeout=max(0.0, deadline - _now()))
         self._procs.clear()
         self._stderr.clear()
         self._feeds.clear()

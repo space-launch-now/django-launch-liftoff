@@ -16,7 +16,6 @@ import queue
 import random
 import subprocess
 import threading
-import time
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -75,18 +74,22 @@ class FakeProc:
     def __init__(self, pipe: LivePipe) -> None:
         self.stdout, self.stderr = pipe, io.BytesIO()
         self.pipe, self.ended = pipe, False
+        self.calls: list[str] = []
 
     def poll(self):
         return 0 if self.ended else None
 
     def terminate(self):
+        self.calls.append("terminate")
         self.ended = True
         self.pipe.end()
 
     def kill(self):
+        self.calls.append("kill")
         self.terminate()
 
     def wait(self, timeout=None):
+        self.calls.append("wait")
         return 0
 
 
@@ -197,22 +200,23 @@ def test_after_the_start_up_the_frames_of_a_group_are_one_frame_period_apart(liv
     run_time = settled_run_time(stamps, rate)
     settled = round(20 * rate)  # past the start-up burst and the first settle time
     gaps = [b - a for a, b in zip(stamps[settled:], stamps[settled + 1 :], strict=False)]
-    assert gaps and all(abs(g - 1 / rate) < 2 * MICRO for g in gaps), max(gaps)
+    # A gap is 1/fps; it is 0.95/fps for the few frames of a slew (the line was a little ahead).
+    assert gaps and all(0.95 / rate - 2 * MICRO <= g <= 1 / rate + 2 * MICRO for g in gaps)
+    exact = round(60 * rate)  # after that the line has converged: no slew is left
+    assert all(abs(g - 1 / rate) < 2 * MICRO for g in gaps[exact - settled :]), max(gaps)
     assert all(
-        abs(s - (run_time + n / rate)) < 2 * MICRO for n, s in enumerate(stamps[settled:], settled)
+        abs(s - (run_time + n / rate)) < 2 * MICRO for n, s in enumerate(stamps[exact:], exact)
     )
 
 
 @pytest.mark.parametrize("rate", [5.0, 1.0])
-def test_a_feed_never_goes_back_and_a_stamp_is_never_after_its_arrival(live, rate):
+def test_a_feed_never_goes_back_and_no_stamp_is_after_its_arrival_in_the_start_up_shape(live, rate):
+    """A guard for the measured start-up shape only (the arrival stamps of before hold it too);
+    the saw-tooth is in ``test_a_frozen_line_that_is_ahead_slews_down...``."""
     item = live(rate)
     measured(item, rate, groups=30)
     stamps, arrivals = item.stamps(rate), item.arrivals(rate)
     assert all(b > a for a, b in zip(stamps, stamps[1:], strict=False))  # strictly rising
-    # (A guard: the arrival stamps of before hold it too.) A frame left the pipe after its
-    # picture: no stamp is later than its arrival. (After the run
-    # time froze, a later and lower guess can leave a stamp within the spread of the arrival
-    # delay of its arrival; the measured shapes here stay under it.)
     assert all(s <= a + 2 * MICRO for s, a in zip(stamps, arrivals, strict=True))
 
 
@@ -228,7 +232,7 @@ def test_the_start_up_error_is_at_most_the_burst_and_never_early(live, rate):
     errors = [s - (run_time + n / rate) for n, s in enumerate(stamps)]
     assert min(errors) > -2 * MICRO
     assert 0 < max(errors) <= 14.4 + 0.1
-    assert all(e < 2 * MICRO for e in errors[round(20 * rate) :])  # nothing is left after settling
+    assert all(e < 2 * MICRO for e in errors[round(60 * rate) :])  # nothing is left after settling
 
 
 def test_a_delivered_frame_never_changes_its_time(live):
@@ -250,13 +254,17 @@ def test_a_group_each_five_seconds_is_not_a_stall_for_twenty_minutes(live):
     for k in range(300):
         item.group(5.0, 6.2 + SEGMENT_S * k + rng.uniform(0.0, 1.0), 25)
     stamps, arrivals = item.stamps(), item.arrivals()
-    settled = 200
-    gaps = {round(b - a, 5) for a, b in zip(stamps[settled:], stamps[settled + 1 :], strict=False)}
-    assert gaps == {0.2}, gaps
-    # A stamp is at most the spread of the delay (1 s) ahead of its arrival, once the run time is
-    # frozen, and at most one group behind.
+    gaps = [b - a for a, b in zip(stamps[100:], stamps[101:], strict=False)]
+    # The line slews down (0.19 s steps) each time a group is faster than all before: at most the
+    # 1 s of the delay spread in all, and then it stays at 0.2 s.
+    assert min(gaps) >= 0.19 - 2 * MICRO and max(gaps) <= 0.2 + 2 * MICRO
+    assert sum(0.2 - g for g in gaps) <= 1.0
+    assert all(abs(g - 0.2) < 2 * MICRO for g in gaps[-500:])
+    # After the first minutes no stamp is after its arrival by more than one slew step, and the
+    # newest of a group is at most one group behind.
+    settled = 1000
     behind = [a - s for a, s in zip(arrivals[settled:], stamps[settled:], strict=True)]
-    assert -1.0 <= min(behind) and max(behind) <= 6.5, (min(behind), max(behind))
+    assert -0.01 - 2 * MICRO <= min(behind) and max(behind) <= 6.5, (min(behind), max(behind))
 
 
 # --- Hard point 3: a stall that catches up keeps the run, a skip starts one new run ----------
@@ -318,6 +326,168 @@ def test_a_skip_starts_one_new_run_and_the_stamps_do_not_go_back(live):
     assert max(old_line) <= 40.0 + 2 * SEGMENT_S + 2.0
 
 
+# --- The saw-tooth of the lag, slow and fast streams, a skip in the middle of a group ---------
+
+TOOTH = 75  # segments in one saw-tooth: the lag rises 0.8 s a minute for 6 minutes (0.0667 s a
+# segment), then two segments arrive together (a group of 50 frames at 5 fps) and it drops 4.9 s
+
+
+def sawtooth_groups(segments: int, first: int = 0) -> list[tuple[float, int]]:
+    """``(wall second, segments)`` for ``segments`` segments of the measured saw-tooth, starting
+    at position ``first`` of the tooth (0 is the low point of the lag, 72 the high point)."""
+    out: list[tuple[float, int]] = []
+    for s in range(segments):
+        j = (s + first) % TOOTH
+        if j == TOOTH - 2:
+            continue  # this segment comes together with the next one
+        out.append((SEGMENT_S * s + 6.2 + (0.8 / 12) * j, 2 if j == TOOTH - 1 else 1))
+        if j == TOOTH - 1:
+            out[-1] = (SEGMENT_S * s + 6.2, 2)
+    return out
+
+
+def play(item: Live, rate: float, groups: list[tuple[float, int]]) -> None:
+    for at, segments in groups:
+        item.group(rate, at, round(segments * SEGMENT_S * rate))
+
+
+def late_by(item: Live, rate: float) -> list[float]:
+    """Stamp minus arrival of each frame: positive when a frame is stamped after it arrived."""
+    stamps, arrivals = item.stamps(rate), item.arrivals(rate)
+    return [s - a for s, a in zip(stamps, arrivals, strict=True)]
+
+
+def moved_down(stamps: list[float], rate: float, after: int) -> float:
+    """How far the line moved down in all: what the steps lack of 1/rate."""
+    return sum(
+        1 / rate - (b - a) for a, b in zip(stamps[after:], stamps[after + 1 :], strict=False)
+    )
+
+
+@pytest.mark.parametrize("first", [0, 72], ids=["from_the_low_point", "from_the_high_point"])
+def test_a_frozen_line_that_is_ahead_slews_down_to_the_least_guess_over_a_few_teeth(live, first):
+    """Seven teeth (44 minutes) at 5 fps, in one run. From the high point the run froze 4.8 s late:
+    the first double group puts the stamps up to 4.2 s after their arrival, and the line slews
+    down at ``FRAME_SLEW`` of a frame. It stops where it meets the guess, which rises again, so it
+    is still a little ahead at the next drop: the excess shrinks by about half at each tooth
+    (4.2, 1.5, 0.7, 0.4, 0.2, 0.1, 0.04 s) and is under one slew step plus 0.05 s after the
+    sixth. From the low point the line is never ahead."""
+    item = live(5.0)
+    play(item, 5.0, sawtooth_groups(7 * TOOTH, first))
+    stamps, ahead = item.stamps(), late_by(item, 5.0)
+    gaps = [b - a for a, b in zip(stamps[100:], stamps[101:], strict=False)]
+    assert all(b > a for a, b in zip(stamps, stamps[1:], strict=False))
+    assert min(gaps) >= (1 - ytdlp.FRAME_SLEW) / 5.0 - 2 * MICRO  # the smallest gap: 0.19 s
+    assert max(gaps) <= 0.2 + 2 * MICRO  # the largest gap: 0.2 s
+    assert jumps(stamps) == []  # one run
+    tooth = TOOTH * 25
+    worst = [max(ahead[k * tooth : (k + 1) * tooth]) for k in range(7)]
+    total = moved_down(stamps, 5.0, 100)
+    if first == 0:
+        assert max(worst) <= 0.0 and total < 0.5  # never ahead: nothing to follow
+        return
+    assert 3.0 < worst[0] < 5.5 and 4.0 < total < 5.5  # the size of the saw-tooth
+    assert all(b < a for a, b in zip(worst, worst[1:], strict=False)), worst
+    assert worst[1] <= 1.6 and worst[3] <= 0.5 and worst[6] <= 0.05, worst
+
+
+@pytest.mark.parametrize("first", [0, 72], ids=["from_the_low_point", "from_the_high_point"])
+def test_a_look_gets_frames_one_second_apart_while_a_1_fps_line_slews(live, first):
+    """The slew makes the step 0.95 s at 1 fps. A look for 4 frames 1.0 s apart (its slack is
+    ``FRAME_SLACK_S``) still gets 4 frames: 0.95 s apart while the line slews, 1.0 s after."""
+    item = live(1.0)
+    witness = LookWitness(
+        item.feeds[1.0], object(), SpendMeter({}, Decimal("1")), EngineParams(), now=lambda: NET
+    )
+    looks: list[list[float]] = []
+
+    def on_frame(frame):
+        picked = witness._frames_for(frame)
+        looks.append([(f.taken_at - NET).total_seconds() for f in picked] if picked else [])
+
+    item.feeds[1.0].subscribe(on_frame)
+    play(item, 1.0, sawtooth_groups(3 * TOOTH, first))
+    item.settle()
+    made = [look for look in looks[100:] if look]
+    steps = [b - a for look in made for a, b in zip(look, look[1:], strict=False)]
+    assert len(made) > 0.9 * len(looks[100:]) and all(len(look) == 4 for look in made)
+    assert all(0.95 - 2 * MICRO <= step <= 1.0 + 2 * MICRO for step in steps)
+    assert (min(steps) < 0.96) == (first == 72)  # a slew happened only from the high point
+
+
+@pytest.mark.parametrize(
+    "e", [-0.01, -0.001, 0.001, 0.01], ids=["fast1", "fast01", "slow01", "slow1"]
+)
+def test_a_stream_that_runs_fast_or_slow_over_twenty_minutes_stays_in_one_run(live, e):
+    """Groups each 5 s x (1 + e) for 20 minutes. A fast stream (the lag falls 0.05 s a group at
+    1 %) is followed down by the slew (up to 5 % of a frame, more than the 1 % of the stream), so
+    no frame is after its arrival by more than one slew step. A slow stream lets the lag grow
+    (12 s at 1 % after 20 minutes: under the limit of 15 s): one run, every gap 1/fps."""
+    item = live(5.0)
+    for k in range(240):
+        item.group(5.0, 6.2 + SEGMENT_S * (1 + e) * k, 25)
+    stamps, ahead = item.stamps(), late_by(item, 5.0)
+    gaps = [b - a for a, b in zip(stamps[100:], stamps[101:], strict=False)]
+    assert jumps(stamps) == [] and min(gaps) >= 0.19 - 2 * MICRO and max(gaps) <= 0.2 + 2 * MICRO
+    if e == -0.01:
+        # Only the few frames at the end of a group are ahead, and each moves the line by one
+        # slew step: the line settles 0.5 s ahead of arrival, where those frames give 0.05 s a
+        # group (the drift of the stream).
+        assert 0.2 < max(ahead[200:]) <= 0.6 and min(gaps) < 0.2 - 1e-4
+        assert moved_down(stamps, 5.0, 100) == pytest.approx(0.05 * 235, rel=0.1)
+    else:
+        assert max(ahead[200:]) <= ytdlp.FRAME_SLEW / 5.0 + 2 * MICRO
+        if e < 0:
+            assert moved_down(stamps, 5.0, 100) == pytest.approx(1.2, rel=0.15)  # all of it
+        else:
+            assert all(abs(g - 0.2) < 2 * MICRO for g in gaps)  # nothing to follow down
+
+
+def test_a_stream_that_truly_runs_slow_gets_one_new_run_and_a_forward_jump(live):
+    """The fallback (no upward slew): 1 % slow reaches the 15 s limit after about 25 minutes. When
+    the lag has stayed over it for ``RUN_SETTLE_S`` without shrinking, one new run starts and the
+    times jump forward by about the limit."""
+    item = live(5.0)
+    for k in range(480):  # 40 minutes
+        item.group(5.0, 6.2 + SEGMENT_S * 1.01 * k, 25)
+    stamps = item.stamps()
+    ((at, size),) = jumps(stamps)
+    assert ytdlp.RUN_MAX_LAG_S - 1.0 <= size <= ytdlp.RUN_MAX_LAG_S + ytdlp.RUN_SETTLE_S
+    assert all(b > a for a, b in zip(stamps, stamps[1:], strict=False))
+
+
+def skipped_in_a_group(phase: float):
+    """Even frames for 60 s, then a skip of 40 s and groups of 25 frames each 5.1 s (the lag rises
+    0.1 s a group, so the settle time ends at the first frame of a group), the first at
+    ``100 + phase``: the stamps."""
+    now = {"s": 0.0}
+    stamper = ytdlp._FrameStamper(5.0, lambda: NET + timedelta(seconds=now["s"]))
+    stamps = []
+    times = [0.2 * i for i in range(300)]
+    for k in range(14):
+        times += [100.0 + phase + 5.1 * k + SPREAD_S * i for i in range(25)]
+    for t in times:
+        now["s"] = t
+        stamps.append((stamper() - NET).total_seconds())
+    return stamps
+
+
+def test_a_new_run_that_starts_in_the_middle_of_a_group_collapses_the_rest_of_it_by_one_group():
+    """The bound: the frames of the group after the start of the new run are stamped like a burst
+    (almost one time, late by up to the group, 5 s); the frames of the next group are exact."""
+    worst = 0.0
+    for phase in [0.2 * i for i in range(25)]:
+        stamps = skipped_in_a_group(phase)
+        ((at, _),) = jumps(stamps, after=250)
+        run_time = stamps[-1] - (len(stamps) - 1) * 0.2
+        errors = [s - (run_time + n * 0.2) for n, s in enumerate(stamps) if n >= at]
+        assert all(b > a for a, b in zip(stamps, stamps[1:], strict=False))
+        assert max(errors) <= SEGMENT_S + 0.2, (phase, max(errors))  # at most one group
+        assert all(e < 2 * MICRO + 0.0 for e in errors[round(SEGMENT_S * 5) * 2 :])  # exact then
+        worst = max(worst, max(errors))
+    assert worst > 1.0  # a skip can end in the middle of a group: the case is real
+
+
 # --- Hard point 5: two feeds on one stream stamp the same picture alike ----------------------
 
 
@@ -346,8 +516,11 @@ def test_the_same_picture_gets_nearly_the_same_time_in_a_1_fps_and_a_5_fps_feed(
     rng = random.Random(3)
     item = two_feeds(live, lambda k: rng.uniform(0, 1.0), lambda k: rng.uniform(0, 1.0))
     diffs = feed_differences(item)
-    assert max(diffs) - min(diffs) < 2 * MICRO  # one constant, not a new value at each group
-    assert abs(diffs[0]) <= 1.0 + 0.16 + 0.01
+    # Each line slews down to the least delay it sees, so the difference changes only while a
+    # line moves; in the last groups of the run both lines have converged: one constant.
+    last = diffs[-30:]
+    assert max(last) - min(last) < 0.05  # the late minimum of one delay may still move a line
+    assert max(abs(d) for d in diffs) <= 1.0 + 0.16 + 0.01
 
 
 def test_one_feed_that_always_arrives_first_is_a_constant_difference_not_a_group(live):
@@ -425,34 +598,35 @@ class CountingDetector:
         return int(jpeg[2:10]) == self.fire_at
 
 
-def test_the_real_wire_witness_reads_the_picture_times_and_holds_in_frame_time(live):
-    """``wires.py`` (read only): a 5 fps feed polled every 0.2 s of wall time, as ``run`` does.
-    Every pulse has the picture time of a frame, the pulses are at least ``PULSE_EVERY_S`` of
-    frame time apart, and the wire that fired on a frame is on for exactly ``hold_s`` of frame
-    time after it, also for frames of one group. The witness gives one pulse for each step, so a
-    group gives one or two pulses, not one a second."""
+def test_the_real_wire_witness_pulses_each_second_of_picture_time_and_holds_in_frame_time(live):
+    """``wires.py`` (read only, with ``pulses()`` of PR #52): a 5 fps feed polled every 0.2 s of
+    wall time, as ``run`` does. Every pulse has the picture time of a frame. After the start-up
+    the pulses are exactly ``PULSE_EVERY_S`` of frame time apart, a group of 25 frames gives 5
+    pulses, and a fire adds one pulse at its frame (the cadence counts from it). The wire that
+    fired on a frame is on for exactly ``hold_s`` of frame time after it."""
     item = live(5.0)
-    groups = 12
-    fire_at = 22 + 50 + 25 * 6 + 19  # the 20th frame of the sixth group after the start-up
+    groups = 16
+    fire_at = 22 + 50 + 25 * 12 + 19  # the 20th frame of the twelfth group after the start-up
     witness = LightWitness(item.feeds[5.0], CountingDetector(fire_at), now=lambda: NET)
     arrivals = arrival_times(5.0, groups)
-    events = [(t, "frame") for t in arrivals] + [(0.2 * i, "poll") for i in range(1, 400)]
+    events = [(t, "frame") for t in arrivals] + [(0.2 * i, "poll") for i in range(1, 600)]
     pulses = []
     for at, kind in sorted(events, key=lambda e: e[0]):
         if kind == "frame":
             item.group(5.0, at, 1, 0.0)
         else:
             item.settle()
-            pulse = witness.step()
-            if pulse is not None:
-                pulses.append(pulse)
+            pulses += witness.pulses()
     stamps = item.stamps(5.0)
+    fired = stamps[fire_at]
     times = [(p.frame_at - NET).total_seconds() for p in pulses]
     assert all(any(abs(t - s) < MICRO for s in stamps) for t in times)
-    assert all(b - a >= PULSE_EVERY_S - MICRO for a, b in zip(times, times[1:], strict=False))
-    assert groups <= len(pulses) <= 2 * groups + 2
-    fired = stamps[fire_at]
-    assert any(p.value["on"] for p in pulses)
+    after = [t for t in times if t >= stamps[300]]  # past the start-up and any slew
+    gaps = [b - a for a, b in zip(after, after[1:], strict=False)]
+    odd = [(a, b) for a, b in zip(after, after[1:], strict=False) if abs(b - a - 1.0) > 2 * MICRO]
+    assert all(abs(b - fired) < MICRO for _, b in odd) and len(odd) == 1, odd  # the fire pulse
+    assert len(after) >= (len(stamps) - 300) / 5 - 2 and max(gaps) <= PULSE_EVERY_S + 2 * MICRO
+    assert any(abs(t - fired) < MICRO for t in times)
     for pulse, t in zip(pulses, times, strict=True):
         assert pulse.value["on"] == (0 <= t - fired < witness.hold_s)
 
@@ -494,15 +668,26 @@ class StubbornPipe:
     read = read1
 
 
-class StubbornProc:
-    """A process that ignores ``terminate``, records what is done to it, and is reaped only by a
-    ``wait`` after the kill."""
+class FakeMonotonic:
+    """The clock of ``close``: it moves only when a process waits, so no test reads real time."""
 
     def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class StubbornProc:
+    """A process that ignores ``terminate`` and ends only after ``kill``. ``wait`` is a wait on
+    the fake clock: it records its timeout and moves the clock by it when the process is alive."""
+
+    def __init__(self, clock: FakeMonotonic) -> None:
+        self.clock = clock
         self.pipe = StubbornPipe()
         self.stdout, self.stderr = self.pipe, StubbornPipe()
         self.calls: list[str] = []
-        self.reaped = False
+        self.timeouts: list[float] = []
 
     def poll(self):
         return 0 if self.pipe.dead.is_set() else None
@@ -517,14 +702,15 @@ class StubbornProc:
 
     def wait(self, timeout=None):
         self.calls.append("wait")
-        if not self.pipe.dead.wait(timeout):
+        self.timeouts.append(timeout)
+        if not self.pipe.dead.is_set():
+            self.clock.now += timeout
             raise subprocess.TimeoutExpired("ffmpeg", timeout)
-        self.reaped = True
         return -9
 
 
-def stubborn_stream(count: int):
-    procs = [StubbornProc() for _ in range(count)]
+def stubborn_stream(count: int, clock: FakeMonotonic):
+    procs = [StubbornProc(clock) for _ in range(count)]
     runner = lambda args, timeout: SimpleNamespace(  # noqa: E731
         returncode=0, stderr="", stdout=json.dumps({"live_status": "is_live", "url": "u"})
     )
@@ -536,25 +722,24 @@ def stubborn_stream(count: int):
     return stream, spawned
 
 
-def test_close_kills_the_process_that_ignores_terminate_and_waits_for_it():
-    stream, procs = stubborn_stream(2)
-    started = time.monotonic()
+def test_close_kills_the_process_that_ignores_terminate_and_waits_for_it(monkeypatch):
+    clock = FakeMonotonic()
+    monkeypatch.setattr(ytdlp, "_now", clock)
+    stream, procs = stubborn_stream(2, clock)
     stream.close()
-    took = time.monotonic() - started
-    assert all(p.reaped for p in procs), [p.calls for p in procs]
-    assert all(p.calls.index("kill") < len(p.calls) - 1 and p.calls[-1] == "wait" for p in procs)
-    # All the processes share one wait, and the threads end at once when the pipes close: not
-    # a second for each process and each thread (4 s for two feeds before).
-    assert took < 2.5, took
+    for proc in procs:  # terminate, a wait that times out, kill, then a wait that reaps it
+        assert proc.calls == ["terminate", "wait", "kill", "wait"], proc.calls
+    # All the processes share one wait after terminate, and one after kill (fake seconds).
+    first = [proc.timeouts[0] for proc in procs]
+    assert sum(first) <= ytdlp.CLOSE_WAIT_S + 1e-9, first
+    assert all(proc.timeouts[1] <= ytdlp.CLOSE_WAIT_S for proc in procs)
     assert not any(t.is_alive() for t in stream._threads)
 
 
-def test_close_does_not_wait_when_the_processes_end_at_once(live):
+def test_close_does_not_kill_and_waits_once_when_the_processes_end_at_once(live):
     item = live(1.0, 5.0)
-    started = time.monotonic()
     item.close()
-    assert time.monotonic() - started < 0.5
-    assert all(p.ended for p in item.procs)
+    assert [proc.calls for proc in item.procs] == [["terminate", "wait"]] * 2
     assert not any(t.is_alive() for t in item.stream._threads)
 
 
