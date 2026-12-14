@@ -75,10 +75,9 @@ AUDIO_REACH_BACK_S = 10.0
 AUDIO_TROUGH_WINDOW_S = RUN_SETTLE_S
 # The older troughs that the recent ones are compared with: the span before the window.
 AUDIO_BASE_SPAN_S = 30.0
-# A trough this much over the older ones is a rise: a skip, or a catch-up that is under way. Less
-# than the jitter of a segment group (about 0.8 s) and the saw-tooth of the least lag cannot be
-# told from a skip; more than a late segment of a few seconds cannot be told from a skip either,
-# so a skip under this is accepted (see ``_SkipWatch``).
+# A trough this much over the older ones is a rise: a skip, or a catch-up that is under way. The
+# jitter of the groups alone moves a trough by about 0.8 s, and a segment that comes late lifts it
+# for a moment, so a skip under this is accepted (see ``_SkipWatch``).
 AUDIO_SKIP_MIN_S = 3.0
 # A further rise of the trough by this much, while a rise is being watched, is a second stall:
 # the wait for the catch-up starts again.
