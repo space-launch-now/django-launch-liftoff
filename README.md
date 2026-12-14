@@ -356,9 +356,11 @@ works unchanged:
   such data). `speech_note` is one plain line of why. The verdict uses the phrase lists and the
   `read` and `countdown` pulses of the speech witness, no model call, and only what was heard before
   the notice went out; speech that comes later changes nothing and sends no second notice. The
-  window is 15 s before to 10 s after the frame of the call (audio and frames are two time lines,
-  measured 0.4 to 1.6 s apart, and a commentator speaks a few seconds either side of the first
-  movement). The phrase lists are English, and so is the transcriber's default language (`"en"`).
+  window for words that name another event is 15 s before to 10 s after the frame of the call
+  (audio and frames are two time lines, measured 0.4 to 1.6 s apart, and a commentator speaks a few
+  seconds either side of the first movement). Words that agree count only from 6 s before the
+  frame to 10 s after it: a bare "liftoff" in early talk ("ten seconds to liftoff") must not agree,
+  and the audio runs later than the frames, so real words land after the frame. The phrase lists are English, and so is the transcriber's default language (`"en"`).
 
 The row keeps them in the columns and JSON it already had, so `retry_notification` and
 `retry_event_notification` send the same notice: the picture of a liftoff or a scrub in
@@ -383,13 +385,32 @@ A replay never touches a live row. It always makes a new row of its own, with th
 number for the key (the highest attempt of any row, replay or live, plus one), so an older row,
 live or replay, never refuses it and two kept replays of one key both run. The only refusal is a
 watch that is running for the key (the database allows one `watching` row for a key); a replay
-leaves that row alone. In the other direction, a live watch that finds a replay row still
-`watching` (a replay that died) closes it as `host_closed` and starts its own row. Attempt numbers
-of live rows can therefore have gaps. Nothing in the app assumes they do not.
+leaves that row alone. Attempt numbers of live rows can therefore have gaps. Nothing in the app
+assumes they do not.
 
-A replay still writes the `LiftoffCall` rows of its calls, on its own detection row; it writes no
-truth. A host notifier that sends to real people must look at `Notification.replay` and decide
-(`liftoff_replay --notifier` is how a replay sends at all).
+What blocks and what does not:
+
+- With `--keep` the command does not wrap the run in one transaction: the rows commit as a live
+  watch commits them. Nothing waits on the replay, a live watch of the same key sees the marked row
+  and skips it, and a replay that dies leaves a `watching` replay row that the next live watch of
+  the key closes as `host_closed` before it starts its own row.
+- Without `--keep` one open transaction holds the whole run, so it can roll back and keep nothing.
+  The row is not visible to any other connection, and on PostgreSQL a live watch of the same key
+  that inserts its own row during the run waits for the run to end. So the command refuses to start
+  when `--net` is within 2 hours of the real time now, before or after (`NEAR_NOW_HOURS` in
+  `liftoff_replay.py`), unless `--allow-near-now` is given: a replay of a launch in its live window
+  has no use. A replay of a launch with a `--net` farther away, or any replay with `--keep`, does
+  not meet a live watch.
+- A live watch whose insert still fails on the unique key with no `watching` row to be seen (a row
+  that has not committed) does not crash. It reads again once, then returns a refusal (no outcome,
+  no steps, detail `contended`), the same shape as a lease held by another watch. The host's
+  supervisor sees a watch that did not run and starts it again at its next tick.
+
+`liftoff_replay` stores no event rows (`store_events=False`), so the command writes no `LiftoffCall`
+or score row. A host that calls `run_modes_watch(replay=True)` with the default writes the calls of
+the replay, and their scores, on the replay's own detection row and never on a live row. A replay
+writes no truth. A host notifier that sends to real people must look at `Notification.replay` and
+decide (`liftoff_replay --notifier` is how a replay sends at all).
 
 ### The log of a watch
 

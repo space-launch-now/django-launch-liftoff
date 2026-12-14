@@ -21,8 +21,9 @@ witness) and the ``read`` and ``countdown`` pulses of the witness. There is no s
   sound, or the witness was not started).
 * ``""``: a row with no such data.
 
-The window around the call is ``WINDOW_BEFORE_S`` before to ``WINDOW_AFTER_S`` after the frame of
-the call. Audio and frames are two time lines (the live run measured 0.4 to 1.6 s between them),
+The window for contrary words is ``WINDOW_BEFORE_S`` before to ``WINDOW_AFTER_S`` after the frame
+of the call; agreeing words count only from ``AGREE_BEFORE_S`` before it (see the constant).
+Audio and frames are two time lines (the live run measured 0.4 to 1.6 s between them),
 and a commentator speaks before the first visible movement (ignition calls, "hold, hold, hold")
 or just after it, by a few seconds; a window of seconds, not one second, keeps the verdict from
 swinging on that offset. The after side only holds what was heard before the notice.
@@ -50,6 +51,7 @@ __all__ = [
     "HEARD_LINES",
     "NOT_RUN",
     "SILENT",
+    "AGREE_BEFORE_S",
     "WINDOW_AFTER_S",
     "WINDOW_BEFORE_S",
     "Commentary",
@@ -65,8 +67,14 @@ NOT_RUN = "not_run"
 HEARD_LINES = 6  # lines of commentary in a notice
 HEARD_CHARS = 160  # characters in one line
 HEARD_BACK_S = 90.0  # no line older than this before the call
-WINDOW_BEFORE_S = 15.0
+WINDOW_BEFORE_S = 15.0  # contrary words count from this far before the frame of the call
 WINDOW_AFTER_S = 10.0
+# Agreeing words count from this far before the frame, a shorter reach than the contrary words.
+# The phrase lists match a word like "liftoff" in any sentence ("ten seconds to liftoff, we are
+# go"), so early talk must not agree. Commentators say the word ahead of the event only by a
+# moment, and the audio time line runs later than the frame line, so the real words land after
+# the frame of the call, not long before it.
+AGREE_BEFORE_S = 6.0
 _KEEP_S = 150.0  # the log keeps this much speech behind the newest word
 _SILENT_LOOKBACK_S = 60.0
 COUNT = "count"  # the kind of a ``countdown`` pulse of the speech witness (a spoken count)
@@ -242,7 +250,8 @@ def judge(
         return _judge_no_call(heard, lines, anchor)
     hits = _hits(lines, heard_pulses, anchor)
     expected = _EXPECTED.get(call_kind)
-    same = [(t, k) for t, k in hits if k == expected]
+    agree_from = anchor - timedelta(seconds=AGREE_BEFORE_S)
+    same = [(t, k) for t, k in hits if k == expected and t >= agree_from]
     other = _contrary_hits(call_kind, hits, anchor)
     if same and (not other or same[-1][0] >= other[-1][0]):
         when, kind = min(same, key=lambda h: abs((h[0] - anchor).total_seconds()))

@@ -190,6 +190,31 @@ def test_liftoff_words_four_seconds_either_side_of_the_frame_agree():
         assert said.verdict == "agrees", offset
 
 
+def test_early_liftoff_talk_does_not_agree_but_talk_at_the_call_does():
+    # The call is at offset 20. The words are made-up lines; "liftoff" is in a bare sentence.
+    early = "ten seconds to liftoff, we are go"
+    for offset, verdict in ((6, "silent"), (12, "silent"), (15, "agrees"), (23, "agrees")):
+        said = judge("liftoff", at(20), say(early, offset), [], ran=True)
+        assert said.verdict == verdict, offset
+    both = say(early, 6) + say(early, 12)
+    assert judge("liftoff", at(20), both, [], ran=True).verdict == "silent"
+
+
+def test_early_words_still_disagree_over_the_longer_window():
+    said = judge("liftoff", at(20), say("we are in a hold", 6), [], ran=True)  # 14 s before
+    assert said.verdict == "disagrees"
+
+
+@pytest.mark.parametrize(
+    ("kind", "words"),
+    [("hold", "we are in a hold"), ("scrub", "the launch is scrubbed")],
+)
+def test_the_short_agree_window_holds_for_hold_and_scrub_too(kind, words):
+    assert judge(kind, at(20), say(words, 6), [], ran=True).verdict == "silent"  # 14 s before
+    assert judge(kind, at(20), say(words, 15), [], ran=True).verdict == "agrees"  # 5 s before
+    assert judge(kind, at(20), say(words, 23), [], ran=True).verdict == "agrees"  # 3 s after
+
+
 # --- The log ------------------------------------------------------------------------------------
 
 
@@ -233,7 +258,7 @@ def listen(lines, *, audio=True):
 @pytest.mark.parametrize(
     ("lines", "audio", "verdict"),
     [
-        ([(-12, "and we have liftoff")], True, "agrees"),
+        ([(-3, "and we have liftoff")], True, "agrees"),
         ([(-12, "we are in a hold")], True, "disagrees"),
         ([(-12, "good evening from the pad")], True, "silent"),
         ([], False, "not_run"),

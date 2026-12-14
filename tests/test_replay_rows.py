@@ -188,3 +188,26 @@ def test_a_kept_replay_writes_no_truth_or_score_row_and_its_calls_stay_on_its_ow
     assert LiftoffCall.objects.filter(detection=replay_row).count() == 1
     assert LiftoffTruth.objects.count() == 0
     assert LiftoffScore.objects.filter(detection=live_row).count() == live_scores
+
+
+def test_a_live_begin_that_loses_the_race_is_refused_and_tries_again_at_its_tick(live, monkeypatch):
+    """The insert fails on the unique key, but no ``watching`` row is visible (the other row has
+    not committed). The watch does not crash: it returns a refusal with outcome None, and the next
+    tick starts normally."""
+    from django.db import IntegrityError
+
+    from launch_liftoff.engine import persist
+
+    def lost(spec_key_now, *args, **kwargs):
+        raise IntegrityError("UNIQUE constraint failed")
+
+    monkeypatch.setattr(persist, "new_row", lost)
+    race = Launch(-60, LIFTOFF)
+    result = race.run()
+
+    assert result.outcome is None and result.steps == 0
+    assert race.sent == [] and rows() == []
+
+    monkeypatch.undo()
+    tick = Launch(-60, LIFTOFF)
+    assert tick.run().outcome == "liftoff"

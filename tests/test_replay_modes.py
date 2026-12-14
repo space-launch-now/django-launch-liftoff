@@ -19,6 +19,7 @@ from io import StringIO
 
 import pytest
 from django.core.management import CommandError, call_command
+from django.db import OperationalError, connection
 
 from launch_liftoff.engine.eventlog import read_events
 from launch_liftoff.engine.persist import WatchRow
@@ -98,6 +99,7 @@ def run(directory, *extra, backend=BACKEND):
         NET.isoformat(),
         "--backend",
         backend,
+        "--allow-near-now",  # the made-up NET is real calendar time: keep the guard out of the way
         *extra,
         stdout=out,
     )
@@ -565,3 +567,96 @@ NOT_CALLABLE = "text"
 
 def returns_text():
     return "text"
+
+
+# --- A replay and the rest of the database (fix round 2) ---------------------------------------
+
+probed: list[dict] = []
+
+
+def probe_notifier(notice: Notification) -> None:
+    """A ready notifier: records, while the replay runs, whether its row is committed. A second
+    thread has its own connection, so it sees a row only when it is committed."""
+    seen: list[bool] = []
+
+    def other_connection():
+        try:
+            seen.append(LiftoffDetection.objects.filter(launch_key="replay").exists())
+        except OperationalError:  # the open transaction of a replay without --keep blocks it
+            seen.append(None)
+        finally:
+            connection.close()
+
+    thread = threading.Thread(target=other_connection)
+    thread.start()
+    thread.join(10)
+    probed.append({"in_atomic_block": connection.in_atomic_block, "seen": seen})
+
+
+@pytest.fixture
+def clear_probed():
+    probed.clear()
+
+
+@pytest.mark.django_db(transaction=True)  # real commits, so a second connection can see them
+def test_a_kept_replay_commits_its_row_before_the_run_ends(recording, clear_probed):
+    run(recording, "--keep", "--notifier", "tests.test_replay_modes.probe_notifier")
+
+    assert probed == [{"in_atomic_block": False, "seen": [True]}]
+    assert LiftoffDetection.objects.get().progress["extra"]["replay"] is True
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_replay_without_keep_runs_in_one_transaction_and_keeps_nothing(recording, clear_probed):
+    run(recording, "--notifier", "tests.test_replay_modes.probe_notifier")
+
+    assert [p["in_atomic_block"] for p in probed] == [True]
+    assert probed[0]["seen"] != [True]  # a second connection never sees the uncommitted row
+    assert LiftoffDetection.objects.count() == 0
+
+
+def _replay_near(recording, net, *extra):
+    call_command(
+        "liftoff_replay",
+        str(recording),
+        "--net",
+        net.isoformat(),
+        "--backend",
+        BACKEND,
+        *extra,
+        stdout=StringIO(),
+    )
+
+
+@pytest.mark.parametrize("hours", [-1.5, 1.5, 0])
+def test_a_net_within_two_hours_of_now_is_refused(recording, hours):
+    from datetime import UTC, datetime
+
+    net = datetime.now(UTC) + timedelta(hours=hours)
+
+    with pytest.raises(CommandError, match="--allow-near-now"):
+        _replay_near(recording, net)
+
+    assert LiftoffDetection.objects.count() == 0
+
+
+@pytest.mark.parametrize("hours", [-3, 3])
+def test_a_net_beyond_two_hours_is_not_refused_by_the_guard(recording, hours):
+    from datetime import UTC, datetime
+
+    net = datetime.now(UTC) + timedelta(hours=hours)
+
+    # The recording is of another time, so the run ends at once; the guard did not stop it.
+    try:
+        _replay_near(recording, net)
+    except CommandError as exc:
+        assert "--allow-near-now" not in str(exc)
+
+
+def test_allow_near_now_lets_a_net_near_now_through(recording):
+    from datetime import UTC, datetime
+
+    try:
+        _replay_near(recording, datetime.now(UTC), "--allow-near-now")
+    except CommandError as exc:
+        assert "--allow-near-now" not in str(exc)

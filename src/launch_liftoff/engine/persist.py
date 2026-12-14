@@ -163,6 +163,9 @@ def prune_event_log(now: datetime) -> int:
     return deleted
 
 
+CONTENDED = "contended"  # the detail of a begin that lost a race for the key; try next tick
+
+
 @dataclass(frozen=True)
 class Refused:
     """The watch does not run. ``outcome`` is what the call returns (None when another watch
@@ -238,11 +241,12 @@ class WatchRow:
                 row = self._new_live_row(now)
                 created = True
             except IntegrityError:
-                found = LiftoffDetection.objects.filter(
-                    launch_key=spec.key, state=LiftoffDetection.State.WATCHING
-                ).first()
+                found = self._watching_row()
                 if found is None:
-                    raise
+                    # The insert met a unique entry that is not visible yet (a row of another
+                    # watch that has not committed). The supervisor sees a step that did not run
+                    # (outcome None, 0 steps, detail ``CONTENDED``) and tries again at its tick.
+                    return Refused(None, CONTENDED)
                 if is_replay(found):  # a replay that never ended must not hold the key
                     finish_row(found.pk, now, "host_closed", deps)
                     row = self._new_live_row(now)
@@ -261,6 +265,14 @@ class WatchRow:
         held_keys(deps).add(spec.key)
 
         return self._start(row, now)
+
+    def _watching_row(self) -> LiftoffDetection | None:
+        """The ``watching`` row of the key. One retry of the read: the row that blocked an insert
+        may commit between the insert and the read."""
+        query = LiftoffDetection.objects.filter(
+            launch_key=self._spec.key, state=LiftoffDetection.State.WATCHING
+        )
+        return query.first() or query.first()
 
     def _new_live_row(self, now: datetime) -> LiftoffDetection:
         with transaction.atomic():

@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -81,6 +81,22 @@ def _when(text: str) -> datetime:
     except ValueError as exc:
         raise CommandError(f"Not an ISO 8601 time: {text!r}") from exc
     return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+NEAR_NOW_HOURS = 2  # a replay of a NET this close to the real time can meet a live watch
+
+
+def _refuse_near_now(net: datetime, options) -> None:
+    """A replay of a launch in its live window has no use, and without ``--keep`` its one open
+    transaction could block the insert of a real watch of the same key."""
+    if options["allow_near_now"]:
+        return
+    gap = abs((net - datetime.now(UTC)).total_seconds())
+    if gap < NEAR_NOW_HOURS * 3600:
+        raise CommandError(
+            f"--net is within {NEAR_NOW_HOURS} hours of now: a live watch may run for it. "
+            "Pass --allow-near-now to replay anyway."
+        )
 
 
 def _resolve(path: str, option: str = "--backend") -> Any:
@@ -467,6 +483,11 @@ class Command(BaseCommand):
             "example myhost.notify.make_notifier. Each notice goes to it with replay=True, and "
             "NOTIFY acts as live. A notifier error is printed and the replay goes on.",
         )
+        parser.add_argument(
+            "--allow-near-now",
+            action="store_true",
+            help=f"Replay although --net is within {NEAR_NOW_HOURS} hours of the real time.",
+        )
         parser.add_argument("--key", default="replay")
         parser.add_argument("--name", default="Replay")
         parser.add_argument("--kind", choices=["youtube", "x"], default="youtube")
@@ -540,6 +561,7 @@ class Command(BaseCommand):
 
     def _replay(self, options):
         rec = self._recording(options)
+        _refuse_near_now(rec.net, options)
         out = Path(options["events_out"]) if options["events_out"] else None
         if out is not None and out.exists() and out.stat().st_size > 0:
             raise CommandError(f"--events-out file already holds events: {out}")
@@ -593,7 +615,11 @@ class Command(BaseCommand):
         with tempfile.TemporaryDirectory(prefix="liftoff-replay-") as scratch:
             events_path = out or Path(scratch) / "events.jsonl"
             events_path.parent.mkdir(parents=True, exist_ok=True)
-            with override_settings(LAUNCH_LIFTOFF=override), transaction.atomic():
+            # With --keep the rows commit as a live watch commits them: nothing waits on the
+            # replay and a live watch of the key sees the marked row. Without --keep one outer
+            # transaction holds the run so it can roll back.
+            outer = transaction.atomic() if not options["keep"] else nullcontext()
+            with override_settings(LAUNCH_LIFTOFF=override), outer:
                 result = run_modes_watch(
                     spec_for,
                     deps,
@@ -602,9 +628,9 @@ class Command(BaseCommand):
                     witnesses=_replay_witnesses(settle, clock, backend),
                     event_path=events_path,
                     replay=True,
-                    # The detection row is not committed until the block ends, so the stored event
-                    # writer (another thread, another connection) could not see it, with or without
-                    # --keep. The event file is the record of a replay.
+                    # Without --keep the detection row is not committed until the block ends, so the
+                    # stored event writer (another thread, another connection) could not see it.
+                    # The event file is the record of a replay.
                     store_events=False,
                 )
                 row = (
