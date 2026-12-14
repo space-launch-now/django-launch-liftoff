@@ -8,6 +8,11 @@ several seconds older than the moment it arrived: a group arrives together, and 
 is the oldest. A witness reads with ``latest`` and ``newest_age_s``, or ``subscribe``s to be
 called on the reader thread for each new frame.
 
+A feed also says how its reader is doing (``FeedHealth``): ``ok``, ``stalled`` since a time (the
+``ffmpeg`` lives, or is being opened again, and no frame comes), or ``ended`` with the cause. The
+reader sets it; a witness does not need it (``FrameFeedLike`` stays small), and the watch reads it
+through ``health``.
+
 This module imports no Django and starts no thread and no process.
 """
 
@@ -17,16 +22,44 @@ import logging
 import threading
 from collections import deque
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
 
 from launch_liftoff.types import Frame
 
-__all__ = ["BUFFER_S", "FrameFeed", "FrameFeedLike", "Subscribers", "pick_spaced"]
+__all__ = [
+    "BUFFER_S",
+    "ENDED",
+    "OK",
+    "STALLED",
+    "FeedHealth",
+    "FrameFeed",
+    "FrameFeedLike",
+    "Subscribers",
+    "pick_spaced",
+]
 
 log = logging.getLogger(__name__)
 
 BUFFER_S = 60.0  # how many seconds of frames a live feed keeps
+
+OK, STALLED, ENDED = "ok", "stalled", "ended"
+
+
+@dataclass(frozen=True)
+class FeedHealth:
+    """How the reader of a feed is doing.
+
+    ``ok``: frames come. ``stalled``: no new frame for too long; ``since`` is the wall time of the
+    last frame (or of the open, before the first one) and ``reason`` says whether the ``ffmpeg``
+    is alive or is being opened again. ``ended``: the reader gave up or the feed was closed;
+    ``since`` is when, and ``reason`` is the cause, with no media address in it.
+    """
+
+    state: str = OK
+    since: datetime | None = None
+    reason: str = ""
 
 
 @runtime_checkable
@@ -110,7 +143,8 @@ class FrameFeed:
         self._lock = threading.Lock()
         self._frames: deque[Frame] = deque()
         self._subscribers = Subscribers()
-        self.ended = False  # set when the reader stops: the stream ended or the feed closed
+        self.ended = False  # set when the reader stops: it gave up, or the feed was closed
+        self._health = FeedHealth()
 
     def push(self, frame: Frame) -> None:
         """Add a frame (reader thread), drop the ones older than the buffer, call subscribers."""
@@ -122,11 +156,25 @@ class FrameFeed:
                 self._frames.popleft()
         self._subscribers.notify(frame)
 
-    def finish(self) -> None:
-        """The reader has stopped. Later pushes are ignored and no callback runs again."""
+    def finish(self, reason: str = "closed") -> None:
+        """The reader has stopped for good. Later pushes are ignored and no callback runs again.
+        The first ``reason`` stays."""
         with self._lock:
+            if not self.ended:
+                self._health = FeedHealth(ENDED, self._clock(), reason)
             self.ended = True
         self._subscribers.clear()
+
+    def health(self) -> FeedHealth:
+        """The state the reader last gave (``ok`` until it says otherwise), or ``ended``."""
+        with self._lock:
+            return self._health
+
+    def set_health(self, health: FeedHealth) -> None:
+        """The reader's word on its state (reader thread). Ignored once the feed has ended."""
+        with self._lock:
+            if not self.ended:
+                self._health = health
 
     def latest(self, count: int, step_s: float, *, slack_s: float = 0.0) -> list[Frame]:
         """Up to ``count`` frames at least ``step_s - slack_s`` apart (see ``pick_spaced`` for
