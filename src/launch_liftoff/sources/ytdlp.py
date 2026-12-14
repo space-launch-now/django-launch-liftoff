@@ -186,12 +186,61 @@ class _PcmBuffer:
             return bytes(self._data[-size:]) if size else b""
 
 
+READ_SIZE = 65536
+STDERR_TAIL_BYTES = 4096
+
+
+def _read_some(stream: Any) -> bytes:
+    """Bytes that are there now, at most ``READ_SIZE``, waiting only for the first one.
+
+    ``Popen(stdout=PIPE)`` gives a ``BufferedReader`` whose ``read(n)`` waits for ``n`` bytes, so
+    a JPEG of 20 KB waited for the frames behind it (Tasks#1944). ``read1`` makes one read of the
+    pipe and returns what that gave: on Linux (``read`` of the descriptor) and on Windows (the
+    pipe read) alike. It also works on any buffered reader, so the pipe and the arguments of
+    ``Popen`` stay as they were. A stream without ``read1`` (a bare fake) falls back to ``read``.
+    """
+    reader = getattr(stream, "read1", None)
+    return reader(READ_SIZE) if reader is not None else stream.read(READ_SIZE)
+
+
+class _StderrTail:
+    """Read the stderr of one child until it ends and keep the last ``STDERR_TAIL_BYTES``.
+
+    Nobody else reads that pipe, and a full pipe blocks the child. The tail is the error text
+    for ``classify_error``; the rest is dropped.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        self._lock = threading.Lock()
+        self._tail = b""
+        self.thread = threading.Thread(target=self._drain, args=(stream,), daemon=True)
+        self.thread.start()
+
+    def _drain(self, stream: Any) -> None:
+        try:
+            while True:
+                chunk = _read_some(stream)
+                if not chunk:
+                    return
+                with self._lock:
+                    self._tail = (self._tail + chunk)[-STDERR_TAIL_BYTES:]
+        except (OSError, ValueError):  # the pipe closed under us
+            return
+
+    def text(self, wait_s: float = 0.0) -> str:
+        """The tail as text. With ``wait_s``, first wait that long for the pipe to end."""
+        if wait_s:
+            self.thread.join(timeout=wait_s)
+        with self._lock:
+            return self._tail.decode("utf-8", "replace")
+
+
 def _pump(
     stream: Any, sink: Callable[[bytes], None], on_end: Callable[[], None] | None = None
 ) -> None:
     try:
         while True:
-            chunk = stream.read(65536)
+            chunk = _read_some(stream)
             if not chunk:
                 return
             sink(chunk)
@@ -223,6 +272,7 @@ class YtDlpStream:
         self._video = _JpegBuffer(clock)
         self._pcm = _PcmBuffer()
         self._procs: dict[str, Any] = {}
+        self._stderr: dict[str, _StderrTail] = {}
         self._feeds: dict[float, FrameFeed] = {}
         self._threads: list[threading.Thread] = []
 
@@ -280,6 +330,8 @@ class YtDlpStream:
             stderr=subprocess.PIPE,
         )
         self._procs[name] = proc
+        if getattr(proc, "stderr", None) is not None:
+            self._stderr[name] = _StderrTail(proc.stderr)
         thread = threading.Thread(target=_pump, args=(proc.stdout, sink, on_end), daemon=True)
         thread.start()
         self._threads.append(thread)
@@ -334,12 +386,8 @@ class YtDlpStream:
         proc = self._procs.get(name)
         if proc is None or proc.poll() is None:
             return None
-        stderr = ""
-        try:
-            raw = proc.stderr.read() if proc.stderr else b""
-            stderr = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
-        except Exception:  # noqa: BLE001
-            stderr = ""
+        tail = self._stderr.get(name)
+        stderr = tail.text(wait_s=1.0) if tail is not None else ""
         error = classify_error(stderr, self.site)
         return error if isinstance(error, StreamRefused) else StreamEnded("ffmpeg has stopped")
 
@@ -394,7 +442,7 @@ class YtDlpStream:
                 proc.terminate()
             except Exception:  # noqa: BLE001, S110
                 pass
-        for thread in self._threads:
+        for thread in [*self._threads, *(t.thread for t in self._stderr.values())]:
             thread.join(timeout=1.0)
         for proc in self._procs.values():
             try:
@@ -403,6 +451,7 @@ class YtDlpStream:
             except Exception:  # noqa: BLE001, S110
                 pass
         self._procs.clear()
+        self._stderr.clear()
         self._feeds.clear()
         self._threads.clear()
 

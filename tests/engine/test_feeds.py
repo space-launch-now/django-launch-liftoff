@@ -30,6 +30,10 @@ class Gate(io.BytesIO):
         self.gate.wait(WAIT_S)
         return super().read(size)
 
+    def read1(self, size=-1):  # the reader of ``_pump`` calls ``read1``
+        self.gate.wait(WAIT_S)
+        return super().read1(size)
+
 
 class FakeProc:
     def __init__(self, data: bytes):

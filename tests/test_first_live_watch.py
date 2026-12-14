@@ -1,7 +1,7 @@
 """Tests that pin the two faults of the first live watch (Tasks#1944).
 
 The data is made up: no recording, no event file, no model call. They use the real classes with
-fakes. The two ``xfail`` tests show a fault and must start to pass when it is fixed (strict).
+fakes. The speech ``xfail`` test shows a fault and must start to pass when it is fixed (strict).
 
 * A frame leaves the ffmpeg pipe late and in a bunch (the reader waits for 64 KiB), so the look
   witness gets a bunch of frames with one time and makes one look for the whole bunch.
@@ -35,9 +35,10 @@ def _fake_jpeg(size: int) -> bytes:
 
 
 def test_the_ffmpeg_pipe_is_a_buffered_reader():
-    """``Popen(stdout=PIPE)`` gives a ``BufferedReader``: ``read(65536)`` waits for 65536 bytes
-    (or the end of the stream), not for the first bytes that come. That is the reader of
-    ``_pump``, which ``YtDlpStream._start`` runs on the ffmpeg pipe."""
+    """``Popen(stdout=PIPE)`` gives a ``BufferedReader``, whose ``read(65536)`` waits for 65536
+    bytes (or the end of the stream). ``_pump`` must not use that call: it reads with ``read1``,
+    which returns the bytes that are there (see the next test and the tests in
+    ``test_sources.py``)."""
     proc = subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE)  # noqa: S603
     try:
         assert isinstance(proc.stdout, io.BufferedReader)
@@ -45,11 +46,6 @@ def test_the_ffmpeg_pipe_is_a_buffered_reader():
         proc.communicate()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Tasks#1944: _pump reads 65536 bytes at a time from a buffered pipe, so a frame of "
-    "20 KB reaches the feed 3 frames late, in a bunch with the frames that follow it",
-)
 def test_a_frame_reaches_the_feed_when_ffmpeg_writes_it():
     """Frames of 20 KB written one each 50 ms (a 640 px picture at one frame a second, in short
     time). Each frame should reach ``on_frame`` within 40 ms of its write."""

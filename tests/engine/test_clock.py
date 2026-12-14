@@ -318,3 +318,21 @@ def test_run_waits_with_the_stop_event_and_never_sleeps(monkeypatch):
     thread.join(WAIT)
     assert not thread.is_alive()
     assert [p.kind for p in out] == [MOVING]
+
+
+def test_run_emits_nothing_when_the_stop_comes_during_a_read():
+    """A read that ends after ``stop`` is set (a slow model call) gives no pulse: the group then
+    has no late ``emit`` to log as "still alive after the stop"."""
+    feed = FrameFeed()
+    feed.push(stub_frame(at(0)))
+    stop = threading.Event()
+
+    class StoppingVision(RecordedVision):
+        def ask(self, *args, **kwargs):
+            stop.set()  # the stop arrives while the call runs
+            return super().ask(*args, **kwargs)
+
+    witness = ClockWitness(feed, StoppingVision([reply("T-00:00:28")]), every_s=60.0)
+    out = []
+    witness.run(out.append, stop)
+    assert out == []

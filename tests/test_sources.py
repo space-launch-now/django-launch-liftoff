@@ -2,6 +2,9 @@
 
 import io
 import json
+import subprocess
+import sys
+import time
 import wave
 from datetime import timedelta
 from types import SimpleNamespace
@@ -342,3 +345,74 @@ def test_audio_is_the_tail_of_the_pcm_buffer_as_wav():
     assert clip.duration_s == pytest.approx(2.0, abs=0.05)
     with wave.open(io.BytesIO(clip.data)) as wav:
         assert (wav.getnchannels(), wav.getframerate(), wav.getnframes()) == (1, 16000, 32000)
+
+
+# --- A real child process: the pipe read returns what is there, stderr cannot block ----------
+
+
+def _child(script: str):
+    """A ``popen`` fake that ignores the ffmpeg arguments and runs a small Python child with
+    the same pipes ``YtDlpStream`` asks for."""
+
+    def popen(args, **kw):
+        return subprocess.Popen([sys.executable, "-u", "-c", script], **kw)  # noqa: S603
+
+    return popen
+
+
+def _wait_for(check, seconds=10.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.02)
+    return None
+
+
+def test_audio_reaches_the_buffer_when_the_child_writes_it_not_after_64_kib():
+    """4000 bytes are far under 64 KiB, and the child writes no more. The old read waited for
+    the rest; the audio must be there at once."""
+    script = (
+        "import sys,time; sys.stdout.buffer.write(b'\\x01\\x00'*2000); "
+        "sys.stdout.flush(); time.sleep(60)"
+    )
+    stream = stream_for(Runner(info()), _child(script))
+    stream.live_check()
+    try:
+        clip = _wait_for(lambda: stream.audio(0.1))
+        assert clip is not None
+    finally:
+        stream.close()
+
+
+def test_a_child_that_floods_stderr_is_not_blocked_by_it():
+    """1 MiB on stderr (far over any pipe buffer) before the first frame. Nobody reading stderr
+    would stop the child there and no frame would come."""
+    script = (
+        "import sys; sys.stderr.write('x'*(1<<20)); sys.stderr.flush(); "
+        "sys.stdout.buffer.write(b'\\xff\\xd8abc\\xff\\xd9'); sys.stdout.flush()"
+    )
+    stream = stream_for(Runner(info()), _child(script))
+    stream.live_check()
+    try:
+        feed = stream.open_feed(1.0)
+        assert _wait_for(lambda: feed.latest(1, 0.0)) is not None
+    finally:
+        stream.close()
+
+
+def test_only_a_bounded_tail_of_stderr_is_kept_and_it_still_classifies_a_refusal():
+    script = (
+        "import sys; sys.stderr.write('x'*(1<<20) + 'Server returned 403 Forbidden'); "
+        "sys.stderr.flush(); sys.exit(1)"
+    )
+    stream = stream_for(Runner(info()), _child(script))
+    stream.live_check()
+    try:
+        with pytest.raises(StreamRefused):
+            stream.frames(1, 5.0)
+        tails = [t.text() for t in stream._stderr.values()]
+        assert all(len(t) <= 8192 for t in tails) and "403 Forbidden" in tails[0]
+    finally:
+        stream.close()

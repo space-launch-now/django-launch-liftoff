@@ -134,6 +134,8 @@ class ClockWitness(Witness):
     def run(self, emit: Emit, stop: threading.Event) -> None:
         while not stop.is_set():
             pulse = self.step()
+            if stop.is_set():
+                return  # the stop came during the read (a slow model call): emit nothing late
             if pulse is not None:
                 emit(pulse)
             stop.wait(self.every_s)
