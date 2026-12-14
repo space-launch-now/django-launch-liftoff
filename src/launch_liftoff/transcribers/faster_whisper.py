@@ -204,26 +204,11 @@ class FasterWhisperTranscriber:
                 first=memory.next_window,
                 covered=memory.covered_to,
             ):
-                zone_from, zone_to = self._zone(window, expected)
+                zone = self._zone(window, expected)
                 expected = window.index + 1
-                earlier = list(kept)  # a word repeats only a word of an earlier window
-                final: list[Segment] = []  # what the zone of the window gives
-                tail: list[Segment] = []  # the words after the zone, from the newest window only
-                for seg in self._run(model, window.pcm, rate):
-                    inside: list[Word] = []
-                    after: list[Word] = []
-                    for word in _words(seg, window.start_s):
-                        if word.start_s < zone_from - _EPS or self._repeats(word, earlier):
-                            continue
-                        if _is_piece(word, earlier):
-                            continue
-                        if word.start_s < zone_to - _EPS:
-                            inside.append(word)
-                        elif window.last:
-                            after.append(word)
-                    final += [_segment(inside)] if inside else []
-                    tail += [_segment(after)] if after else []
-                    kept.extend(inside)
+                final, tail = self._window_segments(
+                    self._run(model, window.pcm, rate), window, zone, kept
+                )
                 if window.whole:  # a whole window is final; the others are tentative
                     memory.finish_window(window.index, window.start_s + self._window_s, final)
                     fresh = tail
@@ -231,6 +216,39 @@ class FasterWhisperTranscriber:
                     fresh = [*final, *tail]
             memory.end_clip(offset, pcm)
             return _from_clip([*memory.done, *fresh], offset)
+
+    def _window_segments(
+        self,
+        model_segments: list[Any],
+        window: _Window,
+        zone: tuple[float, float],
+        kept: list[Word],
+    ) -> tuple[list[Segment], list[Segment]]:
+        """The segments that ``window`` gives: ``(zone words, words after the zone)``.
+
+        Words after the zone count only for the newest window. A word that an earlier window
+        gave, or that is the rest of one, is dropped. The zone words join ``kept``.
+        """
+        zone_from, zone_to = zone
+        earlier = list(kept)  # a word repeats only a word of an earlier window
+        final: list[Segment] = []
+        tail: list[Segment] = []
+        for seg in model_segments:
+            inside: list[Word] = []
+            after: list[Word] = []
+            for word in _words(seg, window.start_s):
+                if word.start_s < zone_from - _EPS or self._repeats(word, earlier):
+                    continue
+                if _is_piece(word, earlier):
+                    continue
+                if word.start_s < zone_to - _EPS:
+                    inside.append(word)
+                elif window.last:
+                    after.append(word)
+            final += [_segment(inside)] if inside else []
+            tail += [_segment(after)] if after else []
+            kept.extend(inside)
+        return final, tail
 
     def _zone(self, window: _Window, expected: int) -> tuple[float, float]:
         """The part of ``window`` that gives its words, in seconds from the anchor.

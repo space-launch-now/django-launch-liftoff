@@ -47,13 +47,13 @@ class EdgeModel:
     halves.
     """
 
-    def __init__(self, spoken, split=None, whole_only=()):
+    def __init__(self, spoken, split=None):
         self.spoken = spoken
         self.split = split or {}
         self.calls = []  # (window start, window end)
 
     def transcribe(self, audio, **kwargs):
-        origin = round(float(audio[0]) * 32768) * UNIT / RATE
+        origin = origin_of(audio)
         end = origin + len(audio) / RATE
         self.calls.append((origin, end))
         words = []
@@ -82,6 +82,11 @@ class EdgeModel:
                 )
             )
         return iter(segments), types.SimpleNamespace(language="en")
+
+
+def origin_of(audio) -> float:
+    """The stream second at which the window starts, read from its first sample."""
+    return round(float(audio[0]) * 32768) * UNIT / RATE
 
 
 def heard(segments):
@@ -113,7 +118,7 @@ def test_a_word_across_a_seam_that_a_window_hears_in_pieces_comes_once():
 
     class Pieces(EdgeModel):
         def transcribe(self, audio, **kwargs):
-            origin = round(float(audio[0]) * 32768) * UNIT / RATE
+            origin = origin_of(audio)
             if origin == 5.0:  # the second window hears two pieces of the word
                 words = [(7.4, 7.7, "seven"), (7.7, 8.1, "ty")]
                 seg = types.SimpleNamespace(
@@ -150,7 +155,7 @@ class MarginOnly(EdgeModel):
         self.origin, self.word = origin, word
 
     def transcribe(self, audio, **kwargs):
-        origin = round(float(audio[0]) * 32768) * UNIT / RATE
+        origin = origin_of(audio)
         if origin != self.origin:
             return iter(()), None
         start, end, text = self.word
