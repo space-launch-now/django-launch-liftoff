@@ -23,7 +23,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -32,6 +32,17 @@ from urllib.parse import urlparse
 from django.db import IntegrityError, transaction
 
 from launch_liftoff import conf
+from launch_liftoff.attempts import (
+    LEASED,
+    acquire,
+    globally_enabled,
+    latest_rows,
+    live_check_only,
+    may_start_attempt,
+    record_failure,
+    take_lease,
+)
+from launch_liftoff.context import Acquisition, StepContext
 from launch_liftoff.engine.hook import ENGINE_NAMES, MODES, run_engine
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.statuses import is_go_for_launch
@@ -43,16 +54,12 @@ from launch_liftoff.errors import (
     StreamRefused,
     VisionError,
 )
-from launch_liftoff.live_check import UPCOMING_RECHECK_S, check_live
 from launch_liftoff.models import LiftoffDetection, LiftoffSwitch
 from launch_liftoff.notify import (
     NO_RESULT_REASONS,  # noqa: F401  re-exported
-    _breaker_active,
-    _notify_event,  # noqa: F401  re-exported
-    _notify_refusal,
-    _trip_breaker,
     finish_and_notify,
     lag_note,
+    notify_event,
     retry_event_notification,
     retry_notification,
 )
@@ -70,20 +77,19 @@ from launch_liftoff.store import (
     EVIDENCE_KEEP,  # noqa: F401  re-exported
     LEASE_MIN_S,
     _apply_events,
-    _end_row,
     _finish_decision,
     _finish_with,
-    _held,
-    _money,
-    _new_row,
-    _release,
     _save_progress,
-    _streams,
+    end_row,
+    held_keys,
+    new_row,
+    open_streams,
+    release_stream,
+    round_money,
 )
 from launch_liftoff.switches import disable_launch, enable_launch, purge_evidence
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
 from launch_liftoff.types import (
-    RETRYABLE_OUTCOMES,
     AudioClip,
     Decision,
     Deps,
@@ -116,7 +122,11 @@ __all__ = [
     "watch_step",
 ]
 
-LEASED = "leased"
+# The names these had before they became public in ``attempts.py`` and ``notify.py``; tests
+# import them from here.
+_take_lease = take_lease
+_notify_event = notify_event
+
 FAR_FRAME_STEP_S = 60.0
 CLOSE_TILES = 9
 CLOSE_TILE_STEP_S = 5.0
@@ -197,37 +207,6 @@ def streams_from_vid_urls(vid_urls: Iterable[Any]) -> list[StreamRef]:
 # --- due_watches and the new-attempt rule (plan 6 and 12) --------------------------------------
 
 
-def _may_start_attempt(spec: LaunchSpec, row: LiftoffDetection, engine: str | None = None) -> bool:
-    """Plan 12: the latest row is done and the spec asks for a new attempt.
-
-    For the ``modes`` engine a row that ended ``net_moved`` (D22) allows a new attempt at once:
-    the gap does not apply to it (P25). Every other outcome keeps the gap.
-    """
-    if row.outcome == "liftoff":
-        return False
-    if row.outcome in ("disabled", "host_closed"):
-        return True
-    if row.outcome not in RETRYABLE_OUTCOMES:
-        return False
-    if engine == MODES and row.outcome == "net_moved":
-        return True
-    ended = row.ended_at or row.last_step_at or row.started_at
-    return spec.net >= ended + conf.get("NEW_ATTEMPT_GAP")
-
-
-def _latest_rows(keys: Sequence[str]) -> dict[str, LiftoffDetection]:
-    latest: dict[str, LiftoffDetection] = {}
-    for row in LiftoffDetection.objects.filter(launch_key__in=keys).order_by(
-        "launch_key", "-attempt"
-    ):
-        latest.setdefault(row.launch_key, row)
-    return latest
-
-
-def _globally_enabled() -> bool:
-    return bool(conf.get("ENABLED"))
-
-
 def _modes_start_ok(spec: LaunchSpec, now: datetime, params: EngineParams) -> bool:
     """D23, P26, P27: the NET is less than the start lead away and the status is Go."""
     return spec.net - now < timedelta(seconds=params.watch_start_before_s) and is_go_for_launch(
@@ -270,7 +249,7 @@ def due_watches(
     modes = engine == MODES
     if modes:
         params = params or EngineParams.from_settings(conf.get)
-    if not _globally_enabled():
+    if not globally_enabled():
         return []
     specs = list(specs)
     keys = [s.key for s in specs]
@@ -284,7 +263,7 @@ def due_watches(
             "launch_key", flat=True
         )
     )
-    latest = _latest_rows(keys)
+    latest = latest_rows(keys)
     sites = set(conf.get("SITES"))
     lead, grace = conf.get("LEAD"), conf.get("GRACE")
     due: list[LaunchSpec] = []
@@ -305,7 +284,7 @@ def due_watches(
             if row.state == LiftoffDetection.State.WATCHING:
                 if row.lease_until is not None and row.lease_until > now:
                     continue
-            elif not _may_start_attempt(spec, row, engine):
+            elif not may_start_attempt(spec, row, engine):
                 continue
         due.append(spec)
     return due
@@ -314,158 +293,10 @@ def due_watches(
 # --- The step ------------------------------------------------------------------------------------
 
 
-@dataclass
-class _Ctx:
-    spec: LaunchSpec
-    deps: Deps
-    now: datetime
-    sleep: Callable[[float], None]
-    svc: dict[str, Any]
-    attempt: int = 0
-    base_cost: Decimal = Decimal(0)
-    cost: Decimal = Decimal(0)
-    calls: int = 0
-    notes: list[str] = field(default_factory=list)
-
-
-@dataclass
-class _Acq:
-    stream: LiveStream | None = None
-    ref: StreamRef | None = None
-    wait_s: float = 0.0
-    outcome: str | None = None  # stream_refused, stream_ended or not_live
-    detail: str = ""
-
-
-def _candidates(spec: LaunchSpec) -> list[StreamRef]:
-    sites = set(conf.get("SITES"))
-    refs = [r for r in spec.streams if r.kind in sites]
-    return sorted(refs, key=lambda r: 0 if r.kind == "youtube" else 1)
-
-
-def _record_failure(ctx: _Ctx, ref: StreamRef, exc: Exception) -> str:
-    """Note a stream failure. A refusal, an end or a non-live stream is never retried in this
-    watch (the URL goes on the dead list). A refusal also trips the site breaker (plan 8.4).
-    Returns refused, ended, notlive or wait."""
-    svc = ctx.svc
-    dead: list[str] = svc.setdefault("dead", [])
-    kinds: list[str] = svc.setdefault("fail_kinds", [])
-    ctx.notes.append(f"stream {ref.kind} failed: {exc}")
-    if isinstance(exc, StreamRefused):
-        site = exc.site or ref.kind
-        reason = exc.reason or str(exc)
-        svc["refused"] = {"site": site, "reason": reason}
-        if _trip_breaker(site, reason, ctx.now):
-            _notify_refusal(site, ctx.spec.key, ctx.spec.name, ctx.attempt, ctx.deps)
-        kind = "refused"
-    elif isinstance(exc, StreamEnded):
-        kind = "ended"
-    elif isinstance(exc, NotLive):
-        kind = "notlive"
-    else:  # StreamError: a soft failure; try again next step
-        return "wait"
-    dead.append(ref.url)
-    if kind not in kinds:
-        kinds.append(kind)
-    return kind
-
-
-def _acquire(ctx: _Ctx) -> _Acq:
-    """Find a live stream: the open one when its check is not due, else the first that passes."""
-    spec, deps, svc, now = ctx.spec, ctx.deps, ctx.svc, ctx.now
-    dead: list[str] = svc.setdefault("dead", [])
-    kinds: list[str] = svc.setdefault("fail_kinds", [])
-    seen: dict[str, bool] = {"wait": False}
-    details: list[str] = []
-    max_age = float(conf.get("MAX_FRAME_AGE"))
-
-    def probe(stream: LiveStream) -> Any:
-        return check_live(
-            stream,
-            spec,
-            clock=lambda: max(now, deps.clock()),
-            sleep=ctx.sleep,
-            max_frame_age=max_age,
-        )
-
-    def fail(ref: StreamRef, exc: Exception) -> None:
-        details.append(f"{ref.kind}: {exc}")
-        if _record_failure(ctx, ref, exc) == "wait":
-            seen["wait"] = True
-
-    cur = _streams(deps).get(spec.key)
-    if cur is not None:
-        ref, stream = cur
-        last = svc.get("last_live_check")
-        every = float(conf.get("LIVE_CHECK_EVERY"))
-        if last is not None and (now - parse_iso(last)).total_seconds() < every:
-            return _Acq(stream=stream, ref=ref)
-        try:
-            check = probe(stream)
-            if not check.live:
-                raise NotLive("the stream stopped being live")
-            svc["last_live_check"] = iso(now)
-            svc["lag_s"] = check.lag_s
-            kinds.clear()
-            return _Acq(stream=stream, ref=ref)
-        except (StreamRefused, StreamEnded, NotLive, StreamError) as exc:
-            _streams(deps).pop(spec.key, None)
-            stream.close()
-            fail(ref, exc)
-
-    for ref in _candidates(spec):
-        if ref.url in dead:
-            continue
-        breaker = _breaker_active(ref.kind, now)
-        if breaker is not None:
-            if "refused" not in kinds:
-                kinds.append("refused")
-            svc["refused"] = {"site": ref.kind, "reason": f"breaker until {breaker.until:%H:%M}"}
-            details.append(f"{ref.kind}: breaker active")
-            continue
-        source = next((s for s in deps.frame_sources if s.kind == ref.kind), None)
-        if source is None:
-            details.append(f"{ref.kind}: no frame source")
-            continue
-        try:
-            stream = source.open(ref)
-            try:
-                check = probe(stream)
-            except BaseException:
-                stream.close()
-                raise
-        except (StreamRefused, StreamEnded, NotLive, StreamError) as exc:
-            fail(ref, exc)
-            continue
-        if not check.live:  # upcoming, before NET
-            stream.close()
-            seen["wait"] = True
-            details.append(f"{ref.kind}: upcoming")
-            continue
-        _streams(deps)[spec.key] = (ref, stream)
-        svc["stream"] = {"kind": ref.kind, "url": ref.url}
-        svc["last_live_check"] = iso(now)
-        svc["lag_s"] = check.lag_s
-        kinds.clear()
-        return _Acq(stream=stream, ref=ref)
-
-    detail = "; ".join(details)
-    if seen["wait"]:
-        return _Acq(wait_s=UPCOMING_RECHECK_S, detail=detail or "waiting for the stream")
-    for kind, outcome in (
-        ("refused", "stream_refused"),
-        ("ended", "stream_ended"),
-        ("notlive", "not_live"),
-    ):
-        if kind in kinds:
-            return _Acq(outcome=outcome, detail=detail)
-    return _Acq(outcome="not_live", detail=detail or "no usable stream")
-
-
 # --- Model calls -------------------------------------------------------------------------------
 
 
-def _ask(ctx: _Ctx, image: bytes, prompt: str, tier: str) -> VisionReply:
+def _ask(ctx: StepContext, image: bytes, prompt: str, tier: str) -> VisionReply:
     cap = Decimal(str(conf.get("MAX_COST_USD")))
     if ctx.base_cost + ctx.cost >= cap:
         raise BudgetExceeded(f"MAX_COST_USD reached: {ctx.base_cost + ctx.cost} of {cap}")
@@ -483,7 +314,7 @@ class _Gathered:
     frame_times: tuple[datetime, ...]
 
 
-def _gather(ctx: _Ctx, stream: LiveStream, mode: str) -> _Gathered:
+def _gather(ctx: StepContext, stream: LiveStream, mode: str) -> _Gathered:
     """Take frames and ask the fast model. Raises StreamError, VisionError or BudgetExceeded."""
     if mode == "close":
         frames = stream.frames(CLOSE_TILES, CLOSE_TILE_STEP_S)
@@ -506,13 +337,13 @@ def _gather(ctx: _Ctx, stream: LiveStream, mode: str) -> _Gathered:
     )
 
 
-def _strong_look(ctx: _Ctx, got: _Gathered) -> tuple[TileReading, ...]:
+def _strong_look(ctx: StepContext, got: _Gathered) -> tuple[TileReading, ...]:
     reply = _ask(ctx, got.image, strong_sheet_prompt(len(got.times)), "strong")
     return tuple(parse_tiles(reply.text, got.times))
 
 
 def _remember_segments(
-    ctx: _Ctx, clip: AudioClip, segments: Sequence[Segment]
+    ctx: StepContext, clip: AudioClip, segments: Sequence[Segment]
 ) -> list[dict[str, str]]:
     """Add the new segments of a clip to the transcript buffer, with their wall times, and
     drop what is older than ``TRANSCRIPT_WINDOW``. Return the segments added.
@@ -541,7 +372,7 @@ def _remember_segments(
     return added
 
 
-def _transcript_lines(ctx: _Ctx, buffer: Sequence[dict[str, str]]) -> str:
+def _transcript_lines(ctx: StepContext, buffer: Sequence[dict[str, str]]) -> str:
     """One line per segment for the prompt: how long ago it ended, then the words."""
     return "\n".join(
         f"[{max(0.0, (ctx.now - parse_iso(e['e'])).total_seconds()):.0f} s ago] {e['text']}"
@@ -561,7 +392,7 @@ def _said_at(buffer: Sequence[dict[str, str]], quote: str, default: datetime) ->
 
 
 def _listen(
-    ctx: _Ctx, stream: LiveStream, mode: str, want_check: bool, step_s: float
+    ctx: StepContext, stream: LiveStream, mode: str, want_check: bool, step_s: float
 ) -> SpeechCall | None:
     """Plan 9.2: listen in close mode, in far mode after NET, and when the rules ask.
 
@@ -600,7 +431,9 @@ def _listen(
     return _place_in_time(ctx, parse_speech_call(reply.text, at=ctx.now), buffer)
 
 
-def _place_in_time(ctx: _Ctx, call: SpeechCall, buffer: Sequence[dict[str, str]]) -> SpeechCall:
+def _place_in_time(
+    ctx: StepContext, call: SpeechCall, buffer: Sequence[dict[str, str]]
+) -> SpeechCall:
     """Note what the read heard, and date each call by when its words were spoken."""
     calls = (
         ("liftoff", call.lifted_off, call.lifted_quote),
@@ -637,7 +470,7 @@ def _merge(first: Decision, second: Decision) -> Decision:
     )
 
 
-def _evaluate(progress: Progress, obs: Observation, ctx: _Ctx) -> Decision:
+def _evaluate(progress: Progress, obs: Observation, ctx: StepContext) -> Decision:
     return evaluate(
         progress,
         obs,
@@ -650,7 +483,7 @@ def _evaluate(progress: Progress, obs: Observation, ctx: _Ctx) -> Decision:
 
 
 def _wait(
-    row: LiftoffDetection, ctx: _Ctx, progress: Progress, seconds: float, note: str
+    row: LiftoffDetection, ctx: StepContext, progress: Progress, seconds: float, note: str
 ) -> StepResult:
     ctx.notes.append(note)
     _save_progress(
@@ -673,25 +506,25 @@ def watch_step(
     """Do one cycle (plan 6.2). Returns ``StepResult``; ``done`` means the watch is over."""
     now = now or deps.clock()
     mode = conf.notify_mode()
-    latest = _latest_rows([spec.key]).get(spec.key)
+    latest = latest_rows([spec.key]).get(spec.key)
     if latest is not None and latest.state == LiftoffDetection.State.DONE:
         if latest.outcome == "liftoff":
             return StepResult(True, "liftoff", 0.0, detail="already done")
 
     # 1. The switches.
     off = (
-        not _globally_enabled()
+        not globally_enabled()
         or not spec.enabled
         or LiftoffSwitch.objects.filter(launch_key=spec.key, enabled=False).exists()
     )
     if off:
-        return _end_row(latest, spec.key, "disabled", now, deps, "switched off")
+        return end_row(latest, spec.key, "disabled", now, deps, "switched off")
     # 2. The spec.
     if not spec.open:
-        return _end_row(latest, spec.key, "host_closed", now, deps, "the host closed the launch")
+        return end_row(latest, spec.key, "host_closed", now, deps, "the host closed the launch")
 
     if mode == "off":
-        return _live_check_only(spec, deps, now, sleep)
+        return live_check_only(spec, deps, now, sleep)
 
     attempt = latest.attempt if latest is not None else 1
     row: LiftoffDetection
@@ -700,12 +533,12 @@ def watch_step(
         row = latest
     else:
         if latest is not None:
-            if not _may_start_attempt(spec, latest):
+            if not may_start_attempt(spec, latest):
                 return StepResult(True, latest.outcome, 0.0, detail="already done")
             attempt = latest.attempt + 1
         try:
             with transaction.atomic():
-                row = _new_row(spec, attempt, now)
+                row = new_row(spec, attempt, now)
             created = True
         except IntegrityError:
             row = LiftoffDetection.objects.filter(
@@ -717,20 +550,20 @@ def watch_step(
         not created
         and row.lease_until is not None
         and row.lease_until > now
-        and spec.key not in _held(deps)
+        and spec.key not in held_keys(deps)
     ):
         return StepResult(
             False, None, max(1.0, (row.lease_until - now).total_seconds()), detail=LEASED
         )
-    if not _take_lease(row, now):
+    if not take_lease(row, now):
         return StepResult(False, None, float(LEASE_MIN_S), detail=LEASED)
-    _held(deps).add(spec.key)
+    held_keys(deps).add(spec.key)
 
     svc = ((row.progress or {}).get("extra") or {}).get("svc") or {}
     svc["name"] = spec.name
     svc.setdefault("net0", iso(spec.net))
     progress = Progress.from_dict(row.progress)
-    ctx = _Ctx(
+    ctx = StepContext(
         spec=spec,
         deps=deps,
         now=now,
@@ -745,37 +578,7 @@ def watch_step(
         return _finish_with(row, ctx, "budget", progress, str(exc))
 
 
-def _take_lease(row: LiftoffDetection, now: datetime) -> bool:
-    """Take the lease with a compare-and-set on the value this process read.
-
-    The write succeeds only while ``lease_until`` still holds what ``row`` read, so two
-    processes that both saw an expired lease cannot both continue: the loser gets False.
-    """
-    seen = row.lease_until
-    new_until = now + timedelta(seconds=LEASE_MIN_S)
-    guard = {"lease_until__isnull": True} if seen is None else {"lease_until": seen}
-    won = LiftoffDetection.objects.filter(pk=row.pk, **guard).update(lease_until=new_until)
-    if won:
-        row.lease_until = new_until
-    return bool(won)
-
-
-def _live_check_only(
-    spec: LaunchSpec, deps: Deps, now: datetime, sleep: Callable[[float], None]
-) -> StepResult:
-    """NOTIFY off (plan 11): the live check, then nothing is written."""
-    svc = deps.state.setdefault("off", {}).setdefault(spec.key, {})
-    ctx = _Ctx(spec=spec, deps=deps, now=now, sleep=sleep, svc=svc)
-    acq = _acquire(ctx)
-    if acq.stream is not None:
-        _release(deps, spec.key)
-        return StepResult(True, None, 0.0, detail="live; NOTIFY is off, so nothing was read")
-    if acq.outcome is None:
-        return StepResult(False, None, acq.wait_s, detail=acq.detail)
-    return StepResult(True, acq.outcome, 0.0, detail=acq.detail)
-
-
-def _run_step(row: LiftoffDetection, ctx: _Ctx, progress: Progress) -> StepResult:
+def _run_step(row: LiftoffDetection, ctx: StepContext, progress: Progress) -> StepResult:
     spec, deps, now, svc = ctx.spec, ctx.deps, ctx.now, ctx.svc
     # Limits.
     if now - row.started_at > timedelta(hours=float(conf.get("MAX_WATCH_H"))):
@@ -790,7 +593,7 @@ def _run_step(row: LiftoffDetection, ctx: _Ctx, progress: Progress) -> StepResul
         return _finish_with(row, ctx, "net_moved", progress, f"NET moved from {svc['net0']}")
 
     while True:
-        acq = _acquire(ctx)
+        acq = acquire(ctx)
         if acq.stream is None:
             if acq.outcome is None:
                 if now > spec.window_end + conf.get("GRACE"):
@@ -812,10 +615,10 @@ def _run_step(row: LiftoffDetection, ctx: _Ctx, progress: Progress) -> StepResul
             svc["vision_errors"] = 0
             svc["soft_errors"] = 0
         except (StreamRefused, StreamEnded, NotLive) as exc:
-            _streams(deps).pop(spec.key, None)
+            open_streams(deps).pop(spec.key, None)
             acq.stream.close()
-            _record_failure(ctx, acq.ref, exc)
-            continue  # another stream, or a final outcome from _acquire
+            record_failure(ctx, acq.ref, exc)
+            continue  # another stream, or a final outcome from acquire
         except StreamError as exc:
             svc["soft_errors"] = svc.get("soft_errors", 0) + 1
             if svc["soft_errors"] >= SOFT_ERRORS_MAX:
@@ -832,7 +635,7 @@ def _run_step(row: LiftoffDetection, ctx: _Ctx, progress: Progress) -> StepResul
 
 
 def _finish_stream_failure(
-    row: LiftoffDetection, ctx: _Ctx, progress: Progress, acq: _Acq
+    row: LiftoffDetection, ctx: StepContext, progress: Progress, acq: Acquisition
 ) -> StepResult:
     """No stream is left. A stream that ended may still carry a scrub (it is a support signal)."""
     assert acq.outcome is not None
@@ -850,7 +653,7 @@ def _finish_stream_failure(
 
 def _apply_observation(
     row: LiftoffDetection,
-    ctx: _Ctx,
+    ctx: StepContext,
     progress: Progress,
     stream: LiveStream,
     mode: str,
@@ -898,7 +701,7 @@ def _apply_observation(
         return _finish_with(row, ctx, "vision_failed", decision.progress, "too many vision errors")
     decision.evidence["notes"] = list(decision.evidence.get("notes", [])) + ctx.notes
     decision.evidence["calls"] = ctx.calls
-    decision.evidence["cost_usd"] = str(_money(ctx.cost))
+    decision.evidence["cost_usd"] = str(round_money(ctx.cost))
     _apply_events(row, decision, now, deps)
     if decision.done:
         finished = _finish_decision(row, ctx, decision, got.image if got else None)
@@ -974,7 +777,7 @@ def watch_launch(
                     row = LiftoffDetection.objects.filter(
                         launch_key=key, state=LiftoffDetection.State.WATCHING
                     ).first()
-                    _end_row(row, key, "host_closed", now, deps, "the host dropped the launch")
+                    end_row(row, key, "host_closed", now, deps, "the host dropped the launch")
                 return _result(key, "host_closed", steps)
             key = spec.key
             result = watch_step(spec, deps, now, sleep=sleep)
@@ -986,4 +789,4 @@ def watch_launch(
             sleep(result.next_in_s)
     finally:
         if key is not None:
-            _release(deps, key)
+            release_stream(deps, key)
