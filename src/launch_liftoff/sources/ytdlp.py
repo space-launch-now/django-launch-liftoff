@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 import subprocess
 import threading
@@ -55,7 +56,8 @@ RUN_SETTLE_S = 10.0
 # would be up to the length of the burst too late for the rest of the watch. A frame is handed out
 # at once, but its run freezes after the same time.
 RUN_FIRST_SETTLE_S = 2.0
-# The old names, from when only the audio used them.
+# The old names, from when only the audio used them. The audio no longer uses the lag limit
+# (``_SkipWatch``); the name stays as the bound that the tests hold a new run to.
 AUDIO_MAX_LAG_S = RUN_MAX_LAG_S
 AUDIO_SETTLE_S = RUN_SETTLE_S
 AUDIO_FIRST_SETTLE_S = RUN_FIRST_SETTLE_S
@@ -66,6 +68,28 @@ FRAME_SLEW = 0.05
 # audio that came in a burst (a catch-up after a stall) is not skipped. It is the overlap that the
 # speech witness asks for (``OVERLAP_S``): a test holds the two together.
 AUDIO_REACH_BACK_S = 10.0
+# The skip rule of the audio (``_SkipWatch``, Tasks#1949). The audio comes in groups with the
+# rhythm of the stream segments, so its lag has a saw-tooth of one segment and the least lag of a
+# window (the trough) is the lag of the stream. A skip lifts the troughs, and a catch-up lowers
+# them again. The window is a little longer than a segment.
+AUDIO_TROUGH_WINDOW_S = RUN_SETTLE_S
+# The older troughs that the recent ones are compared with: the span before the window.
+AUDIO_BASE_SPAN_S = 30.0
+# A trough this much over the older ones is a rise: a skip, or a catch-up that is under way. Less
+# than the jitter of a segment group (about 0.8 s) and the saw-tooth of the least lag cannot be
+# told from a skip; more than a late segment of a few seconds cannot be told from a skip either,
+# so a skip under this is accepted (see ``_SkipWatch``).
+AUDIO_SKIP_MIN_S = 3.0
+# A further rise of the trough by this much, while a rise is being watched, is a second stall:
+# the wait for the catch-up starts again.
+AUDIO_SKIP_RISE_S = 1.5
+# The group of audio that carries a rise falls by a segment while it arrives: that is no
+# catch-up. A fall counts only this long after the rise began.
+AUDIO_GROUP_S = 3.0
+# A fall of the trough by this much shows that a catch-up is under way. More than the jitter of
+# the groups (about 0.8 s), which moves the troughs up and down. A catch-up has to gain this much
+# in ``RUN_SETTLE_S``: about 1.1 times real time.
+AUDIO_FALL_S = 1.0
 
 YTDLP_TIMEOUT_S = 60.0
 # ``close`` gives each ffmpeg this long (all of them together) to end after ``terminate``, and
@@ -173,11 +197,11 @@ def media_url(info: dict[str, Any]) -> str:
     return str(max(small, key=lambda f: f.get("height") or 0)["url"])
 
 
-def _run_time(units_per_s: float, slew: float = 0.0) -> RunTime:
+def _run_time(units_per_s: float, slew: float = 0.0, max_lag_s: float = RUN_MAX_LAG_S) -> RunTime:
     """The time rule of this module for a stream of ``units_per_s`` units a second."""
     return RunTime(
         units_per_s,
-        max_lag_s=RUN_MAX_LAG_S,
+        max_lag_s=max_lag_s,
         settle_s=RUN_SETTLE_S,
         first_settle_s=RUN_FIRST_SETTLE_S,
         slew=slew,
@@ -214,6 +238,101 @@ class _JpegCutter:
             self._on_frame(Frame(jpeg=jpeg, taken_at=self._stamp()))
 
 
+class _SkipWatch:
+    """Sees a skip of the audio from the troughs of its lag (Tasks#1949).
+
+    The guess of an ``observe`` is the wall time minus the audio fed so far: how long the newest
+    sample was on air, at the latest. Audio comes in groups with the rhythm of the stream
+    segments, so the guess rises by a segment during a group's wait and falls back when the group
+    arrives. Its least value over a window (the trough) is steady, to within the jitter of the
+    groups. A skip makes the audio that follows later than the sample clock says, for good: each
+    trough is higher by the size of the skip. A stall that holds the audio back and then lets it
+    catch up lifts the troughs as well, but they fall again. So the watch compares the troughs of
+    the last ``AUDIO_TROUGH_WINDOW_S`` with the older ones. A rise of ``AUDIO_SKIP_MIN_S`` that
+    has not fallen by ``AUDIO_FALL_S`` for ``RUN_SETTLE_S`` is a skip. A further rise (a second
+    stall inside a catch-up) starts the wait again: the catch-up is then judged from the new top.
+
+    While a rise is watched and has not fallen yet, the audio may be a skip, and a clip would be
+    stamped on the old time line: ``suspect`` says so, and the buffer gives no clip. A skip is
+    then found within about two windows, and a catch-up gives its first fall at once.
+
+    Known limits. A skip that lifts the troughs by less than ``AUDIO_SKIP_MIN_S`` (3 s) is no more
+    than a late segment and goes unseen. A catch-up slower than 1.1 times real time falls by
+    less than ``AUDIO_FALL_S`` in ``RUN_SETTLE_S`` and counts as a skip. A stream whose segments are
+    longer than the window shows a saw-tooth in the troughs as well and may be held back for a
+    window.
+    """
+
+    def __init__(self, bytes_per_s: int) -> None:
+        self._rate = bytes_per_s
+        self._seen: list[tuple[float, float, int]] = []  # (wall s, guess s, position)
+        self._base = 0.0  # the least older trough, as a guess
+        self._jump = 0  # the position at which the audio after the rise starts
+        self._floor: float | None = None  # the least trough since the rise began
+        self._since = 0.0  # when the troughs last fell, or rose
+        self._began = 0.0  # when the rise began, or rose again
+        self._fell = False
+
+    def reset(self) -> None:
+        self._seen.clear()
+        self._floor = None
+        self._fell = False
+
+    @property
+    def suspect(self) -> bool:
+        """A rise of the troughs is watched and has not fallen yet."""
+        return self._floor is not None and not self._fell
+
+    def observe(self, now: datetime, position: int) -> bool:
+        """Take the position after the newest sample. True when the audio has skipped."""
+        t = now.timestamp()
+        seen = self._seen
+        seen.append((t, t - position / self._rate, position))
+        edge = t - AUDIO_TROUGH_WINDOW_S
+        cut = 0  # the samples before it are older than the window
+        while seen[cut][0] <= edge:
+            cut += 1
+        first = cut  # the samples before it are too old for the base
+        if self._floor is None:
+            if cut == 0:  # nothing older than the window to compare with
+                return False
+            keep = seen[cut - 1][0] - AUDIO_BASE_SPAN_S
+            first = 0
+            while seen[first][0] < keep:
+                first += 1
+            self._base = min(g for _, g, _ in seen[first:cut])
+        top = min(g for _, g, _ in seen[cut:])
+        if top - self._base < AUDIO_SKIP_MIN_S:
+            self._floor = None
+            del seen[:first]
+            return False
+        if self._floor is None:  # a rise begins: note where the audio after it starts
+            self._jump = self._last_low(first, cut)
+            self._floor, self._since, self._began, self._fell = top, t, t, False
+        elif top > self._floor + AUDIO_SKIP_RISE_S:
+            self._floor, self._since, self._began, self._fell = top, t, t, False
+        elif top < self._floor - AUDIO_FALL_S:
+            # The group that carries the rise falls by a segment as it arrives: no catch-up yet.
+            self._floor, self._since = top, t
+            self._fell = self._fell or t - self._began >= AUDIO_GROUP_S
+        del seen[:cut]
+        return t - self._since >= RUN_SETTLE_S
+
+    def _last_low(self, first: int, cut: int) -> int:
+        """The position after the newest older sample that is not lifted, or 0."""
+        low = self._base + AUDIO_SKIP_MIN_S / 2
+        for _, guess, position in reversed(self._seen[first:cut]):
+            if guess < low:
+                return position
+        return 0
+
+    @property
+    def jump(self) -> int:
+        """The position of the first sample after the last trough that was not lifted: the audio
+        from there on follows the skip. 0 when there is none."""
+        return self._jump
+
+
 class _PcmBuffer:
     """The newest ``keep_s`` seconds of audio, with the time of each sample.
 
@@ -231,17 +350,25 @@ class _PcmBuffer:
     that no clip has held, so the stream time does not go back.
 
     A stall makes the stream time fall behind the wall clock. A catch-up after the stall brings
-    the lag down again, and nothing is lost. So the buffer does not act on a lag over
-    ``RUN_MAX_LAG_S`` at once: it waits until the lag has stopped shrinking for
-    ``RUN_SETTLE_S``. A catch-up that gains less than ``CATCH_UP_S`` in that time (under about
-    1.02 times real time) counts as no catch-up. A second stall while the lag is still over the
-    limit is not seen as one: real audio comes in groups with the rhythm of the stream segments,
-    and the lag rises by a segment at each group. When the lag has stopped shrinking, the audio
-    was skipped, and a new run starts at the first sample that no clip has held, with the time
-    jump equal to the lag that is left. A clip never crosses the start of a run. A lag under the
-    limit stays: the times
-    are behind by that much (a skip of that size goes unseen). The sample clock itself drifts from
-    the wall clock (100 ppm is 15 s in about 42 h): a new run starts then, and that is fine.
+    the lag down again, and nothing is lost; a skip (the live edge moved on) does not. ``RunTime``
+    tells them apart by a lag limit for the frames (``RUN_MAX_LAG_S``). The audio does not use that
+    limit: the lag of audio that comes in groups has a saw-tooth of one segment, so a limit under
+    one segment finds nothing, and a limit over it finds no skip of 12 s or less, and also takes a
+    second stall inside a catch-up for a skip (Tasks#1949). The buffer uses ``_SkipWatch``, which
+    compares the troughs of the lag with the older ones: a rise of 3 s or more that does not fall
+    for ``RUN_SETTLE_S`` is a skip, and a second stall in a catch-up restarts the wait. While a
+    rise has not fallen, ``tail`` gives no clip (nothing is lost: the next clip reaches back), so
+    that no clip is stamped on the old time line. A new run then starts at the first sample after
+    the skip (or at the first that no clip has held, when that is later), with the time jump equal
+    to the lag that is left. A clip never crosses the start of a run.
+
+    What the watch does not tell. A skip that lifts the troughs by under ``AUDIO_SKIP_MIN_S`` is a
+    late segment and goes unseen. A catch-up slower than about 1.1 times real time counts as a
+    skip. The audio of a word that the skip cuts is cut: the word may be stored as two pieces. The
+    sample clock drifts from the wall clock (100 ppm is 0.4 s in an hour) and no step shows it.
+    Nothing here changes the time of a sample that a clip holds, so the line stays where the first
+    clip froze it: it can be up to the jitter of the first groups (a few seconds on a live
+    stream) later than the least guess, which the frames now correct (``FRAME_SLEW``).
 
     Whole samples only: an odd byte at the end of a chunk waits for the next chunk.
     """
@@ -254,7 +381,9 @@ class _PcmBuffer:
         self._carry = b""  # the first byte of a sample that is not whole yet
         self._first = 0  # bytes fed before the first byte of ``_data``
         self._fed = 0  # bytes fed in all (whole samples)
-        self._time = _run_time(AUDIO_RATE * 2)  # a unit is one byte
+        # A unit is one byte. ``RunTime`` finds no skip here (no limit): ``_SkipWatch`` does.
+        self._time = _run_time(AUDIO_RATE * 2, max_lag_s=math.inf)
+        self._skip = _SkipWatch(AUDIO_RATE * 2)
         self._handed: int | None = None  # the byte index after the newest clip
         self._reopened = False  # a new ffmpeg has started and has given no chunk yet
 
@@ -274,13 +403,15 @@ class _PcmBuffer:
             if self._reopened:
                 self._reopened = False
                 self._time.start_run(max(self._fed, self._first), self._fed, now)
+                self._skip.reset()
             self._data += chunk
             self._fed += whole
             if len(self._data) > self._keep:
                 drop = len(self._data) - self._keep
                 del self._data[:drop]
                 self._first += drop
-            if self._time.observe(self._fed, now):
+            self._time.observe(self._fed, now)
+            if self._skip.observe(now, self._fed):
                 self._new_run(now)
 
     def reopen(self) -> None:
@@ -294,8 +425,14 @@ class _PcmBuffer:
             self._reopened = True
 
     def _new_run(self, now: datetime) -> None:
-        start = self._time.start if self._handed is None else max(self._handed, self._time.start)
-        self._time.start_run(max(start, self._first), self._fed, now)
+        """The audio skipped: a new run starts at the first sample after the skip (not at the
+        sample that the skip was found at, which is a window and a settle time later), or at the
+        first sample that no clip has held, when that is later."""
+        start = max(self._skip.jump, self._time.start, self._first)
+        if self._handed is not None:
+            start = max(start, self._handed)
+        self._time.start_run(start, self._fed, now)
+        self._skip.reset()
 
     def tail(self, seconds: float) -> tuple[bytes, datetime | None]:
         """The newest ``seconds`` of the current run, and the time of its first sample.
@@ -311,6 +448,7 @@ class _PcmBuffer:
                 or not size
                 or self._time.time is None
                 or self._fed == self._time.start
+                or self._skip.suspect  # the audio may have skipped: wait to see
             ):
                 return b"", None
             if not self._time.settled(self._clock()):
