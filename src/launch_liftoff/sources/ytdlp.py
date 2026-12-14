@@ -20,12 +20,17 @@ The modes engine uses ``open_feed(fps)``: its own ``ffmpeg`` at ``fps`` frames a
 ``FrameFeed`` that it fills. ``frames`` keeps the 5 s reader that the removed rules engine used,
 and stamps each frame with the time it leaves the pipe. A frame of a feed gets its picture time,
 counted in frames from a run time by the rule that the audio uses (``RunTime``).
+
+The ``ffmpeg`` of each feed and of the audio is watched (``sources/reader.py``, Tasks#1956): an end
+or a stall is logged, the process is opened again when it ended, and ``audio()`` and the feeds say
+what their reader is doing. The ``frames`` path is not watched.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import threading
 import time
@@ -35,8 +40,9 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from launch_liftoff.engine.feeds import FrameFeed
+from launch_liftoff.engine.feeds import ENDED, STALLED, FrameFeed
 from launch_liftoff.errors import NotLive, StreamEnded, StreamError, StreamRefused
+from launch_liftoff.sources.reader import Child, Reader, StderrTail
 from launch_liftoff.sources.runtime import RunTime
 from launch_liftoff.types import AudioClip, Frame, LiveCheck, LiveStream, StreamRef
 
@@ -108,10 +114,30 @@ def run_command(args: Sequence[str], timeout: float) -> Any:
     )
 
 
+# What the server said, in the forms of ffmpeg ("Server returned 403 Forbidden (access denied)",
+# "Server returned 4XX Client Error, but not one of 40{0,1,3,4}") and of yt-dlp ("HTTP Error 429").
+_HTTP_4XX = re.compile(r"(?:server returned|http error)[: ]*(4\d\d|4xx)")
+
+
+def _http_refusal(lowered: str) -> str | None:
+    """The code of an HTTP 4xx in ``lowered`` that is a refusal: every 4xx but 404 (a live segment
+    can be gone for a moment) and 408 (a time-out). ``4xx`` is ffmpeg's line for a 4xx it has no
+    name for: in ffmpeg 7.1 a 408, a 410 and a 429-like code all come as that one line, which
+    cannot be told apart, so it stays a refusal. Only text that names 408 (yt-dlp's ``HTTP Error
+    408``) is retried."""
+    for code in _HTTP_4XX.findall(lowered):
+        if code not in ("404", "408"):
+            return f"http {code}"
+    return None
+
+
 def classify_error(stderr: str, site: str) -> Exception:
     """Map yt-dlp or ffmpeg error text to an error. A refusal is never retried by the module."""
     text = (stderr or "").strip()
     lowered = text.lower()
+    code = _http_refusal(lowered)
+    if code is not None:
+        return StreamRefused(f"{site} refused the stream: {code}", site=site, reason=code)
     for marker in _REFUSAL_MARKERS:
         if marker in lowered:
             return StreamRefused(f"{site} refused the stream: {marker}", site=site, reason=marker)
@@ -172,6 +198,10 @@ class _JpegCutter:
     def __init__(self, stamp: Callable[[], datetime], on_frame: Callable[[Frame], None]):
         self._stamp = stamp
         self._on_frame = on_frame
+        self._pending = b""
+
+    def reset(self) -> None:
+        """Drop a half frame: the process it came from has ended."""
         self._pending = b""
 
     def feed(self, chunk: bytes) -> None:
@@ -253,6 +283,7 @@ class _PcmBuffer:
         self._fed = 0  # bytes fed in all (whole samples)
         self._time = _run_time(AUDIO_RATE * 2)  # a unit is one byte
         self._handed: int | None = None  # the byte index after the newest clip
+        self._reopened = False  # a new ffmpeg has started and has given no chunk yet
 
     @property
     def runs(self) -> int:
@@ -267,6 +298,9 @@ class _PcmBuffer:
             self._carry, chunk = chunk[whole:], chunk[:whole]
             if not chunk:
                 return
+            if self._reopened:
+                self._reopened = False
+                self._time.start_run(max(self._fed, self._first), self._fed, now)
             self._data += chunk
             self._fed += whole
             if len(self._data) > self._keep:
@@ -275,6 +309,16 @@ class _PcmBuffer:
                 self._first += drop
             if self._time.observe(self._fed, now):
                 self._new_run(now)
+
+    def reopen(self) -> None:
+        """The ``ffmpeg`` ended and a new one starts: a new run begins at the first chunk it gives,
+        not now (its first audio comes seconds after the open, and the run time only moves down,
+        so a run started at the open would stamp every clip early). Until that chunk, ``tail``
+        gives nothing. An odd byte of the old process is dropped. A clip never crosses the start
+        of a run, so nothing of the old run is handed out as new."""
+        with self._lock:
+            self._carry = b""
+            self._reopened = True
 
     def _new_run(self, now: datetime) -> None:
         start = self._time.start if self._handed is None else max(self._handed, self._time.start)
@@ -289,7 +333,12 @@ class _PcmBuffer:
         """
         size = int(seconds * AUDIO_RATE) * 2
         with self._lock:
-            if not size or self._time.time is None or self._fed == self._time.start:
+            if (
+                self._reopened
+                or not size
+                or self._time.time is None
+                or self._fed == self._time.start
+            ):
                 return b"", None
             if not self._time.settled(self._clock()):
                 return b"", None  # the guess is still moving: wait for it to settle
@@ -340,11 +389,21 @@ class _FrameStamper:
         self._time = _run_time(fps, FRAME_SLEW)
         self._count = 0  # frames stamped so far
         self._last: datetime | None = None
+        self._reopened = False
+
+    def new_run(self) -> None:
+        """The ``ffmpeg`` of the feed ended and a new one starts: the next frame begins a new run
+        of the time line (``RunTime.start_run``), whose time is guessed again. The first group
+        after the open is stamped like the start of a feed (see above), and the times still rise."""
+        self._reopened = True
 
     def __call__(self) -> datetime:
         now = self._clock()
         index = self._count
         self._count += 1
+        if self._reopened:
+            self._reopened = False
+            self._time.start_run(index, index, now)
         if self._time.observe(self._count, now):  # the stream skipped: a new run at this frame
             self._time.start_run(index, self._count, now)
         if self._time.settled(now):
@@ -354,69 +413,6 @@ class _FrameStamper:
             stamp = self._last + _TICK
         self._last = stamp
         return stamp
-
-
-READ_SIZE = 65536
-STDERR_TAIL_BYTES = 4096
-
-
-def _read_some(stream: Any) -> bytes:
-    """Bytes that are there now, at most ``READ_SIZE``, waiting only for the first one.
-
-    ``Popen(stdout=PIPE)`` gives a ``BufferedReader`` whose ``read(n)`` waits for ``n`` bytes, so
-    a JPEG of 20 KB waited for the frames behind it (Tasks#1944). ``read1`` makes one read of the
-    pipe and returns what that gave: on Linux (``read`` of the descriptor) and on Windows (the
-    pipe read) alike. It also works on any buffered reader, so the pipe and the arguments of
-    ``Popen`` stay as they were. A stream without ``read1`` (a bare fake) falls back to ``read``.
-    """
-    reader = getattr(stream, "read1", None)
-    return reader(READ_SIZE) if reader is not None else stream.read(READ_SIZE)
-
-
-class _StderrTail:
-    """Read the stderr of one child until it ends and keep the last ``STDERR_TAIL_BYTES``.
-
-    Nobody else reads that pipe, and a full pipe blocks the child. The tail is the error text
-    for ``classify_error``; the rest is dropped.
-    """
-
-    def __init__(self, stream: Any) -> None:
-        self._lock = threading.Lock()
-        self._tail = b""
-        self.thread = threading.Thread(target=self._drain, args=(stream,), daemon=True)
-        self.thread.start()
-
-    def _drain(self, stream: Any) -> None:
-        try:
-            while True:
-                chunk = _read_some(stream)
-                if not chunk:
-                    return
-                with self._lock:
-                    self._tail = (self._tail + chunk)[-STDERR_TAIL_BYTES:]
-        except (OSError, ValueError):  # the pipe closed under us
-            return
-
-    def text(self, wait_s: float = 0.0) -> str:
-        """The tail as text. With ``wait_s``, first wait that long for the pipe to end."""
-        if wait_s:
-            self.thread.join(timeout=wait_s)
-        with self._lock:
-            return self._tail.decode("utf-8", "replace")
-
-
-def _pump(
-    stream: Any, sink: Callable[[bytes], None], on_end: Callable[[], None] | None = None
-) -> None:
-    try:
-        while True:
-            chunk = _read_some(stream)
-            if not chunk:
-                return
-            sink(chunk)
-    finally:
-        if on_end is not None:
-            on_end()
 
 
 def _now() -> float:
@@ -457,17 +453,23 @@ class YtDlpStream:
         sleep: Callable[[float], None],
         timeout: float,
         warmup_s: float,
+        supervise: bool = True,
     ):
         self.ref = ref
         self._ytdlp, self._ffmpeg = ytdlp, ffmpeg
         self._runner, self._popen = runner, popen
         self._clock, self._sleep = clock, sleep
         self._timeout, self._warmup_s = timeout, warmup_s
+        self._supervise = supervise
         self._url: str | None = None
+        self._url_lock = threading.Lock()  # only ever held for a read or a write of ``_url``
+        self._resolve_lock = threading.Lock()  # one ``yt-dlp`` call for an address at a time
+        self._reg_lock = threading.Lock()  # the lists of processes and threads below
+        self._readers: dict[str, Reader] = {}
         self._video = _JpegBuffer(clock)
         self._pcm = _PcmBuffer(clock=clock)
         self._procs: dict[str, Any] = {}
-        self._stderr: dict[str, _StderrTail] = {}
+        self._stderr: dict[str, StderrTail] = {}
         self._feeds: dict[float, FrameFeed] = {}
         self._threads: list[threading.Thread] = []
 
@@ -501,35 +503,114 @@ class YtDlpStream:
     def live_check(self) -> LiveCheck:
         info = self._info()
         check = live_check_from_info(info)
-        if check.live and self._url is None:
-            self._url = media_url(info)
+        with self._url_lock:
+            if check.live and self._url is None:
+                self._url = media_url(info)
         return check
 
+    # --- the media address ------------------------------------------------------------------
+
+    def _media_url(self) -> str:
+        """The media address: one ``yt-dlp`` call, the first time that anyone asks."""
+        return self._resolve(None)
+
+    def _new_media_url(self, failed: str) -> str:
+        """A new address after ``failed`` did not work: one new ``yt-dlp`` call, which also
+        serves a second reader that asks while it runs."""
+        return self._resolve(failed)
+
+    def _resolve(self, failed: str | None) -> str:
+        """The address, asked for again only when it is still ``failed``. The ``yt-dlp`` call (up
+        to 60 s) runs under ``_resolve_lock`` and outside ``_url_lock``, so ``live_check`` and the
+        other readers are never held up by it; a reader that waits on ``_resolve_lock`` finds the
+        new address when its turn comes and makes no second call."""
+        with self._resolve_lock:
+            with self._url_lock:
+                current = self._url
+            if current is not None and current != failed:
+                return current
+            url = media_url(self._info())
+            with self._url_lock:
+                self._url = url
+            return url
+
     # --- ffmpeg ---------------------------------------------------------------------------
+
+    def _spawn(
+        self,
+        name: str,
+        url: str,
+        args: list[str],
+        sink: Callable[[bytes], None],
+        on_end: Callable[[], None] | None = None,
+    ) -> Child:
+        """Start one ``ffmpeg`` on ``url`` and register its process and threads under ``name``."""
+        popen = self._popen or subprocess.Popen
+        proc = popen(  # noqa: S603
+            [self._ffmpeg, "-hide_banner", "-loglevel", "error", "-i", url, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        child = Child(proc, sink, on_end)
+        with self._reg_lock:
+            self._procs[name] = proc
+            if child.tail is not None:
+                self._stderr[name] = child.tail
+            self._threads.append(child.thread)
+        return child
+
+    def _unregister(self, name: str, child: Child) -> None:
+        """Take an ended child out of the lists, so that ``close`` does not wait for it."""
+        with self._reg_lock:
+            if self._procs.get(name) is child.proc:
+                del self._procs[name]
+                self._stderr.pop(name, None)
+            if child.thread in self._threads:
+                self._threads.remove(child.thread)
 
     def _start(
         self,
         name: str,
         args: list[str],
         sink: Callable[[bytes], None],
-        on_end: Callable[[], None] | None = None,
     ) -> None:
+        """The process of the ``frames`` reader: not watched."""
         if name in self._procs:
             return
-        if self._url is None:
-            self._url = media_url(self._info())
-        popen = self._popen or subprocess.Popen
-        proc = popen(  # noqa: S603
-            [self._ffmpeg, "-hide_banner", "-loglevel", "error", "-i", self._url, *args],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+        self._spawn(name, self._media_url(), args, sink)
+
+    def _reader(
+        self,
+        name: str,
+        label: str,
+        args: list[str],
+        sink: Callable[[bytes], None],
+        *,
+        on_new_run: Callable[[], None],
+        feed: FrameFeed | None = None,
+    ) -> Reader:
+        """Build a watched ``ffmpeg`` (``Reader``) that writes into ``sink``. It is not started:
+        ``sink`` calls ``reader.note_unit``, so the caller names the reader first, then ``_begin``.
+        """
+        reader = Reader(
+            label,
+            launch=lambda url: self._spawn(name, url, args, sink, reader.wake),
+            retire=lambda child: self._unregister(name, child),
+            address=self._media_url,
+            new_address=self._new_media_url,
+            refused=lambda text: isinstance(classify_error(text, self.site), StreamRefused),
+            clock=self._clock,
+            on_new_run=on_new_run,
+            on_health=feed.set_health if feed is not None else None,
+            on_give_up=feed.finish if feed is not None else None,
+            supervise=self._supervise,
         )
-        self._procs[name] = proc
-        if getattr(proc, "stderr", None) is not None:
-            self._stderr[name] = _StderrTail(proc.stderr)
-        thread = threading.Thread(target=_pump, args=(proc.stdout, sink, on_end), daemon=True)
-        thread.start()
-        self._threads.append(thread)
+        return reader
+
+    def _begin(self, name: str, reader: Reader) -> None:
+        """Start the process of ``reader`` (the first data may come at once) and keep it."""
+        reader.start()
+        self._readers[name] = reader
 
     def _start_video(self) -> None:
         fps = f"fps=1/{FRAME_EVERY_S:g},scale=640:-2"
@@ -552,30 +633,53 @@ class YtDlpStream:
         feed = self._feeds.get(fps)
         if feed is None:
             feed = FrameFeed(self._clock)
-            cutter = _JpegCutter(_FrameStamper(fps, self._clock), feed.push)
-            self._start(
+            stamper = _FrameStamper(fps, self._clock)
+
+            def on_frame(frame: Frame) -> None:
+                reader.note_unit()
+                feed.push(frame)
+
+            cutter = _JpegCutter(stamper, on_frame)
+
+            def new_run() -> None:
+                cutter.reset()
+                stamper.new_run()
+
+            args = [
+                "-an",
+                "-vf",
+                f"fps={fps:g},scale=640:-2",
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "5",
+                "-",
+            ]
+            reader = self._reader(
                 f"feed-{fps:g}",
-                [
-                    "-an",
-                    "-vf",
-                    f"fps={fps:g},scale=640:-2",
-                    "-f",
-                    "image2pipe",
-                    "-c:v",
-                    "mjpeg",
-                    "-q:v",
-                    "5",
-                    "-",
-                ],
+                f"feed {fps:g} fps",
+                args,
                 cutter.feed,
-                feed.finish,
+                on_new_run=new_run,
+                feed=feed,
             )
+            self._begin(f"feed-{fps:g}", reader)
             self._feeds[fps] = feed
         return feed
 
     def _start_audio(self) -> None:
+        if "audio" in self._procs or "audio" in self._readers:
+            return
         args = ["-vn", "-ac", "1", "-ar", str(AUDIO_RATE), "-f", "s16le", "-"]
-        self._start("audio", args, self._pcm.feed)
+
+        def sink(chunk: bytes) -> None:
+            reader.note_unit()
+            self._pcm.feed(chunk)
+
+        reader = self._reader("audio", "audio", args, sink, on_new_run=self._pcm.reopen)
+        self._begin("audio", reader)
 
     def _exit_error(self, name: str) -> Exception | None:
         proc = self._procs.get(name)
@@ -608,6 +712,13 @@ class YtDlpStream:
 
     def audio(self, seconds: float) -> AudioClip | None:
         self._start_audio()
+        reader = self._readers.get("audio")
+        if reader is not None:
+            health = reader.health()
+            if health.state == ENDED:
+                raise StreamEnded(f"the audio ended: {health.reason}")
+            if health.state == STALLED:
+                return None  # the clip that the buffer holds is old: never give it out as new
         pcm, started_at = self._pcm.tail(seconds)
         if not pcm:
             return None
@@ -636,9 +747,14 @@ class YtDlpStream:
         process is gone: the threads get ``CLOSE_WAIT_S`` in all. The worst case is three times
         ``CLOSE_WAIT_S``; with processes that end at once it is a few milliseconds.
         """
+        readers = list(self._readers.values())
+        for reader in readers:
+            reader.halt()  # first: no process is opened again while the rest closes
         for feed in self._feeds.values():
             feed.finish()
-        procs = list(self._procs.values())
+        with self._reg_lock:
+            procs = list(self._procs.values())
+            threads = [*self._threads, *(t.thread for t in self._stderr.values())]
         for proc in procs:
             _try(proc.terminate)
         alive = _wait_all(procs, _now() + CLOSE_WAIT_S)
@@ -646,12 +762,14 @@ class YtDlpStream:
             _try(proc.kill)
         _wait_all(alive, _now() + CLOSE_WAIT_S)
         deadline = _now() + CLOSE_WAIT_S
-        for thread in [*self._threads, *(t.thread for t in self._stderr.values())]:
+        for thread in [*threads, *(r.thread for r in readers if r.thread is not None)]:
             thread.join(timeout=max(0.0, deadline - _now()))
-        self._procs.clear()
-        self._stderr.clear()
+        with self._reg_lock:
+            self._procs.clear()
+            self._stderr.clear()
+            self._threads.clear()
+        self._readers.clear()
         self._feeds.clear()
-        self._threads.clear()
 
 
 class YtDlpFrameSource:
@@ -669,6 +787,7 @@ class YtDlpFrameSource:
         sleep: Callable[[float], None] = time.sleep,
         timeout: float = YTDLP_TIMEOUT_S,
         warmup_s: float = WARMUP_S,
+        supervise: bool = True,
     ):
         self.kind = kind
         self._kw: dict[str, Any] = {
@@ -680,6 +799,7 @@ class YtDlpFrameSource:
             "sleep": sleep,
             "timeout": timeout,
             "warmup_s": warmup_s,
+            "supervise": supervise,
         }
 
     def open(self, ref: StreamRef) -> LiveStream:

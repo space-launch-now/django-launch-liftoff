@@ -328,6 +328,17 @@ def _log_first_frame(label: str, feed: FrameFeedLike) -> None:
     remove.append(feed.subscribe(seen))
 
 
+def _feed_lost_detail(feed: FrameFeedLike) -> str:
+    """Why the look feed ended, for the end reason and so for the NO RESULT notice (Tasks#1956).
+
+    The reader of the feed has already tried to open its ``ffmpeg`` again (``sources/reader.py``);
+    a feed that is ``ended`` is one it gave up on, or one that was closed. Its ``health`` holds the
+    cause, with no address in it. A feed with no ``health`` (a test double) gives the old text."""
+    health = getattr(feed, "health", None)
+    reason = health().reason if callable(health) else ""
+    return f"the look feed ended: {reason}" if reason else "the frame feed ended"
+
+
 def _open_wire_feed(open_feed: Callable[..., FrameFeedLike]) -> FrameFeedLike | None:
     """The feed of the light and motion wires, at ``WIRE_FEED_FPS``; None (with one warning)
     when it cannot open. The stream closes it with its other feeds. The watch goes on with the
@@ -820,7 +831,7 @@ class _Watch:
         if now > spec.window_end + lim.grace:
             return _Ending("window_closed", "the window closed with no result")
         if self._feed is not None and getattr(self._feed, "ended", False):
-            return _Ending("stream_ended", "the frame feed ended")
+            return _Ending("stream_ended", _feed_lost_detail(self._feed))
         return None
 
     def _ensure_stream(self, spec: LaunchSpec, now: datetime) -> _Ending | None:
@@ -828,9 +839,10 @@ class _Watch:
 
         ``row.acquire`` runs the live check, which sleeps ``PROBE_GAP_S`` (30 s) on this thread.
         Run again near the NET it would stop the tick, the queue and the decider for 30 s, so a
-        bound stream is never searched again here. A dead stream shows as ``feed.ended`` and as
-        look errors; the periodic live check belongs to the ``stream_live`` witness (unit U21,
-        D33), which runs on a thread of its own.
+        bound stream is never searched again here. A dead stream shows as ``feed.ended`` (the
+        look feed's reader opened its ``ffmpeg`` again a few times first; the end reason holds the
+        cause) and as look errors; the periodic live check belongs to the ``stream_live`` witness
+        (unit U21, D33), which runs on a thread of its own.
         """
         if self._stream is not None:
             return None

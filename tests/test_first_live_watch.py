@@ -21,7 +21,8 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 
-from launch_liftoff.sources.ytdlp import _JpegCutter, _pump
+from launch_liftoff.sources.reader import pump as _pump
+from launch_liftoff.sources.ytdlp import _JpegCutter
 from launch_liftoff.transcribers import FasterWhisperTranscriber
 from launch_liftoff.types import Frame
 from tests.engine.builders import BASE
