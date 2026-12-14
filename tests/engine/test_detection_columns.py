@@ -12,6 +12,7 @@ import pytest
 from launch_liftoff.engine import hook
 from launch_liftoff.engine.runner import MODEL_CALLS_KEY
 from launch_liftoff.models import LiftoffDetection
+from launch_liftoff.store import new_row, progress_of
 from tests.engine.test_runner_call_cap import CallingHarness, capped
 from tests.engine.test_runner_evidence import liftoff_launch
 
@@ -144,35 +145,47 @@ def test_a_kept_replay_row_has_the_replay_mark_and_no_dropped_key(live):
     assert progress["extra"]["replay"] is True
 
 
-def test_a_row_with_the_old_keys_resumes_and_ends_with_no_error(live):
+OLD_MARKERS = {
+    "mode": "marker-mode",
+    "tiles": ["marker-tile"],
+    "clock_reads": ["marker-read"],
+    "clock_first_seen_at": "marker-first",
+    "clock_last_seen_at": "marker-last",
+    "scrub_cards": ["marker-card"],
+    "hold_cards": ["marker-hold-card"],
+    "scrub_calls": ["marker-scrub"],
+    "liftoff_calls": ["marker-liftoff"],
+    "hold": {"marker": 1},
+    "hold_closed_at": "marker-closed",
+    "recycles": 987,
+    "candidate": {"marker": 2},
+    "scrub_suspected": "marker-suspected",
+}
+OLD_EXTRA_MARKERS = {"clock_reads": ["marker-extra-read"], "liftoff_calls": ["marker-extra"]}
+
+
+def test_a_row_with_the_old_keys_resumes_and_keeps_every_marker_a_new_row_has_none(live):
     first = CallingHarness(-60, stop_after=3)
     first.run(params=capped(5))
     row = first.row()
-    old = {
-        "mode": "far",
-        "tiles": [{"t": "x", "state": "pre", "clock": None, "clock_text": ""}],
-        "hold": {"clock_text": "", "since": "x", "quote": ""},
-        "candidate": {"n": 1},
-        "recycles": 2,
-        "scrub_suspected": True,
-    }
-    row.progress = {**row.progress, **old}
-    row.progress["extra"]["clock_reads"] = [{"t": "x", "seconds": 1, "text": ""}]
-    row.progress["extra"]["liftoff_calls"] = [{"t": "x", "quote": ""}]
+    row.progress = {**row.progress, **OLD_MARKERS}
+    row.progress["extra"] = {**row.progress["extra"], **OLD_EXTRA_MARKERS}
     row.save()
     LiftoffDetection.objects.update(lease_until=None)
 
     second = CallingHarness(-27, stop_after=200)
     result = second.run(params=capped(5))
 
-    assert result.outcome == "budget"
+    assert result.outcome == "budget"  # resumed, checkpointed (15 s steps) and ended
     ended = second.row()
-    assert ended.state == LiftoffDetection.State.DONE
-    assert ended.calls == 5
+    assert ended.state == LiftoffDetection.State.DONE and ended.calls == 5
+    for key, marker in OLD_MARKERS.items():
+        assert ended.progress[key] == marker
+    for key, marker in OLD_EXTRA_MARKERS.items():
+        assert ended.progress["extra"][key] == marker
     assert "svc" in ended.progress["extra"] and "engine" in ended.progress["extra"]
-    # An old row keeps what it had: nothing reads it, and nothing writes it again.
-    assert ended.progress["mode"] == "far" and ended.progress["recycles"] == 2
-    assert ended.progress["extra"]["clock_reads"] == [{"t": "x", "seconds": 1, "text": ""}]
+    born = new_row(second.spec(), 2, second.now)  # a new row has none of the dropped keys
+    assert set(born.progress) == READ_TOP_KEYS
 
 
 def test_a_row_with_no_progress_resumes_and_ends(live):
@@ -184,3 +197,71 @@ def test_a_row_with_no_progress_resumes_and_ends(live):
 
     assert second.run(params=capped(5)).outcome == "budget"
     assert set(second.row().progress) == READ_TOP_KEYS
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        ([], {"signals": [], "extra": {}}),
+        ("text", {"signals": [], "extra": {}}),
+        (7, {"signals": [], "extra": {}}),
+        ({"extra": []}, {"signals": [], "extra": {}}),
+        ({"extra": "x"}, {"signals": [], "extra": {}}),
+        ({"signals": "look"}, {"signals": [], "extra": {}}),
+        ({"signals": 5}, {"signals": [], "extra": {}}),
+        ({"signals": None}, {"signals": [], "extra": {}}),
+        ({"signals": ("look",), "extra": {"a": 1}}, {"signals": ["look"], "extra": {"a": 1}}),
+    ],
+)
+def test_progress_of_never_raises_and_gives_the_empty_shape(stored, expected):
+    assert progress_of(LiftoffDetection(progress=stored)) == expected
+
+
+def test_progress_of_a_missing_row_is_the_empty_shape():
+    assert progress_of(None) == {"signals": [], "extra": {}}
+
+
+def test_calls_never_goes_down_on_a_resume_with_no_engine_state(live):
+    first = CallingHarness(-60, stop_after=3)
+    first.run(params=capped(1000))
+    LiftoffDetection.objects.update(lease_until=None, progress={}, calls=4)  # no engine state
+
+    second = CallingHarness(-27, stop_after=45)
+    second.run(params=capped(1000))
+
+    assert second.vision.asks > 0
+    assert second.row().calls == 4 + second.vision.asks
+
+
+def test_a_resume_counts_on_from_the_larger_of_the_column_and_the_engine_count(live):
+    def stop_at_three(h):
+        if h.vision.asks >= 3:
+            h.stop.set()
+
+    first = CallingHarness(-60, on_sleep=stop_at_three)
+    first.run(params=capped(5))
+    saved = first.row().progress["extra"]["engine"][MODEL_CALLS_KEY]
+    assert saved > 0
+    LiftoffDetection.objects.update(lease_until=None, calls=saved + 1)  # the column is larger
+
+    second = CallingHarness(-27, stop_after=200)
+    second.run(params=capped(5))
+
+    assert second.row().calls == 5
+    assert second.vision.asks == 5 - (saved + 1)
+
+
+def test_a_resume_with_a_smaller_column_counts_on_from_the_engine_count(live):
+    def stop_at_three(h):
+        if h.vision.asks >= 3:
+            h.stop.set()
+
+    first = CallingHarness(-60, on_sleep=stop_at_three)
+    first.run(params=capped(5))
+    LiftoffDetection.objects.update(lease_until=None, calls=1)  # the engine count (3) is larger
+
+    second = CallingHarness(-27, stop_after=200)
+    second.run(params=capped(5))
+
+    assert second.vision.asks == 2
+    assert second.row().calls == 5

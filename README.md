@@ -503,7 +503,7 @@ level of a scrub call; a liftoff row has none); `stream_kind` and `stream_url`; 
 last 20 end notes) and `evidence_sheet` (the picture of the call); `cost_usd` (the cost of the
 model calls so far); **`calls`, the count of model calls of the watch** (look, slow look, clock,
 text and speech reads, a failed call too), written at each checkpoint and at the end, live or
-kept replay, and carried over a restart of the same attempt; the same number is in
+kept replay, and carried over a restart of the same attempt (a restart counts on from the larger of this column and `model_calls`, so the column never goes down); the same number is in
 `progress["extra"]["engine"]["model_calls"]`; and `notify_*` (the one notice and its claim).
 `progress` has two keys: `signals` (the signals of the call, for the notice) and `extra`
 (`svc`, `engine`, `replay`, `reasons`, `heard`, `speech` and the hold keys). The keys of the

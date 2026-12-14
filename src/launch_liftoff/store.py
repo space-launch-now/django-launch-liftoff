@@ -29,10 +29,15 @@ def progress_of(row: LiftoffDetection | None) -> dict[str, Any]:
     A modes row keeps only these two keys (a new row has no others; ``signals`` and ``extra`` are
     the keys that the module and the host read). A row written before the change still holds the
     keys of the removed rules engine (``mode``, ``tiles``, ``hold`` and the like): they are left
-    as they are, never read and never written back with a new value."""
-    data = dict((row.progress if row is not None else None) or {})
-    data["signals"] = list(data.get("signals") or [])
-    data["extra"] = dict(data.get("extra") or {})
+    as they are, never read and never written back with a new value. It never raises: a
+    ``progress`` or an ``extra`` that is not a dict, or ``signals`` that is not a list or a tuple,
+    gives the empty shape."""
+    stored = row.progress if row is not None else None
+    data = dict(stored) if isinstance(stored, dict) else {}
+    signals = data.get("signals")
+    data["signals"] = list(signals) if isinstance(signals, (list, tuple)) else []
+    extra = data.get("extra")
+    data["extra"] = dict(extra) if isinstance(extra, dict) else {}
     return data
 
 

@@ -318,7 +318,8 @@ class WatchRow:
         """Keep the row and build the step context."""
         spec, deps = self._spec, self._deps
         self._row = row
-        svc = ((row.progress or {}).get("extra") or {}).get("svc") or {}
+        extra = progress_of(row)["extra"]
+        svc = extra.get("svc") or {}
         svc["name"] = spec.name
         svc.setdefault("net0", iso(spec.net))
         self._ctx = StepContext(
@@ -330,7 +331,7 @@ class WatchRow:
             attempt=row.attempt,
             base_cost=Decimal(row.cost_usd),
         )
-        saved = ((row.progress or {}).get("extra") or {}).get("engine")
+        saved = extra.get("engine")
         self.saved_engine = dict(saved) if isinstance(saved, dict) else {}
         return None
 
@@ -370,6 +371,12 @@ class WatchRow:
         """The kind of the bound stream (``youtube`` or ``x``), or ``""`` before one is bound."""
         assert self._ctx is not None
         return (self._ctx.svc.get("stream") or {}).get("kind", "")
+
+    @property
+    def saved_calls(self) -> int:
+        """The model calls that the ``calls`` column holds (0 for a new row)."""
+        assert self._row is not None
+        return max(int(self._row.calls or 0), 0)
 
     @property
     def base_cost(self) -> Decimal:

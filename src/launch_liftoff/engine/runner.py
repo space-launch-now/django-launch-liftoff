@@ -651,7 +651,8 @@ class _Watch:
             conf.get("PRICES"), conf.get("MAX_COST_USD"), initial=row.base_cost
         )
         saved = row.saved_engine if row.saved_engine.get("name") == hook.MODES else {}
-        self._model_calls = _ModelCalls(_saved_model_calls(saved))
+        # The count never goes down: a row with calls in the column and no engine state keeps them.
+        self._model_calls = _ModelCalls(max(_saved_model_calls(saved), row.saved_calls))
         self._deps = replace(deps, vision=_CountedVision(deps.vision, self._model_calls))
         saved_seq = saved.get("seq") if isinstance(saved.get("seq"), int) else 0
         self._table = parts.table

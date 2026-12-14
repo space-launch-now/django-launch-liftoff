@@ -182,6 +182,7 @@ def test_a_saved_value_that_is_no_count_starts_from_zero(live, junk):
     first.run(params=capped(5))
     row = first.row()
     row.progress["extra"]["engine"][MODEL_CALLS_KEY] = junk
+    row.calls = 0  # the column counts too (Tasks#1968), so it is cleared here
     row.save()
     LiftoffDetection.objects.update(lease_until=None)
 
