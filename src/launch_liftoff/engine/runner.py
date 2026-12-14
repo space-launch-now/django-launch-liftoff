@@ -71,6 +71,7 @@ from launch_liftoff.engine import hook
 from launch_liftoff.engine.actions import Call, EndWatch, EnterMode
 from launch_liftoff.engine.decider import Decider, TreeError
 from launch_liftoff.engine.eventlog import EngineParts, EventLogError, EventWriter, read_events
+from launch_liftoff.engine.evidence import EVIDENCE_WITNESSES, Evidence, gather
 from launch_liftoff.engine.feeds import FrameFeedLike
 from launch_liftoff.engine.intake import Intake
 from launch_liftoff.engine.modes import DEFAULT_ROWS, HOLD, ModeError
@@ -95,7 +96,14 @@ from launch_liftoff.errors import BudgetExceeded, NotLive, StreamError, StreamRe
 from launch_liftoff.scorer import score_detection
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
 from launch_liftoff.truth import TruthTracker
-from launch_liftoff.types import Deps, Frame, LaunchSpec, LiveStream, WatchResult
+from launch_liftoff.types import (
+    NO_RESULT_OUTCOMES,
+    Deps,
+    Frame,
+    LaunchSpec,
+    LiveStream,
+    WatchResult,
+)
 
 __all__ = [
     "CHECKPOINT_EVERY_S",
@@ -154,6 +162,10 @@ _WIRE_KEEP = (
 # Frames a second of the feed the light and motion wires read: the rate they were tuned at. The
 # look keeps its own feed at the look rate (Tasks#1951).
 WIRE_FEED_FPS = FPS
+EVIDENCE_KEEP = 600  # pulses kept for the notice of a call: about ten minutes of looks
+ALL_FRAMES = 100_000  # ``feed.latest(ALL_FRAMES, 0.0)``: every frame the feed holds
+_URL = re.compile(r"\b\w+://\S+")
+_LOG_DETAIL_CHARS = 120
 
 
 def outcome_for_end(reason: str) -> str:
@@ -463,6 +475,28 @@ class _ModelCalls:
             self._count += 1
 
 
+class _Counter:
+    """A count that the feed's reader thread raises and the loop thread reads."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._count = 0
+
+    def add(self, _frame: Frame | None = None) -> None:
+        with self._lock:
+            self._count += 1
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return self._count
+
+
+def _log_text(text: str) -> str:
+    """A reason for a log line: no address (a webcast address is never logged), clipped."""
+    return _URL.sub("<address>", text)[:_LOG_DETAIL_CHARS]
+
+
 class _CountedVision:
     """The vision backend of the host, with one count for each ``ask``.
 
@@ -553,6 +587,9 @@ class _Watch:
         self._ticker = Ticker()
         self._wires = _WireLog()
         self._calls: list[dict[str, Any]] = []
+        self._memory: deque[Event] = deque(maxlen=EVIDENCE_KEEP)  # for the reasons of a call
+        self._frames_seen = _Counter()
+        self._unsubscribe_frames: Callable[[], None] | None = None
         self._stream: LiveStream | None = None
         self._feed: FrameFeedLike | None = None
         self._next_acquire: datetime | None = None
@@ -613,6 +650,8 @@ class _Watch:
         if self._is_shut:
             return
         self._is_shut = True
+        if self._unsubscribe_frames is not None:
+            self._unsubscribe_frames()
         if self._writer is not None:
             self._writer.close()
         # A database fault of the writer is logged by the writer and never raised here.
@@ -623,6 +662,12 @@ class _Watch:
 
     def run(self) -> WatchResult:
         steps = 0
+        logger.info(
+            "watch start: launch %s attempt %d in mode %s",
+            self._row.key,
+            self._row.attempt,
+            self._decider.mode,
+        )
         try:
             while True:
                 if self._stop is not None and self._stop.is_set():
@@ -667,6 +712,18 @@ class _Watch:
     def _end(self, ending: _Ending, steps: int) -> WatchResult:
         now = self._clock()
         self._stop_witnesses()  # the witnesses stop before the notice goes out; the writers after
+        logger.info(
+            "watch end: launch %s attempt %d outcome %s (%s); %d loop steps, %d frames, "
+            "%d calls, %d model calls",
+            self._row.key,
+            self._row.attempt,
+            ending.outcome,
+            _log_text(ending.detail),
+            steps,
+            self._frames_seen.count,
+            len(self._calls),
+            self._model_calls.count,
+        )
         self._row.finish(
             ending.outcome,
             now,
@@ -674,6 +731,7 @@ class _Watch:
             engine=self._engine_state(now, self._end_record(ending, now)),
             cost=self._meter.cost,
             call=ending.call,
+            evidence=self._final_evidence(ending),
         )
         self._shutdown()  # the notice is out: close the writers before the tail
         self._close_truth(ending)
@@ -779,6 +837,17 @@ class _Watch:
             self._registry.register(name, factory, replace=True)
         self._stream, self._feed = stream, witnesses.feed
         self._apply_mode()
+        if self._unsubscribe_frames is not None:
+            self._unsubscribe_frames()
+        subscribe = getattr(self._feed, "subscribe", None)
+        self._unsubscribe_frames = subscribe(self._frames_seen.add) if subscribe else None
+        logger.info(
+            "stream bound: launch %s attempt %d, %s stream, witnesses %s",
+            self._row.key,
+            self._row.attempt,
+            self._row.stream_kind or "unknown",
+            ",".join(sorted(self._group.running())) or "none",
+        )
 
     def _unbind(self) -> None:
         if self._stream is not None:
@@ -790,10 +859,18 @@ class _Watch:
         if self._stream is None:
             return
         wanted = self._table.row(self._decider.mode).witnesses
-        stale = [name for name in self._group.running() if name not in wanted]
+        before = set(self._group.running())
+        stale = [name for name in before if name not in wanted]
         if stale:
             self._group.stop(stale)
         self._group.start(wanted)
+        running = set(self._group.running())
+        if running != before:
+            logger.info(
+                "mode %s: witnesses running %s",
+                self._decider.mode,
+                ",".join(sorted(running)) or "none",
+            )
 
     # -- pulses and the decider ----------------------------------------------------------------
 
@@ -816,17 +893,21 @@ class _Watch:
         changed = False
         failure: _Ending | None = None  # a limit or a tree failure; a liftoff call beats it
         called: list[_Decided] = []  # every call of this batch; the wires are read once drained
+        holds: list[Call] = []  # the hold calls of this batch; their notices go out once drained
         for event in self._intake.drain():
             if self._writer is not None:
                 self._writer.put(event)
             if self._stored is not None:
                 self._stored.put(event)
             self._wires.note(event.pulse)  # also after a call: a wire pulse of the same batch
+            if event.pulse.witness in EVIDENCE_WITNESSES:
+                self._memory.append(event)
             if final is not None or failure is not None:
                 continue  # the watch is ending: the event only goes to the file
             failure = self._account(event)
             if failure is not None:
                 continue
+            mode = self._decider.mode
             try:
                 actions = self._decider.feed(event)
             except Exception as exc:
@@ -836,27 +917,31 @@ class _Watch:
             for action in actions:
                 if isinstance(action, Call):
                     called.append(_Decided(action, event.seq, self._clock()))
+                    self._log_call(action)
                     if action.kind in _FINAL_CALLS and final is None:
                         final = action
                     elif action.kind == CALL_HOLD:
-                        self._row.open_hold(action)
-                        logger.info("call hold at %s", iso(action.at))
-                    else:
-                        # climb_out_of_span (a note, never a notice) and a second final call.
-                        logger.info(
-                            "call %s at %s signals=%s",
-                            action.kind,
-                            iso(action.at),
-                            ",".join(action.signals),
-                        )
+                        holds.append(action)
                 elif isinstance(action, EndWatch):
                     end = end or action
                     changed = True
+                    logger.info("end of the watch asked: %s", _log_text(action.reason))
                 elif isinstance(action, EnterMode):
-                    logger.info("mode %s", action.mode)
+                    pulse = event.pulse
+                    logger.info(
+                        "mode %s from %s, cause %s/%s at %s",
+                        action.mode,
+                        mode,
+                        pulse.witness,
+                        pulse.kind,
+                        iso(pulse.frame_at),
+                    )
+                    mode = action.mode
                     if action.mode != HOLD:
                         self._row.close_holds(self._clock())
                     changed = True
+        for hold_call in holds:  # after the batch: the evidence has every pulse of the second
+            self._row.open_hold(hold_call, self._evidence(hold_call))
         for decided in called:
             self._note_call(decided)
         if changed:
@@ -875,6 +960,47 @@ class _Watch:
                 "the window closes",
                 self._decider.mode,
             )
+        return None
+
+    @staticmethod
+    def _log_call(call: Call) -> None:
+        """One line for each call: its kind, its frame time and the names of its signals."""
+        logger.info(
+            "call %s at %s signals=%s%s",
+            call.kind,
+            iso(call.at),
+            ",".join(call.signals),
+            " (from the record)" if call.from_record else "",
+        )
+
+    # -- the evidence of a call ---------------------------------------------------------------
+
+    def _feed_frames(self) -> list[Frame]:
+        """Every frame the look feed holds, oldest first (none when there is no feed)."""
+        latest = getattr(self._feed, "latest", None)
+        return latest(ALL_FRAMES, 0.0) if latest else []
+
+    def _evidence(self, call: Call | None) -> Evidence:
+        """The reason lines and the picture of ``call`` (``None``: a no-result end). A fault
+        gives no evidence and one warning with the error type: the notice goes out without it."""
+        try:
+            events = tuple(self._memory)
+            frames = self._feed_frames()
+            if call is None:
+                return gather(None, None, (), events, frames)
+            return gather(
+                call.kind, call.at, call.signals, events, frames, from_record=call.from_record
+            )
+        except Exception as exc:
+            logger.warning("the evidence of a call was not made: %s", type(exc).__name__)
+            return Evidence()
+
+    def _final_evidence(self, ending: _Ending) -> Evidence | None:
+        """The evidence of the notice that ends the row, or None when the end sends none."""
+        if ending.call is not None:
+            return self._evidence(ending.call)
+        if ending.outcome in NO_RESULT_OUTCOMES:
+            return self._evidence(None)
         return None
 
     def _note_call(
@@ -1005,6 +1131,7 @@ def run_modes_watch(
     event_dir: str | Path | None = None,
     event_path: str | Path | None = None,
     store_events: bool = True,
+    replay: bool = False,
 ) -> WatchResult:
     """Watch one launch with the modes engine until it ends.
 
@@ -1015,7 +1142,9 @@ def run_modes_watch(
     file (tests) and loses to ``event_dir``. With neither, no event file is written.
     ``store_events`` False starts no stored event writer and writes no call row, no truth row and
     no score row, and waits for no tail: a run that the caller rolls back (``liftoff_replay``)
-    must not write from another thread and connection, nor wait in real time.
+    must not write from another thread and connection, nor wait in real time. ``replay`` True
+    marks the row as the watch of a recording (``progress.extra["replay"]``): each notice of it
+    carries ``replay=True``.
 
     Returns a ``WatchResult``. ``stopped`` is True when ``stop`` ended the loop: the row is then
     still ``watching`` and its lease runs out. A live lease held by another watch ends the call at
@@ -1026,7 +1155,7 @@ def run_modes_watch(
     spec = spec_for()
     if spec is None:
         return WatchResult(outcome="host_closed", steps=0)
-    row = WatchRow(spec, deps, sleep)
+    row = WatchRow(spec, deps, sleep, replay=replay)
     try:
         refused = row.begin(clock())
         if refused is not None:

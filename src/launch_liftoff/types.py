@@ -223,8 +223,12 @@ class Notification:
     stream_kind: str
     lag_note: str
     signals: Sequence[str] = ()
-    sheet: bytes | None = None  # the confirming picture, or None
+    sheet: bytes | None = None  # one JPEG: the frames the call rests on, each with its frame time
     detail: str = ""  # a no_result reason, or the clock value of a hold (for example T-00:03:12)
+    # One readable line for each signal behind the call, in time order, for example
+    # ``07:26:08 look yes 0.95: <the model's reason>``. At most 8 lines of 200 characters.
+    reasons: tuple[str, ...] = ()
+    replay: bool = False  # True when the watch read a recording, not a live stream
 
 
 Clock = Callable[[], datetime]

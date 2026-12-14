@@ -38,6 +38,7 @@ from launch_liftoff.attempts import (
 from launch_liftoff.context import StepContext
 from launch_liftoff.engine.actions import Call
 from launch_liftoff.engine.eventlog import StoredEventWriter
+from launch_liftoff.engine.evidence import Evidence
 from launch_liftoff.engine.hook import MODES
 from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.models import (
@@ -48,7 +49,7 @@ from launch_liftoff.models import (
     LiftoffSwitch,
     LiftoffWitnessEvent,
 )
-from launch_liftoff.notify import finish_and_notify, notify_event
+from launch_liftoff.notify import REASONS_KEY, REPLAY_KEY, finish_and_notify, notify_event
 from launch_liftoff.store import (
     EVIDENCE_KEEP,
     LEASE_MIN_S,
@@ -176,8 +177,16 @@ class Acquired:
 class WatchRow:
     """The row of one watch, its lease and its stream search. One per ``run_modes_watch``."""
 
-    def __init__(self, spec: LaunchSpec, deps: Deps, sleep: Callable[[float], None]) -> None:
+    def __init__(
+        self,
+        spec: LaunchSpec,
+        deps: Deps,
+        sleep: Callable[[float], None],
+        *,
+        replay: bool = False,
+    ) -> None:
         self._spec = spec
+        self._replay = replay
         self._deps = deps
         self._sleep = sleep
         self._row: LiftoffDetection | None = None
@@ -236,6 +245,8 @@ class WatchRow:
         held_keys(deps).add(spec.key)
 
         self._row = row
+        if self._replay:
+            self._mark_replay(row)
         svc = ((row.progress or {}).get("extra") or {}).get("svc") or {}
         svc["name"] = spec.name
         svc.setdefault("net0", iso(spec.net))
@@ -253,6 +264,16 @@ class WatchRow:
         return None
 
     @staticmethod
+    def _mark_replay(row: LiftoffDetection) -> None:
+        """Mark the row as the watch of a recording: ``progress.extra["replay"] = True``. Every
+        notice of the row then carries ``replay=True``, and a kept row tells itself from a live
+        watch. No column: the mark is in the JSON the row already has."""
+        progress = Progress.from_dict(row.progress)
+        progress.extra[REPLAY_KEY] = True
+        row.progress = progress.to_dict()
+        row.save(update_fields=["progress"])
+
+    @staticmethod
     def _ended(result: Any) -> Refused:
         return Refused(result.outcome, result.detail)
 
@@ -267,6 +288,17 @@ class WatchRow:
     def attempt(self) -> int:
         assert self._row is not None
         return self._row.attempt
+
+    @property
+    def key(self) -> str:
+        """The launch key: the one name of the launch that a log line may carry."""
+        return self._spec.key
+
+    @property
+    def stream_kind(self) -> str:
+        """The kind of the bound stream (``youtube`` or ``x``), or ``""`` before one is bound."""
+        assert self._ctx is not None
+        return (self._ctx.svc.get("stream") or {}).get("kind", "")
 
     @property
     def base_cost(self) -> Decimal:
@@ -378,13 +410,15 @@ class WatchRow:
 
     # -- holds --------------------------------------------------------------------------------
 
-    def open_hold(self, call: Call) -> bool:
+    def open_hold(self, call: Call, evidence: Evidence | None = None) -> bool:
         """Write the event row of a hold call and send its one notice. True when this call sent it.
 
         The row is found by the frame time of the call, so a replay of the same call makes no
         second row; a second hold at another time makes a second row. The claim sends the notice
         once, so a restart that finds the row sends nothing more (and sends the notice that the
-        first run never sent, if it died between the row and the notice).
+        first run never sent, if it died between the row and the notice). ``evidence`` (the
+        reason lines and the picture of the hold) is kept with the signals, so a retry sends the
+        same notice.
         """
         row = self._row
         assert row is not None
@@ -392,7 +426,15 @@ class WatchRow:
             detection=row, kind=LiftoffEvent.Kind.HOLD, first_seen_at=call.at
         )
         signals = (FROM_THE_RECORD,) if call.from_record else tuple(call.signals)
-        return notify_event(event.pk, self._deps, signals=signals, detection=row)
+        evidence = evidence or Evidence()
+        return notify_event(
+            event.pk,
+            self._deps,
+            signals=signals,
+            detection=row,
+            reasons=evidence.reasons,
+            sheet=evidence.sheet,
+        )
 
     def close_holds(self, now: datetime) -> None:
         """The watch left ``HOLD``: every open hold of this row is resolved."""
@@ -429,12 +471,15 @@ class WatchRow:
         engine: dict[str, Any],
         cost: Decimal,
         call: Call | None = None,
+        evidence: Evidence | None = None,
     ) -> bool:
         """End the row with ``outcome`` and send its one notice. True when this call sent it.
 
         ``call`` is the liftoff or the scrub call: its frame time becomes ``event_seen_at``, the
         time that the notice shows, and its signals go to the notice. The level of a scrub call
         (``medium`` or ``high``) is kept as the confidence of the row, so the notice shows it.
+        ``evidence`` is the picture (kept in ``evidence_sheet``) and the reason lines (kept in
+        ``progress.extra["reasons"]``) of the call or of the no-result end.
         """
         row, ctx = self._row, self._ctx
         assert row is not None and ctx is not None
@@ -457,6 +502,10 @@ class WatchRow:
             level = call.detail.get("level")
             if call.kind == "scrub" and level in SCRUB_LEVELS:
                 fields["confidence"] = level
+        if evidence is not None:
+            if evidence.sheet:
+                fields["evidence_sheet"] = evidence.sheet
+            progress.extra[REASONS_KEY] = list(evidence.reasons)
         fields["progress"] = progress.to_dict()
         fields["evidence"] = [*list(row.evidence or []), entry][-EVIDENCE_KEEP:]
         stream = ctx.svc.get("stream")

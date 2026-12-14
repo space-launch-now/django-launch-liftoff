@@ -1,3 +1,4 @@
+import dataclasses
 from datetime import UTC, datetime
 
 import pytest
@@ -121,6 +122,9 @@ def test_frames_and_notification_are_plain_data():
     )
     assert note.sheet is None
     assert note.detail == "T-00:03:12"
+    # The fields of Tasks#1957 come last and have defaults, so a host on the old shape works.
+    assert note.reasons == () and note.replay is False
+    assert [f.name for f in dataclasses.fields(Notification)][-2:] == ["reasons", "replay"]
 
 
 def test_launch_spec_status_is_optional():
