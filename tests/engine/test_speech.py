@@ -180,23 +180,22 @@ def kinds(out):
     return [p.kind for p in out]
 
 
-def test_the_clip_length_is_the_speech_chunk_of_the_params():
+def test_each_listen_asks_for_the_newest_30_seconds_whatever_the_speech_chunk():
     script = Script()
     witness, out, _ = make(script, params=EngineParams(speech_chunk_s=8.0))
     step(witness, out)
-    assert script.asked == [8.0]
+    assert script.asked == [30.0]
 
 
-def test_the_default_clip_length_is_five_seconds():
+def test_the_listen_period_is_the_speech_chunk_of_the_params():
+    witness, _, _ = make(Script(), params=EngineParams(speech_chunk_s=8.0))
+    assert witness._listen_every_s == 8.0
+    assert make(Script())[0]._listen_every_s == 5.0
+
+
+def test_an_explicit_clip_s_wins_over_the_default():
     script = Script()
-    witness, out, _ = make(script)
-    step(witness, out)
-    assert script.asked == [5.0]
-
-
-def test_an_explicit_clip_s_wins_over_the_params():
-    script = Script()
-    witness, out, _ = make(script, params=EngineParams(speech_chunk_s=8.0), clip_s=12.0)
+    witness, out, _ = make(script, clip_s=12.0)
     step(witness, out)
     assert script.asked == [12.0]
 

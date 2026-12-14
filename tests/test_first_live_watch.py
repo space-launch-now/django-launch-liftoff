@@ -1,13 +1,15 @@
 """Tests that pin the two faults of the first live watch (Tasks#1944).
 
 The data is made up: no recording, no event file, no model call. They use the real classes with
-fakes. The two ``xfail`` tests show a fault and must start to pass when it is fixed (strict).
+fakes. The ``xfail`` test of the frame fault must start to pass when that is fixed (strict).
 
-* A frame leaves the ffmpeg pipe late and in a bunch (the reader waits for 64 KiB), so the look
-  witness gets a bunch of frames with one time and makes one look for the whole bunch.
-* The speech transcriber, with clips of 5 s (``speech_chunk_s``), hears only the end of each clip.
+* A frame leaves the ffmpeg pipe late and in a bunch (the reader waits for 64 KiB), so the
+  look witness gets a bunch of frames with one time and makes one look for the whole bunch.
+* The speech transcriber, with clips of 5 s, heard only the end of each clip. The witness now
+  asks for the newest 30 s each ``speech_chunk_s`` (Tasks#1946).
 """
 
+import array
 import dataclasses
 import io
 import os
@@ -15,16 +17,20 @@ import subprocess
 import sys
 import threading
 import time
+import types
+import wave
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from launch_liftoff.engine.witnesses.speech import SpeechWitness
 from launch_liftoff.sources.ytdlp import _JpegCutter, _pump
+from launch_liftoff.testing import RecordedVision
 from launch_liftoff.transcribers import FasterWhisperTranscriber
-from launch_liftoff.types import Frame
+from launch_liftoff.types import AudioClip, Frame
 from tests.engine.builders import BASE
 from tests.engine.test_look import Running, Spy, frame, frame_in_tile
-from tests.test_transcribers import FakeModel, wav_clip
+from tests.test_transcribers import RATE, FakeModel, wav_clip
 
 # --- The frame reader holds frames until it has 64 KiB ----------------------------------------
 
@@ -146,17 +152,93 @@ def test_a_clip_that_starts_after_a_grid_point_gives_the_model_only_its_tail():
     assert [round(s, 1) for s, _ in model.calls] == [5.0, 0.8, 1.6, 2.4, 3.2, 4.0, 4.8]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Tasks#1944: clips of 5 s on a grid of 5 s leave most of the audio unheard, and a "
-    "listen each 5.005 s locks on a window of 0.005 s that grows by 5 ms a clip",
-)
+class _Stream:
+    """The audio of a live stream: ``audio(seconds)`` gives the newest ``seconds`` up to now.
+
+    Sample value ``n + 1`` fills the whole second ``n`` of the stream, so a fake model can tell
+    which seconds of the stream a window holds.
+    """
+
+    def __init__(self):
+        self.now_s = 0.0
+        self.asked: list[float] = []
+
+    def clock(self) -> datetime:
+        return BASE + timedelta(seconds=self.now_s)
+
+    def audio(self, seconds: float):
+        self.asked.append(seconds)
+        length = min(seconds, self.now_s)
+        first = round((self.now_s - length) * RATE)
+        last = round(self.now_s * RATE)
+        pcm = array.array("h", (i // RATE + 1 for i in range(first, last)))
+        out = io.BytesIO()
+        with wave.open(out, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(RATE)
+            wav.writeframes(pcm.tobytes())
+        return AudioClip(
+            data=out.getvalue(),
+            started_at=self.clock() - timedelta(seconds=length),
+            duration_s=length,
+            sample_rate=RATE,
+            encoding="wav",
+        )
+
+
+class _SecondsModel:
+    """A fake model: one word ``w<n>`` for each whole second ``n`` of the stream in a window."""
+
+    def __init__(self):
+        self.heard_s = 0.0
+
+    def transcribe(self, audio, **_kwargs):
+        self.heard_s += len(audio) / RATE
+        labels = [int(round(v * 32768)) - 1 for v in audio]
+        words = [
+            types.SimpleNamespace(start=at + 0.2, end=at + 0.7, word=f" w{n}", probability=0.9)
+            for n in sorted(set(labels))
+            if labels.count(n) == RATE
+            for at in [labels.index(n) / RATE]
+        ]
+        segment = [
+            types.SimpleNamespace(start=w.start, end=w.end, text=w.word, words=[w]) for w in words
+        ]
+        return iter(segment), types.SimpleNamespace(language="en")
+
+
+def _listen(steps: int, every_s: float):
+    """A speech witness on the fake stream and the fake model, ``steps`` listens ``every_s`` apart.
+
+    ``every_s`` is the listen period of the live watch: 5 s plus the work."""
+    stream, model = _Stream(), _SecondsModel()
+    witness = SpeechWitness(
+        stream.audio,
+        FasterWhisperTranscriber(lambda: model),
+        RecordedVision([]),
+        now=stream.clock,
+    )
+    for k in range(steps):
+        stream.now_s = 5.0 + every_s * k
+        witness.step(lambda _pulse: None)
+    return witness, stream, model
+
+
 def test_the_model_hears_most_of_the_audio_of_5_second_clips():
-    clips = _clips(14, 5.005)
-    model = FakeModel([])
-    transcriber = FasterWhisperTranscriber(lambda: model)
-    for clip in clips:
-        transcriber.transcribe(clip)
-    heard_s = sum(seconds for seconds, _ in model.calls)
-    span_s = 5.005 * 13 + 5.0
-    assert heard_s >= 0.8 * span_s, f"{heard_s:.2f} s of {span_s:.2f} s reached the model"
+    witness, stream, model = _listen(14, 5.005)
+    span_s = stream.now_s
+    assert model.heard_s >= 0.8 * span_s, f"{model.heard_s:.2f} s of {span_s:.2f} s reached it"
+
+
+def test_the_witness_asks_for_the_newest_30_seconds_at_each_listen():
+    _, stream, _ = _listen(3, 5.0)
+    assert stream.asked == [30.0, 30.0, 30.0]
+
+
+def test_no_word_reaches_the_engine_twice_when_windows_overlap():
+    witness, stream, model = _listen(9, 5.8)  # 52 s: inside the 60 s the witness remembers
+    texts = [w.text for w in witness._words]
+    assert len(texts) == len(set(texts)), texts
+    assert model.heard_s > stream.now_s  # the windows did overlap: the model heard seconds twice
+    assert len(texts) >= 0.9 * (stream.now_s - 10.0)  # all but the cut window at the end

@@ -33,6 +33,7 @@ __all__ = [
     "COUNT_GAP_S",
     "COUNT_MAX_START",
     "COUNT_MIN_RUN",
+    "CLIP_S",
     "READ_GAP_S",
     "SPEECH",
     "SpeechWitness",
@@ -52,9 +53,12 @@ COUNT_MAX_START = 10  # D19: from ten or less
 COUNT_GAP_S = 4.0  # D19: each number within 4 s of the one before
 # Guess G5 of the build plan: at most one model read each 10 s.
 READ_GAP_S = 10.0
-# The length of one clip is ``EngineParams.speech_chunk_s`` (5 s); the transcriber cuts its own
-# windows.
-LISTEN_EVERY_S = 5.0
+# Each listen asks for the newest CLIP_S seconds of audio, and the listens come each
+# ``EngineParams.speech_chunk_s`` (5 s). Most of a clip is audio that the last listen saw: the
+# transcriber keeps the words of the windows it has finished and gives the model only the new
+# ones (Tasks#1894). A clip as long as the listen period would leave the model a few
+# milliseconds of each clip once the listens drift off the transcriber's window grid (Tasks#1946).
+CLIP_S = 30.0
 # A word whose end is not this much later than the newest stored end is a repeat from an
 # overlapping clip.
 _REPEAT_S = 0.3
@@ -151,7 +155,8 @@ def _spawn(task: Callable[[], None]) -> None:
 class SpeechWitness(Witness):
     """Listens, hears counts, and starts model reads.
 
-    ``audio(seconds)`` gives the newest audio or None (``LiveStream.audio`` fits).
+    ``audio(seconds)`` gives the newest audio or None (``LiveStream.audio`` fits). Each listen,
+    each ``speech_chunk_s`` seconds, asks for the newest ``clip_s`` (30) seconds.
     ``transcriber`` turns a clip into segments (``Deps.transcriber`` fits). ``vision`` is the
     model for the read; only its strong tier is used and no picture is sent. ``now`` is the
     clock (inject it in tests). ``spawn`` runs a model read: the default starts a daemon thread
@@ -175,8 +180,8 @@ class SpeechWitness(Witness):
         now: Callable[[], datetime] | None = None,
         spawn: Callable[[Callable[[], None]], object] = _spawn,
         read_gap_s: float = READ_GAP_S,
-        clip_s: float | None = None,
-        listen_every_s: float = LISTEN_EVERY_S,
+        clip_s: float = CLIP_S,
+        listen_every_s: float | None = None,
     ) -> None:
         params = params or EngineParams()
         self._audio = audio
@@ -184,8 +189,8 @@ class SpeechWitness(Witness):
         self._now = now or (lambda: datetime.now(UTC))
         self._spawn = spawn
         self._read_gap = timedelta(seconds=read_gap_s)
-        self._clip_s = params.speech_chunk_s if clip_s is None else clip_s
-        self._listen_every_s = listen_every_s
+        self._clip_s = clip_s
+        self._listen_every_s = params.speech_chunk_s if listen_every_s is None else listen_every_s
         self._keep = timedelta(seconds=params.speech_window_s)
         self._reader = SpeechReader(vision, window_s=params.speech_window_s)
         self._lock = threading.Lock()

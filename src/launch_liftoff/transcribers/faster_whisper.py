@@ -8,9 +8,11 @@ answer count from the start of the clip, as the ``Transcriber`` protocol says; t
 ``clip.started_at``.
 
 The transcriber remembers the windows it has done (Tasks#1894). The witness asks for the newest
-30 s each 5 s, so most of each clip is audio that an earlier call saw: a later call keeps the
-words of the finished windows and gives the model only the windows that reach new audio. The
-window grid is fixed at the first clip, so a window holds the same audio in every call.
+30 s each ``speech_chunk_s`` (5 s), so most of each clip is audio that an earlier call saw: a
+later call keeps the words of the finished windows and gives the model only the windows that
+reach new audio. The window grid is fixed at the first clip, so a window holds the same audio
+in every call. A clip as short as one step would hold, once its start drifts past a grid point,
+only a few milliseconds of the next window (Tasks#1946).
 
 The model gets a float32 numpy array (PCM / 32768) and never a file, so ``av`` does not run
 (faster-whisper 1.2.1 calls ``av.open(..., metadata_errors=...)``, which ``av`` 19 refuses).
