@@ -9,10 +9,12 @@ __all__ = [
     "IN_FLIGHT",
     "LAUNCH_STATUSES",
     "PARTIAL_FAILURE",
+    "PAYLOAD_DEPLOYED",
     "SUCCESS",
     "TBC",
     "TBD",
     "is_go_for_launch",
+    "is_in_flight",
     "launch_status_name",
 ]
 
@@ -24,6 +26,10 @@ IN_FLIGHT = "In Flight"
 SUCCESS = "Success"
 FAILURE = "Failure"
 PARTIAL_FAILURE = "Partial Failure"
+# Launch Library moves a launch from In Flight to Payload Deployed. It is not one of the eight
+# statuses the trees test (``LAUNCH_STATUSES``, ``launch_status_name``); only ``is_in_flight``
+# knows it, so the limit after In Flight keeps running through it (Tasks#1952).
+PAYLOAD_DEPLOYED = "Payload Deployed"
 
 LAUNCH_STATUSES: tuple[str, ...] = (
     GO_FOR_LAUNCH,
@@ -69,3 +75,12 @@ def launch_status_name(raw: str | None) -> str | None:
 
 def is_go_for_launch(raw: str | None) -> bool:
     return launch_status_name(raw) == GO_FOR_LAUNCH
+
+
+def is_in_flight(raw: str | None) -> bool:
+    """True while the launch has flown but not yet reached an end status: In Flight, or Payload
+    Deployed after it. A host that calls such a launch not open still lets its watch run to the
+    limit after In Flight."""
+    if launch_status_name(raw) == IN_FLIGHT:
+        return True
+    return bool(raw) and raw.strip().lower() == PAYLOAD_DEPLOYED.lower()
