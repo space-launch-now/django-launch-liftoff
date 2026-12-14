@@ -8,11 +8,12 @@ frame: it decides whether a watch may start, takes the lease, and finds a live s
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
-from django.db.models import Max
+from django.db import transaction
+from django.db.models import Max, Q
 from django.utils import timezone
 
 from launch_liftoff import conf
@@ -36,6 +37,7 @@ __all__ = [
     "LEASED",
     "acquire",
     "candidates",
+    "end_abandoned_rows",
     "globally_enabled",
     "latest_rows",
     "live_check_only",
@@ -152,6 +154,58 @@ def next_attempt(key: str) -> int:
     so the live numbers can have gaps (nothing reads them as a count)."""
     newest = LiftoffDetection.objects.filter(launch_key=key).aggregate(n=Max("attempt"))["n"]
     return (newest or 0) + 1
+
+
+ABANDONED_PER_CALL = 50  # the most rows one call of ``end_abandoned_rows`` ends
+
+
+def end_abandoned_rows(now: datetime, *, keep: Collection[str] = ()) -> int:
+    """End the ``watching`` rows that no process will resume, as ``host_closed`` with no notice.
+
+    The host starts a watch only for an open launch, so the row of a launch that flew while its
+    watch was stopped stays ``watching`` for ever. A row counts as abandoned when its lease has
+    run out and it started more than ``MAX_WATCH_H`` ago: no watch may run that long. Rows of the
+    launch keys in ``keep`` (the launches the host still offers; their own watch ends them by its
+    limits) and the rows of a replay are left alone. At most ``ABANDONED_PER_CALL`` rows, oldest
+    first. Each row is read again under a lock and ended only while it is still ``watching`` with
+    its lease out, so a live owner is never overwritten. Returns how many rows it ended."""
+    cutoff = now - timedelta(hours=float(conf.get("MAX_WATCH_H")))
+    stale = (
+        LiftoffDetection.objects.filter(
+            state=LiftoffDetection.State.WATCHING, started_at__lt=cutoff
+        )
+        .filter(Q(lease_until__isnull=True) | Q(lease_until__lte=now))
+        .exclude(launch_key__in=list(keep))
+        .order_by("started_at")
+        .defer("evidence_sheet")
+    )
+    pks: list[int] = []
+    for row in stale.iterator():
+        if not is_replay(row):
+            pks.append(row.pk)
+            if len(pks) >= ABANDONED_PER_CALL:
+                break
+    ended = 0
+    for pk in pks:
+        with transaction.atomic():
+            row = (
+                LiftoffDetection.objects.select_for_update()
+                .filter(pk=pk, state=LiftoffDetection.State.WATCHING)
+                .filter(Q(lease_until__isnull=True) | Q(lease_until__lte=now))
+                .first()
+            )
+            if row is None:
+                continue
+            extra = (row.progress or {}).setdefault("extra", {})
+            extra.setdefault("svc", {})["detail"] = "no watch resumed this row"
+            row.state = LiftoffDetection.State.DONE
+            row.outcome = "host_closed"
+            row.ended_at = now
+            row.lease_until = None
+            row.save(update_fields=["state", "outcome", "ended_at", "lease_until", "progress"])
+            row.events.filter(resolved_at__isnull=True).update(resolved_at=now)
+            ended += 1
+    return ended
 
 
 def globally_enabled() -> bool:
