@@ -11,6 +11,7 @@ that the plan gives as seconds are floats in seconds. ``REFUSAL_BREAKER_H`` and
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -21,7 +22,9 @@ from typing import Any
 from django.conf import settings
 
 NOTIFY_MODES = ("off", "log", "live")
-ENGINE_NAMES = ("rules", "modes")
+# The one engine. ``"rules"`` was the first engine; it was removed in this version.
+ONLY_ENGINE = "modes"
+REMOVED_ENGINES = ("rules",)
 SITES = ("youtube", "x")
 
 _admin_ignored: ContextVar[bool] = ContextVar("launch_liftoff_admin_ignored", default=False)
@@ -97,12 +100,28 @@ def ignore_admin() -> Iterator[None]:
         _admin_ignored.reset(token)
 
 
+def engine_error(name: object) -> ValueError:
+    """The error for an engine name that is not ``modes``, with the reason in plain words."""
+    if name in REMOVED_ENGINES:
+        return ValueError(
+            f"engine {name!r} was removed in this version of launch_liftoff; "
+            f"set ENGINE to {ONLY_ENGINE!r}, the only engine"
+        )
+    return ValueError(f"unknown engine {name!r}; the only engine is {ONLY_ENGINE!r}")
+
+
 def host_value(name: str) -> Any:
-    """Return the value from the host's ``LAUNCH_LIFTOFF`` dict over ``DEFAULTS``."""
+    """Return the value from the host's ``LAUNCH_LIFTOFF`` dict over ``DEFAULTS``.
+
+    A host ``ENGINE`` other than ``modes`` is an error (``"rules"`` says it was removed).
+    """
     if name not in DEFAULTS:
         raise KeyError(f"Unknown LAUNCH_LIFTOFF setting: {name}")
     user = getattr(settings, "LAUNCH_LIFTOFF", None) or {}
-    return user[name] if name in user else DEFAULTS[name]
+    value = user[name] if name in user else DEFAULTS[name]
+    if name == "ENGINE" and value != ONLY_ENGINE:
+        raise engine_error(value)
+    return value
 
 
 def prices_to_json(prices: dict[str, dict[str, Any]]) -> dict[str, dict[str, str]]:
@@ -158,3 +177,32 @@ def notify_mode() -> str:
     if mode not in NOTIFY_MODES:
         raise ValueError(f"LAUNCH_LIFTOFF NOTIFY must be one of {NOTIFY_MODES}, got {mode!r}")
     return mode
+
+
+_warned_stored_rules = False
+
+
+def engine_name() -> str:
+    """Return the engine to run: always ``modes``.
+
+    A settings row made before the rules engine was removed can still say ``rules`` (migration
+    0003 gave that default, and the row wins once it exists). That value cannot start a
+    different engine, so the watch runs ``modes`` and a warning goes to the log once per
+    process. Any other name is a ``ValueError``.
+    """
+    global _warned_stored_rules
+    name = get("ENGINE")
+    if name == ONLY_ENGINE:
+        return name
+    if name in REMOVED_ENGINES:
+        if not _warned_stored_rules:
+            _warned_stored_rules = True
+            logging.getLogger(__name__).warning(
+                "the settings row says ENGINE %r, which was removed; running %r. "
+                "Set ENGINE to %r in the admin.",
+                name,
+                ONLY_ENGINE,
+                ONLY_ENGINE,
+            )
+        return ONLY_ENGINE
+    raise engine_error(name)

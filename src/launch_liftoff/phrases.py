@@ -87,36 +87,16 @@ _RESUME_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in RESUME_PHRASES
 _LIFTOFF_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in LIFTOFF_PHRASES) + r")\b")
 
 
-def scrub_phrase_hits(text: str) -> list[str]:
-    """Return the scrub phrases in ``text``, with hold phrases cut out first."""
-    lowered = _HOLD_RE.sub(" ", text.lower())
-    return sorted(set(_SCRUB_RE.findall(lowered)))
-
-
-def has_scrub_phrase(text: str) -> bool:
-    """True when the strong model should read the transcript for a scrub."""
-    return bool(scrub_phrase_hits(text))
-
-
 _KINDS = {"scrub": _SCRUB_RE, "hold": _HOLD_RE, "resume": _RESUME_RE, "liftoff": _LIFTOFF_RE}
 
 
-def has_hold_phrase(text: str) -> bool:
-    return bool(_HOLD_RE.search(text.lower()))
-
-
-def has_resume_phrase(text: str) -> bool:
-    return bool(_RESUME_RE.search(text.lower()))
-
-
-def has_liftoff_phrase(text: str) -> bool:
-    return bool(_LIFTOFF_RE.search(text.lower()))
-
-
 def speech_triggers(text: str) -> set[str]:
-    """The kinds of speech in ``text``: any of ``scrub``, ``hold``, ``resume``, ``liftoff``."""
+    """The kinds of speech in ``text``: any of ``scrub``, ``hold``, ``resume``, ``liftoff``.
+
+    Hold phrases are cut out before the scrub search: a hold is a pause, not a scrub.
+    """
     lowered = text.lower()
     found = {kind for kind, regex in _KINDS.items() if kind != "scrub" and regex.search(lowered)}
-    if has_scrub_phrase(text):
+    if _SCRUB_RE.search(_HOLD_RE.sub(" ", lowered)):
         found.add("scrub")
     return found

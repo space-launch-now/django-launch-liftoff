@@ -1,7 +1,8 @@
 """Prompt text for the vision backends (plan 7, 9 and 14).
 
 The Render clip check owned the first form of these (plan 14). After this build the module
-owns the text. Every prompt asks for JSON only, and ``parse`` reads the reply.
+owns the text. Every prompt asks for JSON only, and ``parse`` reads the reply. The look,
+clock and text witnesses use ``fast_frame_prompt``; the speech read uses ``transcript_prompt``.
 """
 
 from __future__ import annotations
@@ -33,11 +34,6 @@ hold_card: true only when the on-screen text says the countdown is on hold or ho
 (for example "HOLD", "launch on hold"). A scrub card is not a hold card, and a clock that
 merely looks stopped is not a hold card. Otherwise false."""
 
-_TILE_JSON = (
-    '{"tiles": [{"tile": 1, "state": "pad", "clock": "T-00:00:10" or null, '
-    '"overlay_text": ["..."], "scrub_card": false, "hold_card": false}, ...]}'
-)
-
 
 def fast_frame_prompt() -> str:
     """The far-mode prompt: one frame, one tile."""
@@ -47,28 +43,6 @@ def fast_frame_prompt() -> str:
         'Answer with JSON only, no other text: {"tiles": [{"tile": 1, "state": "<state>", '
         '"clock": "T-00:00:10" or null, "overlay_text": [], "scrub_card": false, '
         '"hold_card": false}]}'
-    )
-
-
-def fast_sheet_prompt(n_tiles: int) -> str:
-    """The close-mode prompt: one contact sheet, ``n_tiles`` tiles."""
-    return (
-        f"This image is a contact sheet of {n_tiles} frames from a rocket launch webcast, "
-        "oldest first. Each tile has a white number (its position) at the top left and a "
-        "yellow label at the top right (its second, counted from the first tile).\n"
-        f"{STATE_VOCABULARY}\n{_CLOCK_RULES}\n{_OVERLAY_RULES}\n"
-        f"Give one entry for each of the {n_tiles} tiles, in order. "
-        f"Answer with JSON only, no other text: {_TILE_JSON}"
-    )
-
-
-def strong_sheet_prompt(n_tiles: int) -> str:
-    """The second-look prompt for the strong model: the same schema, more care."""
-    return (
-        fast_sheet_prompt(n_tiles)
-        + "\nBe strict. A launch graphic, a replay, a render or an animation is not a rocket "
-        "climbing in the live view: call such a tile 'none'. A rocket that lifts off and falls "
-        "back is not 'flying'. If a tile could be ignition or rising, answer 'ignition'."
     )
 
 
@@ -111,7 +85,5 @@ __all__ = [
     "STATE_VOCABULARY",
     "TILE_STATES",
     "fast_frame_prompt",
-    "fast_sheet_prompt",
-    "strong_sheet_prompt",
     "transcript_prompt",
 ]

@@ -1,10 +1,13 @@
-"""Parse the model's JSON replies (plan 7 and 9). Junk raises ``VisionError``."""
+"""Parse the model's JSON replies (plan 7 and 9). Junk raises ``VisionError``.
+
+``parse_frame`` reads the one-frame reply of ``prompts.fast_frame_prompt`` (the look, clock and
+text witnesses); ``parse_speech_call`` reads the reply of ``prompts.transcript_prompt``.
+"""
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -35,7 +38,7 @@ def extract_json(text: str) -> Any:
     raise VisionError(f"Reply is not JSON: {text[:120]!r}")
 
 
-def parse_clock(value: Any) -> ClockReading | None:
+def _read_clock(value: Any) -> ClockReading | None:
     """Read ``T-00:03:12``, ``T+00:00:05``, ``-3:12`` or a signed integer of seconds."""
     if value is None or value is False or value == "":
         return None
@@ -91,37 +94,30 @@ def _entries(data: Any) -> list[dict[str, Any]]:
     return data
 
 
-def parse_tiles(text: str, times: Sequence[datetime]) -> list[TileReading]:
-    """Parse a sheet reply. ``times`` are the wall times of the tiles, tile 1 first.
+def parse_frame(text: str, taken_at: datetime) -> TileReading:
+    """Parse a single-frame reply. The entry for tile 1 (by its ``tile`` number, or the first
+    one when there is no number) is the reading.
 
-    Entries map to tiles by their ``tile`` number (1-based), or by position when the number is
-    missing. An unknown state word becomes ``ignition``. Tiles the model skipped are left out.
+    An unknown state word becomes ``ignition``. A reply with no entry for tile 1 is junk.
     """
-    entries = _entries(extract_json(text))
-    readings: dict[int, TileReading] = {}
-    for position, entry in enumerate(entries):
+    chosen = None
+    for position, entry in enumerate(_entries(extract_json(text))):
         raw = entry.get("tile")
         index = (
             int(raw) - 1 if isinstance(raw, int | float) and not isinstance(raw, bool) else position
         )
-        if not 0 <= index < len(times):
-            continue
-        readings[index] = TileReading(
-            taken_at=times[index],
-            state=_state(entry.get("state")),
-            clock=parse_clock(entry.get("clock")),
-            overlay_text=_strings(entry.get("overlay_text")),
-            scrub_card=entry.get("scrub_card") is True,
-            hold_card=entry.get("hold_card") is True,
-        )
-    if not readings:
+        if index == 0:
+            chosen = entry
+    if chosen is None:
         raise VisionError("Reply has no usable tile")
-    return [readings[i] for i in sorted(readings)]
-
-
-def parse_frame(text: str, taken_at: datetime) -> TileReading:
-    """Parse a single-frame (far mode) reply."""
-    return parse_tiles(text, [taken_at])[0]
+    return TileReading(
+        taken_at=taken_at,
+        state=_state(chosen.get("state")),
+        clock=_read_clock(chosen.get("clock")),
+        overlay_text=_strings(chosen.get("overlay_text")),
+        scrub_card=chosen.get("scrub_card") is True,
+        hold_card=chosen.get("hold_card") is True,
+    )
 
 
 def _quoted(data: dict[str, Any], flag: str, key: str) -> tuple[bool, str]:

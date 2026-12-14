@@ -2,27 +2,18 @@
 
 ``liftoff_replay <recording> --net ISO --backend dotted.path``
 
-``<recording>`` is a directory of JPEG frames named by wall time (``20261220T135930Z.jpg``)
-and, for the recorded backend, a ``replies.json`` file. There is no default backend: you name
-one, so nothing live ever runs by accident. The function
-``launch_liftoff.testing.recorded_vision_from_directory`` replays recorded replies; a
-backend you write may call a model with your own key.
+``<recording>`` is a directory of JPEG frames named by wall time (``20261220T135930Z.jpg``).
+There is no default backend: you name one, so nothing live ever runs by accident. A backend you
+write may call a model with your own key; the replies of a recording are the backend's business.
 
-Strict no look-ahead: the file source reveals only frames up to the simulated now, and the
-simulated clock moves only by the watch's own sleeps. ``--transcript FILE`` adds speech: a JSON
-list of timed segments (``start_s``, ``end_s``, ``text``, seconds from the first frame). The
-watch hears only the segments that end at or before the simulated now. The rows are rolled
-back at the end unless you pass ``--keep``. No notifier of the host runs: ``--notify log``
-writes the rows, ``--notify live`` also prints each notification.
-
-``--engine modes`` runs the recording through the modes runner instead (build plan U31): the
-file feed of ``sources.file`` (a frame is visible only at or before the simulated now), a
-simulated clock that only the runner's own sleeps move, and the backend you name. A replay
-sleeps no real time and waits for each look to finish, so a slow backend only makes the run
-longer. The calls print with their frame time and their seconds from the first frame.
-``--events-out FILE`` keeps the event log for ``liftoff_replay_events``. The notifier is a stub
-(nothing is sent or posted); ``--notify live`` prints the notice it would send. The modes path
-reads no speech: ``--transcript`` is refused. Only the look witnesses run (see
+The recording goes through the modes runner (``run_modes_watch``): the file feed of
+``sources.file`` (a frame is visible only at or before the simulated now), a simulated clock
+that only the runner's own sleeps move, and the backend you name. A replay sleeps no real time
+and waits for each look to finish, so a slow backend only makes the run longer. The calls print
+with their frame time and their seconds from the first frame. ``--events-out FILE`` keeps the
+event log for ``liftoff_replay_events``. The rows are rolled back at the end unless you pass
+``--keep``. The notifier is a stub (nothing is sent or posted); ``--notify live`` prints the
+notice it would send. The replay reads no speech. Only the look witnesses run (see
 ``REPLAYED_WITNESSES``): the clock, text and speech witnesses poll in real time.
 """
 
@@ -59,9 +50,8 @@ from launch_liftoff.engine.runner import (
 )
 from launch_liftoff.engine.witnesses.look import LookWitness
 from launch_liftoff.models import LiftoffDetection
-from launch_liftoff.services import model_price, watch_launch
+from launch_liftoff.services import model_price
 from launch_liftoff.sources.file import FileFrameSource, load_frames
-from launch_liftoff.testing import TranscriptFrameSource, TranscriptTranscriber, load_transcript
 from launch_liftoff.timeutil import iso
 from launch_liftoff.types import (
     Deps,
@@ -73,7 +63,6 @@ from launch_liftoff.types import (
     VisionReply,
 )
 
-ENGINES = ("rules", "modes")
 # The witnesses a replay runs. The clock, text and speech witnesses poll on a real-time timer
 # (``stop.wait(every_s)``) and call the backend, so a replay faster than real time cannot give
 # them the simulated cadence, and their calls would use up the stub's replies. Until the runner
@@ -439,36 +428,21 @@ class Command(BaseCommand):
         parser.add_argument(
             "--truth", help="The real first climbing frame (ISO), to print the error."
         )
-        parser.add_argument(
-            "--transcript",
-            help="A JSON transcript (timed segments, seconds from the first frame). The watch "
-            "hears each segment only after it ends, as if the speech were live.",
-        )
         parser.add_argument("--keep", action="store_true", help="Keep the rows in the database.")
         parser.add_argument(
-            "--engine",
-            choices=ENGINES,
-            default="rules",
-            help="rules (default): the old watch. modes: the modes runner on the file feed.",
-        )
-        parser.add_argument(
             "--events-out",
-            help="--engine modes only: write the event log to this new file, for "
-            "liftoff_replay_events.",
+            help="Write the event log to this new file, for liftoff_replay_events.",
         )
         parser.add_argument(
             "--status",
             default="Go for Launch",
-            help="--engine modes only: the Launch Library status the record holds.",
+            help="The Launch Library status the record holds.",
         )
 
     def handle(self, *args, **options):
         # The override below must win over the admin row, so the row is ignored here.
         with conf.ignore_admin():
-            if options["engine"] == "modes":
-                self._replay_modes(options)
-            else:
-                self._replay(options)
+            self._replay(options)
 
     def _recording(self, options) -> _Recording:
         directory = Path(options["recording"])
@@ -484,61 +458,10 @@ class Command(BaseCommand):
         )
         return _Recording(directory, frames, net, window_start, window_end)
 
-    def _replay(self, options):
-        rec = self._recording(options)
-        directory, frames, net = rec.directory, rec.frames, rec.net
-        clock_state = {"now": _when(options["start"]) if options["start"] else frames[0].taken_at}
-
-        def clock() -> datetime:
-            return clock_state["now"]
-
-        def sleep(seconds: float) -> None:
-            clock_state["now"] += timedelta(seconds=seconds)
-
-        backend = _resolve(options["backend"])
-        if not hasattr(backend, "ask"):
-            backend = backend(directory)
-        counting = _Counting(backend)
-        spec = _spec(options, rec)
-        stop_at = _stop_at(rec)
-
-        def spec_for() -> LaunchSpec | None:
-            return spec if clock_state["now"] <= stop_at else None
-
-        source = FileFrameSource(
-            frames,
-            clock,
-            kind=options["kind"],
-            simulate_live=True,
-            started_at=net - timedelta(minutes=5),
-        )
-        transcriber = None
-        if options["transcript"]:
-            try:
-                segments = load_transcript(options["transcript"])
-            except (OSError, ValueError, KeyError) as exc:
-                raise CommandError(f"Cannot read --transcript: {exc}") from exc
-            transcriber = TranscriptTranscriber(segments, frames[0].taken_at, clock)
-            source = TranscriptFrameSource(source, clock)
-        deps = Deps(
-            frame_sources=[source],
-            vision=counting,
-            clock=clock,
-            transcriber=transcriber,
-            notifier=self._stub_notifier(),
-        )
-        override = _override(options)
-        with override_settings(LAUNCH_LIFTOFF=override), transaction.atomic():
-            result = watch_launch(spec_for, deps, clock=clock, sleep=sleep, engine="rules")
-            row = LiftoffDetection.objects.filter(launch_key=spec.key).order_by("-attempt").first()
-            if not options["keep"]:
-                transaction.set_rollback(True)
-        self._report(result, row, counting, clock_state["now"], options)
-
     def _report(
         self, result, row, counting, finished_at, options, waited_s: float | None = None
     ) -> None:
-        """``waited_s`` is set only by the modes replay: the real seconds the look that made the
+        """``waited_s`` is the real seconds the look that made the
         call waited for the backend. It is added to the detection time and to the delay."""
         write = self.stdout.write
         confidence = f" ({row.confidence})" if row is not None and row.confidence else ""
@@ -568,11 +491,9 @@ class Command(BaseCommand):
         if not options["keep"]:
             write("rows rolled back (use --keep to save them)")
 
-    # --- --engine modes -------------------------------------------------------------------
+    # --- The replay -----------------------------------------------------------------------
 
-    def _replay_modes(self, options):
-        if options["transcript"]:
-            raise CommandError("--transcript is not used by --engine modes (it reads no speech)")
+    def _replay(self, options):
         rec = self._recording(options)
         out = Path(options["events_out"]) if options["events_out"] else None
         if out is not None and out.exists() and out.stat().st_size > 0:

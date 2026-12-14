@@ -255,7 +255,7 @@ def test_after_net_moved_due_watches_allows_a_new_watch_for_a_go_status(liftoff_
         streams=(YT,), status="Go for Launch", net=NET + timedelta(minutes=4)
     )
     now = moved.net - timedelta(minutes=4, seconds=-1)  # 3 min 59 s before the new NET
-    assert due_watches([moved], now, engine="modes") == [moved]
+    assert due_watches([moved], now) == [moved]
 
 
 # -- Purity -----------------------------------------------------------------------------------

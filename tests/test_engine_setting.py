@@ -61,7 +61,7 @@ def watch(rig, **kwargs):
     return watch_launch(lambda: None, rig.deps, clock=rig.clock, sleep=rig.sleep, **kwargs)
 
 
-# --- watch_launch reads the ENGINE setting ---------------------------------------------------
+# --- watch_launch hands the watch to the modes runner ---------------------------------------
 
 
 def test_the_setting_modes_hands_the_watch_to_the_modes_runner():
@@ -76,17 +76,6 @@ def test_the_setting_modes_hands_the_watch_to_the_modes_runner():
     assert len(runner.params) == 1
 
 
-def test_the_setting_rules_runs_the_old_loop():
-    rig = Rig(timeline())
-    runner = ParamsRunner()
-    hook.register_engine("modes", runner)
-    set_row(engine="rules")
-
-    watch(rig)
-
-    assert runner.params == []
-
-
 def test_an_untouched_row_runs_the_modes_runner():
     rig = Rig(timeline())
     runner = ParamsRunner()
@@ -98,25 +87,11 @@ def test_an_untouched_row_runs_the_modes_runner():
     assert len(runner.params) == 1
 
 
-def test_an_explicit_argument_beats_the_setting():
-    rig = Rig(timeline())
-    runner = ParamsRunner()
-    hook.register_engine("modes", runner)
-
-    set_row(engine="modes")
-    watch(rig, engine="rules")
-    assert runner.params == []
-
-    set_row(engine="rules")
-    watch(rig, engine="modes")
-    assert len(runner.params) == 1
-
-
 def test_a_runner_without_a_params_keyword_still_runs():
     rig = Rig(timeline())
     runner = PlainRunner()
     hook.register_engine("modes", runner)
-    watch(rig, engine="modes")
+    watch(rig)
     assert runner.calls == 1
 
 
@@ -143,7 +118,7 @@ def test_an_untouched_row_gives_the_default_params():
     rig = Rig(timeline())
     runner = ParamsRunner()
     hook.register_engine("modes", runner)
-    watch(rig, engine="modes")
+    watch(rig)
     assert runner.params == [EngineParams()]
 
 
@@ -168,27 +143,15 @@ def spec(rig):
     return rig.spec(streams=(YT,), status="Go for Launch")
 
 
-def test_due_watches_takes_the_engine_and_the_start_window_from_the_settings():
+def test_due_watches_takes_the_start_window_from_the_settings():
     rig = Rig(timeline())
     s = spec(rig)
     now = NET - timedelta(seconds=600)
     set_row(enabled=True)
-    assert due_watches([s], now) == []  # the default is modes: 10 minutes out is more than 300 s
+    assert due_watches([s], now) == []  # modes: 10 minutes out is more than 300 s
 
-    set_row(engine="rules")
-    assert due_watches([s], now) == [s]  # rules: the 30-minute lead
-
-    set_row(engine="modes")
-    assert due_watches([s], now) == []
     set_row(watch_start_before_s=900.0)
     assert due_watches([s], now) == [s]
-
-
-def test_due_watches_with_an_explicit_engine_ignores_the_setting():
-    rig = Rig(timeline())
-    s = spec(rig)
-    set_row(enabled=True, engine="modes")
-    assert due_watches([s], NET - timedelta(seconds=600), engine="rules") == [s]
 
 
 # --- The two lists of names agree ------------------------------------------------------------
@@ -208,7 +171,3 @@ def test_the_engine_params_and_the_settings_have_the_same_names():
     params = {f.name.upper() for f in fields(EngineParams) if f.name != "max_model_calls"}
     assert params <= set(conf.DEFAULTS), params - set(conf.DEFAULTS)  # a field with no setting
     assert numbers - params == set(NOT_PARAMS), numbers - params  # a setting with no field
-
-
-def test_the_engine_names_in_conf_and_hook_are_the_same():
-    assert conf.ENGINE_NAMES == hook.ENGINE_NAMES

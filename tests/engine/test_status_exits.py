@@ -581,5 +581,5 @@ def test_due_watches_never_lists_an_in_flight_launch_even_inside_the_start_lead(
         streams=(REF,),
         status="In Flight",
     )
-    assert due_watches([in_flight], sec(-4), engine="modes") == []
-    assert due_watches([replace(in_flight, open=True)], sec(-4), engine="modes") == []
+    assert due_watches([in_flight], sec(-4)) == []
+    assert due_watches([replace(in_flight, open=True)], sec(-4)) == []

@@ -64,7 +64,7 @@ def make_spec():
 
 @pytest.fixture
 def liftoff_settings(settings, db):
-    """Switch the module on with NOTIFY live and the rules engine, so these tests run the old loop.
+    """Switch the module on with NOTIFY live and the modes engine.
 
     Call it again with overrides to change them.
 
@@ -77,7 +77,7 @@ def liftoff_settings(settings, db):
         settings.LAUNCH_LIFTOFF = {
             "ENABLED": True,
             "NOTIFY": "live",
-            "ENGINE": "rules",
+            "ENGINE": "modes",
             **overrides,
         }
         LiftoffAdminSettings.objects.all().delete()  # queryset delete: the model's is a no-op

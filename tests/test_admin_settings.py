@@ -11,10 +11,12 @@ from django.test import RequestFactory
 
 from launch_liftoff import conf
 from launch_liftoff.admin import ENGINE_FIELDS
+from launch_liftoff.engine import hook
+from launch_liftoff.engine.runner import register_modes_engine
 from launch_liftoff.models import LiftoffAdminSettings, LiftoffDetection
 from launch_liftoff.services import watch_launch
-from tests.scenario import Rig, timeline
-from tests.test_replay import BACKEND, recording, run  # noqa: F401
+from tests.engine.test_runner import Harness, looks
+from tests.test_replay_modes import recording, run  # noqa: F401
 
 pytestmark = pytest.mark.django_db
 
@@ -252,42 +254,63 @@ def test_opening_the_changelist_makes_the_row(model_admin, request_for_superuser
 # --- Used by the module ----------------------------------------------
 
 
-def test_a_running_watch_uses_the_notify_mode_changed_in_the_row_between_steps(liftoff_settings):
+def run_modes(harness):
+    register_modes_engine(witnesses=harness.witnesses)
+    return watch_launch(
+        harness.spec,
+        harness.deps,
+        clock=harness.clock,
+        sleep=harness.sleep,
+        stop=harness.stop,
+    )
+
+
+@pytest.fixture
+def clean_registry():
+    hook.unregister_engine("modes")
+    yield
+    hook.unregister_engine("modes")
+
+
+def test_a_running_watch_uses_the_notify_mode_changed_in_the_row_between_steps(
+    liftoff_settings, clean_registry
+):
     liftoff_settings(NOTIFY="log")
-    rig = Rig(timeline())
-    sleeps = []
+    changed = []
 
-    def sleep(seconds):
-        rig.sleep(seconds)
-        sleeps.append(seconds)
-        if len(sleeps) == 1:  # after the first step, an admin changes the mode
+    def admin_changes_the_mode(harness):
+        if not changed:  # after the first step, an admin changes the mode
             LiftoffAdminSettings.objects.filter(pk=1).update(notify="live")
+            changed.append(True)
 
-    spec = rig.spec()
-    result = watch_launch(lambda: spec, rig.deps, clock=rig.clock, sleep=sleep)
+    harness = Harness(
+        -60, rows=looks((-5, False), (1, True), (2, True)), on_sleep=admin_changes_the_mode
+    )
+    result = run_modes(harness)
 
     assert result.outcome == "liftoff"
-    assert rig.kinds == ["liftoff"]  # sent by the notifier, so the new mode was used
+    assert [n.kind for n in harness.sent] == ["liftoff"]  # sent by the notifier: the new mode
     assert LiftoffDetection.objects.get().notified_at is not None
 
 
-def test_the_row_beats_the_dict_in_a_watch_too(liftoff_settings):
+def test_the_row_beats_the_dict_in_a_watch_too(liftoff_settings, clean_registry):
     liftoff_settings(NOTIFY="live")
     LiftoffAdminSettings.load()
     LiftoffAdminSettings.objects.filter(pk=1).update(notify="off")
-    rig = Rig(timeline())
-    result = rig.watch()
-    assert result.outcome is None and result.steps == 1
+    harness = Harness(-60, rows=looks((-5, False), (1, True), (2, True)))
+    result = run_modes(harness)
+    assert result.outcome is None
     assert LiftoffDetection.objects.count() == 0
+    assert harness.sent == []
 
 
 def test_the_replay_override_wins_over_the_row(recording):  # noqa: F811
-    directory, _, _ = recording
+    directory = recording
     LiftoffAdminSettings.load()
     LiftoffAdminSettings.objects.filter(pk=1).update(
         enabled=False, notify="off", step_far=1, max_cost_usd=0
     )
-    text = run(directory, "--backend", BACKEND, "--keep", "--notify", "live")
+    text = run(directory, "--keep", "--notify", "live")
     assert "notification: liftoff" in text
     assert LiftoffDetection.objects.get(launch_key="replay").outcome == "liftoff"
     assert conf.get("NOTIFY") == "off"  # the row is back in force after the command
