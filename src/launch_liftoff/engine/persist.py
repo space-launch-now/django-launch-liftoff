@@ -42,6 +42,7 @@ from launch_liftoff.engine.eventlog import StoredEventWriter
 from launch_liftoff.engine.evidence import Evidence
 from launch_liftoff.engine.hook import MODES
 from launch_liftoff.engine.pulses import Event, Pulse
+from launch_liftoff.engine.statuses import is_in_flight
 from launch_liftoff.models import (
     CallKind,
     LiftoffCall,
@@ -163,6 +164,17 @@ def prune_event_log(now: datetime) -> int:
     return deleted
 
 
+def _resumes_in_flight(spec: LaunchSpec, latest: LiftoffDetection | None) -> bool:
+    """True for a row still ``watching`` of a launch that the host calls not open because it is in
+    flight (or past In Flight, at Payload Deployed): the watch goes on and the limit after In
+    Flight ends it. A launch in flight with no ``watching`` row starts no watch (Tasks#1950)."""
+    return (
+        latest is not None
+        and latest.state == LiftoffDetection.State.WATCHING
+        and is_in_flight(spec.status)
+    )
+
+
 CONTENDED = "contended"  # the detail of a begin that lost a race for the key; try next tick
 
 
@@ -225,7 +237,7 @@ class WatchRow:
                 return Refused(latest.outcome, "already done")
         if self.switched_off(spec):
             return self._ended(end_row(latest, spec.key, "disabled", now, deps, "switched off"))
-        if not spec.open:
+        if not spec.open and not _resumes_in_flight(spec, latest):
             host = "the host closed the launch"
             return self._ended(end_row(latest, spec.key, "host_closed", now, deps, host))
         if conf.notify_mode() == "off":
@@ -506,21 +518,34 @@ class WatchRow:
 
     # -- saving -------------------------------------------------------------------------------
 
-    def checkpoint(self, now: datetime, engine: dict[str, Any], cost: Decimal) -> None:
-        """Save the engine state, the cost and the lease. The row stays ``watching``."""
+    def checkpoint(self, now: datetime, engine: dict[str, Any], cost: Decimal) -> bool:
+        """Save the engine state, the cost and the lease. The row stays ``watching``.
+
+        The write is an update on the row that is still ``watching``: it never writes over a row
+        that another process ended (``row.save()`` would write every field, ``state`` too, and
+        bring a done row back). False means the row is no longer ``watching``; the watch must
+        end with no notice of its own."""
         row, ctx = self._row, self._ctx
         assert row is not None and ctx is not None
         progress = Progress.from_dict(row.progress)
         progress.extra["svc"] = ctx.svc
         progress.extra["engine"] = engine
-        row.progress = progress.to_dict()
-        row.last_step_at = now
-        row.lease_until = now + timedelta(seconds=LEASE_MIN_S)
-        row.cost_usd = round_money(cost)
+        fields: dict[str, Any] = {
+            "progress": progress.to_dict(),
+            "last_step_at": now,
+            "lease_until": now + timedelta(seconds=LEASE_MIN_S),
+            "cost_usd": round_money(cost),
+        }
         stream = ctx.svc.get("stream")
         if stream:
-            row.stream_kind, row.stream_url = stream["kind"], stream["url"][:500]
-        row.save()
+            fields["stream_kind"], fields["stream_url"] = stream["kind"], stream["url"][:500]
+        kept = LiftoffDetection.objects.filter(
+            pk=row.pk, state=LiftoffDetection.State.WATCHING
+        ).update(**fields)
+        if kept:
+            for name, value in fields.items():
+                setattr(row, name, value)
+        return bool(kept)
 
     def finish(
         self,

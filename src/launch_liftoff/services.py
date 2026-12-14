@@ -30,8 +30,11 @@ from decimal import Decimal
 from typing import Any
 from urllib.parse import urlparse
 
+from django.db import DatabaseError, transaction
+
 from launch_liftoff import conf
 from launch_liftoff.attempts import (
+    end_abandoned_rows,
     globally_enabled,
     latest_rows,
     may_start_attempt,
@@ -147,12 +150,25 @@ def _log_no_status(spec: LaunchSpec, now: datetime) -> None:
     logger.warning("launch %s has no status; the modes engine does not watch it", spec.key)
 
 
+def _end_abandoned(now: datetime, keep: list[str]) -> None:
+    """Close the rows that no process resumes (Tasks#1952). A fault here never stops the tick."""
+    try:
+        with transaction.atomic():
+            ended = end_abandoned_rows(now, keep=keep)
+    except DatabaseError as exc:
+        logger.warning("ending abandoned watch rows failed: %s", type(exc).__name__)
+        return
+    if ended:
+        logger.warning("ended %d watching rows that no process resumed", ended)
+
+
 def due_watches(
     specs: Iterable[LaunchSpec],
     now: datetime,
     params: EngineParams | None = None,
 ) -> list[LaunchSpec]:
-    """Return the specs that need a watch now. Makes no stream call and writes no row.
+    """Return the specs that need a watch now. Makes no stream call. The one row it writes: it ends
+    the ``watching`` rows that no process resumes (``attempts.end_abandoned_rows``).
 
     A watch starts when the NET is less than ``params.watch_start_before_s`` away (the setting;
     5 minutes by default; ``params`` overrides it) and the status is Go for Launch; a spec
@@ -165,6 +181,7 @@ def due_watches(
         return []
     specs = list(specs)
     keys = [s.key for s in specs]
+    _end_abandoned(now, keys)
     off = set(
         LiftoffSwitch.objects.filter(launch_key__in=keys, enabled=False).values_list(
             "launch_key", flat=True
