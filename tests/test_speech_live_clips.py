@@ -88,9 +88,12 @@ class Sim:
     them (``skip``: the live edge moved on). The stream starts at ``start_s``.
     """
 
-    def __init__(self, lump_s, *, jitter=(0.0,), stall=None, mode="hold", start_s=0.0):
+    def __init__(
+        self, lump_s, *, jitter=(0.0,), stall=None, mode="hold", start_s=0.0, delivery=None
+    ):
         self.now_s = 0.0
         self.lump_s, self.jitter, self.stall, self.mode = lump_s, jitter, stall, mode
+        self.delivery = delivery  # a function: lump index -> wall second, replaces the schedule
         self.next_lump = 0
         self.begin = round(start_s * RATE)
         self.stream = YtDlpStream(
@@ -110,14 +113,18 @@ class Sim:
         return NET + timedelta(seconds=self.now_s)
 
     def _delivery(self, k):
+        if self.delivery:
+            return self.delivery(k)
         at = (k + 1) * self.lump_s + self.jitter[k % len(self.jitter)]
         if self.stall and self.stall[0] < at < self.stall[1]:
             return None if self.mode == "skip" else self.stall[1]
         return at
 
-    def advance_to(self, t):
-        """Deliver every lump that is due by wall second ``t``, then set the clock to ``t``."""
-        while True:
+    def advance_to(self, t, limit=None):
+        """Deliver every lump that is due by wall second ``t`` (at most ``limit`` of them), then
+        set the clock to ``t`` (or to the delivery of the last lump when ``limit`` stops it)."""
+        while limit is None or limit > 0:
+            limit = None if limit is None else limit - 1
             at = self._delivery(self.next_lump)
             k = self.next_lump
             if at is None:
@@ -130,14 +137,15 @@ class Sim:
             size = round(self.lump_s * RATE)
             index = np.arange(k * size, (k + 1) * size) + self.begin
             self.stream._pcm.feed((index // RATE + 1).astype("<i2").tobytes())
-        self.now_s = max(self.now_s, t)
+        if limit is None or limit > 0:
+            self.now_s = max(self.now_s, t)
 
 
 class Watch:
     """One speech witness on a ``Sim``. ``listen(t)`` runs one step at wall second ``t``."""
 
     def __init__(self, sim, *, params=None):
-        self.sim, self.asked, self.pulses = sim, [], []
+        self.sim, self.asked, self.pulses, self.fail = sim, [], [], False
         self.model = ContentModel()
         self.witness = SpeechWitness(
             self._audio,
@@ -150,10 +158,15 @@ class Watch:
 
     def _audio(self, seconds):
         self.asked.append(seconds)
+        if self.fail:
+            raise RuntimeError("the audio step failed")
         return self.sim.stream.audio(seconds)
 
     def listen(self, t):
         self.sim.advance_to(t)
+        self.witness.step(self.pulses.append)
+
+    def listen_now(self):
         self.witness.step(self.pulses.append)
 
     def run(self, period, end_s, first_s=6.0):
@@ -178,6 +191,11 @@ def assert_no_gap(watch):
     assert_each_second_once(watch)
     seconds = watch.seconds
     assert seconds == list(range(seconds[0], seconds[-1] + 1)), seconds
+
+
+def assert_one_count_pulse(watch):
+    counts = [p for p in watch.pulses if p.kind == speech.COUNTDOWN_KIND]
+    assert [p.value["numbers"] for p in counts] == [[10, 9, 8]]
 
 
 def assert_one_count_of_ten(watch):
@@ -368,3 +386,203 @@ def test_a_wav_clip_of_the_stream_is_16_khz_mono():
     clip = sim.stream.audio(5.0)
     with wave.open(io.BytesIO(clip.data)) as wav:
         assert (wav.getnchannels(), wav.getframerate()) == (1, RATE)
+
+
+# --- Round 2: the time of a sample, one pulse for a count, one word for one stretch ---------------
+
+
+@pytest.mark.parametrize("lump_s", [1.0, 5.0])
+@pytest.mark.parametrize("late_s", [1.0, 3.0, 8.0])
+def test_lumps_that_are_late_for_two_minutes_and_then_on_time_lose_no_speech(lump_s, late_s):
+    late = [late_s] * int(120 / lump_s) + [0.0] * 800
+    watch = Watch(Sim(lump_s, jitter=tuple(late)))
+    watch.run(5.0, 175.0)
+    assert_no_gap(watch)
+    assert_one_count_pulse(watch)
+
+
+def test_a_start_up_burst_with_listens_inside_it_loses_no_speech():
+    # 20 s of audio arrive in 1 s, then 5 s lumps in real time; the first listens are in the burst
+    def delivery(k):
+        return 0.25 * (k + 1) if k < 4 else 1.0 + 5.0 * (k - 3)
+
+    watch = Watch(Sim(5.0, delivery=delivery))
+    for t in (0.4, 0.6):
+        watch.listen(t)
+    watch.run(5.0, 150.0, first_s=6.0)
+    assert_no_gap(watch)
+    assert_one_count_pulse(watch)
+
+
+def test_a_listen_inside_a_catch_up_after_a_stall_loses_no_speech():
+    sim = Sim(5.0, stall=(60.0, 140.0), mode="hold")
+    watch = Watch(sim)
+    watch.run(5.0, 59.0)
+    watch.listen(65.0)
+    watch.listen(70.0)
+    sim.advance_to(140.0, limit=3)  # three of the held lumps arrive, then a listen
+    watch.listen_now()
+    watch.listen(145.0)  # the rest of the catch-up
+    watch.run(5.0, 260.0, first_s=150.0)
+    assert_no_gap(watch)
+    assert_one_count_pulse(watch)
+
+
+def _label_times(clip):
+    """The time of the first sample of each whole stream second in a clip."""
+    samples = np.frombuffer(clip.data[44:], dtype="<i2")
+    firsts = np.flatnonzero(np.diff(samples, prepend=0) != 0)
+    return {
+        int(samples[i]): clip.started_at + timedelta(seconds=i / RATE)
+        for i in firsts
+        if i + RATE <= len(samples) and samples[i + RATE - 1] == samples[i]
+    }
+
+
+def test_the_time_of_a_sample_does_not_change_once_a_clip_holds_it():
+    sim = Sim(5.0, jitter=tuple([3.0] * 10 + [0.0] * 100))  # late lumps, then on time
+    sim.advance_to(49.0)  # the lumps are late: a first clip holds samples
+    first = _label_times(sim.stream.audio(20.0))
+    sim.advance_to(110.0)
+    later = _label_times(sim.stream.audio(150.0))
+    shared = first.keys() & later.keys()
+    assert len(shared) >= 10
+    assert all(first[label] == later[label] for label in shared)
+
+
+def _heard(text, start, end):
+    t = datetime(2026, 12, 20, tzinfo=UTC)
+    return HeardWord(t + timedelta(seconds=start), t + timedelta(seconds=end), text)
+
+
+def _bare_witness():
+    return SpeechWitness(lambda s: None, None, RecordedVision([]))
+
+
+def test_a_word_heard_again_with_new_times_does_not_send_the_same_count_twice():
+    witness, out = _bare_witness(), []
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    witness._remember([_heard("ten", 0, 0.5), _heard("nine", 1, 1.5), _heard("eight", 2.0, 2.4)])
+    witness._emit_countdowns(out.append, now)
+    witness._remember([_heard("eight", 2.1, 2.6)])
+    witness._emit_countdowns(out.append, now)
+    assert len(out) == 1
+
+
+def test_a_long_word_does_not_swallow_the_short_words_that_fall_inside_it():
+    witness = _bare_witness()
+    witness._remember([_heard("ten", 0, 4.0)])
+    new = witness._remember([_heard("nine", 1, 1.5), _heard("eight", 2, 2.5)])
+    assert [w.text for w in new] == ["nine", "eight"]
+    assert sorted(w.text for w in witness._words) == ["eight", "nine", "ten"]
+
+
+def test_a_word_of_no_length_matches_the_same_word_heard_again():
+    witness = _bare_witness()
+    witness._remember([_heard("a", 5, 5)])
+    assert witness._remember([_heard("a", 5.0, 5.6)]) == []
+    assert [w.text for w in witness._words] == ["a"]
+
+
+def test_a_word_that_follows_a_shortened_word_is_kept():
+    witness = _bare_witness()
+    witness._remember([_heard("six", 9.0, 10.0)])
+    new = witness._remember([_heard("six", 9.0, 9.6), _heard("five", 9.7, 10.2)])
+    assert [w.text for w in new] == ["five"]
+    assert [w.text for w in witness._words] == ["six", "five"]
+
+
+def test_a_word_far_before_the_newest_is_new_when_it_holds_no_stored_time():
+    witness = _bare_witness()
+    witness._remember([_heard("one", 10, 10.4), _heard("two", 20, 20.4)])
+    new = witness._remember([_heard("late", 15, 15.4)])
+    assert [w.text for w in new] == ["late"]
+
+
+def test_a_failed_listen_does_not_move_the_start_of_the_next_ask():
+    watch = Watch(Sim(0.05))
+    watch.listen(6.0)
+    watch.fail = True
+    for t in (11.0, 16.0, 21.0, 26.0, 31.0):
+        watch.listen(t)
+    watch.fail = False
+    caplog_records = []
+    handler = logging.Handler()
+    handler.emit = lambda record: caplog_records.append(record.getMessage())
+    logging.getLogger(speech.__name__).addHandler(handler)
+    try:
+        watch.listen(36.0)
+    finally:
+        logging.getLogger(speech.__name__).removeHandler(handler)
+    assert watch.asked[-1] == 30.0 + 10.0  # 30 s since the last good listen, plus the overlap
+    assert not [m for m in caplog_records if "lost" in m]
+    assert_no_gap(watch)
+
+
+def test_a_clip_with_no_audio_does_not_move_the_start_of_the_next_ask():
+    sim = Sim(5.0, delivery=lambda k: 100.0 + 5.0 * k)  # nothing in the buffer before 105 s
+    watch = Watch(sim)
+    for t in (6.0, 11.0, 16.0, 21.0, 90.0):  # None each time: no audio yet
+        watch.listen(t)
+    assert watch.asked == [30.0] * 5  # no listen succeeded: the ask stays at the least
+
+
+def test_audio_that_stalls_and_then_catches_up_logs_no_loss(caplog):
+    for lump_s in (5.0, 2.0):
+        for stall in ((100.0, 112.0), (100.0, 120.0), (100.0, 140.0)):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger=speech.__name__):
+                Watch(Sim(lump_s, stall=stall, mode="hold")).run(5.0, 190.0)
+            assert not [r for r in caplog.records if "lost" in r.getMessage()], (lump_s, stall)
+
+
+@pytest.mark.parametrize("stall", [(100.0, 125.0), (100.0, 140.0)])
+def test_audio_that_is_dropped_in_a_stall_logs_the_loss_once(caplog, stall):
+    with caplog.at_level(logging.WARNING, logger=speech.__name__):
+        Watch(Sim(5.0, stall=stall, mode="skip")).run(5.0, 190.0)
+    lost = [r.getMessage() for r in caplog.records if "lost" in r.getMessage()]
+    assert len(lost) == 1, lost
+    seconds = int(lost[0].split("lost ")[1].split(" s")[0])
+    assert stall[1] - stall[0] - 12 <= seconds <= stall[1] - stall[0] + 12
+
+
+def test_the_overlap_of_a_listen_is_at_least_one_window_of_the_transcriber():
+    from launch_liftoff.transcribers.faster_whisper import WINDOW_S
+
+    assert speech.OVERLAP_S >= WINDOW_S
+    assert speech.OVERLAP_S == ytdlp.AUDIO_REACH_BACK_S  # the source reaches back as far
+
+
+def _pcm(first, count):
+    return (np.arange(first, first + count) % 30000 + 1).astype("<i2").tobytes()
+
+
+def test_audio_that_comes_in_chunks_of_odd_length_keeps_whole_samples():
+    buffer = ytdlp._PcmBuffer(clock=lambda: NET)
+    everything = _pcm(0, 40000)
+    at = 0
+    for size in [7, 4001, 1, 12345, 3, 9999, 20]:  # odd sizes: a sample splits across chunks
+        buffer.feed(everything[at : at + size])
+        at += size
+    buffer.feed(everything[at:] + b"\x7f")  # and the first byte of a sample that is not whole yet
+    pcm, _ = buffer.tail(1.0)
+    samples = np.frombuffer(pcm, dtype="<i2")
+    assert len(samples) == 16000
+    assert (samples == np.frombuffer(everything, dtype="<i2")[-16000:]).all()
+
+
+def test_the_start_of_a_clip_is_right_when_the_start_of_the_run_was_trimmed_away():
+    now = {"t": 0.0}
+    buffer = ytdlp._PcmBuffer(keep_s=4, clock=lambda: NET + timedelta(seconds=now["t"]))
+    for k in range(5):  # five lumps of 2 s; the buffer keeps the last 4 s
+        now["t"] = 2.0 * (k + 1)
+        buffer.feed(_pcm(k * 2 * RATE, 2 * RATE))
+    pcm, started = buffer.tail(30.0)
+    assert len(pcm) == 4 * RATE * 2
+    assert (started - NET).total_seconds() == pytest.approx(
+        6.0 - ytdlp.AUDIO_FREEZE_MARGIN_S
+    )  # samples 6 s to 10 s
+
+
+def test_a_tail_of_a_buffer_with_no_audio_is_empty_and_has_no_time():
+    assert ytdlp._PcmBuffer(clock=lambda: NET).tail(5.0) == (b"", None)

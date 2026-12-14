@@ -76,10 +76,9 @@ MAX_CLIP_S = 120.0
 MIN_LISTEN_S = 1.0
 # A clip that starts this much after the end of the last one means that audio was lost.
 _LOST_S = 1.0
-# A word whose end is not this much later than the newest stored end is a repeat from an
-# overlapping clip.
+# The same word heard again starts within this of the first time.
 _REPEAT_S = 0.3
-# Two words are the same stretch of speech when they overlap by at least this part of the shorter.
+# Two words are the same word when they overlap by at least this part of the shorter one.
 _SAME_SPAN = 0.5
 
 _NUMBERS = {
@@ -166,11 +165,23 @@ def words_from_segments(clip: AudioClip, segments: Sequence[Segment]) -> list[He
     return words
 
 
-def _same_span(a: HeardWord, b: HeardWord) -> bool:
-    """True when the words hold the same time: they overlap by half of the shorter one."""
+def _same_word(a: HeardWord, b: HeardWord) -> bool:
+    """True when ``b`` is ``a`` heard again, with other times or another end.
+
+    The same text counts when the words start within ``_REPEAT_S`` of each other (the way the
+    transcriber drops a repeat; this holds for a word of no length too), or when they overlap
+    by half of the shorter one (a cut word and the whole word). Other text counts as a change
+    of the word ("to", "two") only when the words overlap by half of each: a long word with
+    short words inside it is not the same word.
+    """
+    if token(a.text) == token(b.text) and abs((a.start - b.start).total_seconds()) <= _REPEAT_S:
+        return True
     overlap = (min(a.end, b.end) - max(a.start, b.start)).total_seconds()
-    shorter = min((a.end - a.start).total_seconds(), (b.end - b.start).total_seconds())
-    return overlap > 0 and overlap >= _SAME_SPAN * shorter
+    if overlap <= 0:
+        return False
+    lengths = ((a.end - a.start).total_seconds(), (b.end - b.start).total_seconds())
+    same_text = token(a.text) == token(b.text)
+    return overlap >= _SAME_SPAN * (min(lengths) if same_text else max(lengths))
 
 
 def _spawn(task: Callable[[], None]) -> None:
@@ -228,7 +239,7 @@ class SpeechWitness(Witness):
         self._reader = SpeechReader(vision, window_s=params.speech_window_s)
         self._lock = threading.Lock()
         self._words: list[HeardWord] = []
-        self._counted_to: datetime | None = None
+        self._counted: list[HeardWord] = []  # the numbers of each count that was seen
         self._pending = False
         self._in_flight = False
         self._last_read: datetime | None = None
@@ -247,9 +258,9 @@ class SpeechWitness(Witness):
         Raises ``StreamEnded`` when the audio source says so. Any other failure of the audio
         or the transcriber gives one ``audio_error`` pulse.
         """
+        listened_at = self._now()
         try:
-            clip = self._audio(self._clip_length())
-            self._check_for_lost_audio(clip)
+            clip = self._audio(self._clip_length(listened_at))
             heard = words_from_segments(clip, self._transcriber.transcribe(clip)) if clip else []
             new = self._remember(heard)
         except StreamEnded:
@@ -267,52 +278,61 @@ class SpeechWitness(Witness):
                 )
             )
             return
+        if clip:  # a listen that failed, or heard nothing, leaves the state of the last good one
+            self._note_good_listen(listened_at, clip)
         now = self._now()
         self._emit_countdowns(emit, now)
         kinds = speech_triggers(" ".join(w.text for w in new)) - _TRIGGERS_IGNORED
         self._start_read_if_due(emit, now, triggered=bool(kinds))
 
-    def _clip_length(self) -> float:
-        """Seconds to ask for: the time since the last listen plus the overlap, in its limits."""
-        now = self._now()
+    def _clip_length(self, now: datetime) -> float:
+        """Seconds to ask for: the time since the last good listen plus the overlap, in limits."""
         since = 0.0 if self._last_listen is None else (now - self._last_listen).total_seconds()
-        self._last_listen = now
         return min(MAX_CLIP_S, max(self._clip_s, since + OVERLAP_S))
 
-    def _check_for_lost_audio(self, clip: AudioClip | None) -> None:
-        if clip is None:
-            return
+    def _note_good_listen(self, listened_at: datetime, clip: AudioClip) -> None:
+        """Change the state after a clip was transcribed, and log audio that no clip held.
+
+        A clip that starts after the end of the newest one means that the audio between them
+        was not heard. It is exact when the times of the clips are: a stall that stays under
+        ``AUDIO_MAX_LAG_S`` moves them without a gap, and goes unseen.
+        """
         if self._last_end is not None:
             lost_s = (clip.started_at - self._last_end).total_seconds()
             if lost_s > _LOST_S:
                 logger.warning("speech lost %.0f s of audio between two listens", lost_s)
         end = clip.started_at + timedelta(seconds=clip.duration_s)
         self._last_end = end if self._last_end is None else max(end, self._last_end)
+        self._last_listen = listened_at
 
     def _remember(self, heard: list[HeardWord]) -> list[HeardWord]:
         """Store the words that an earlier clip did not give. Return them.
 
         The transcriber gives a word of a window that the clip cuts short with its end at the cut
         and gives it again, with its true end, when the window is whole; a model may also change
-        a word ("to", then "two"). So a heard word that holds the same stretch of time as a stored
-        word (``_SAME_SPAN``) is not new: it takes the place of the stored word, and it is
-        returned only when its text differs. A word that holds no stored time counts when it ends
-        later than every stored word.
+        a word ("to", then "two"). So a heard word that is the same word as a stored one
+        (``_same_word``) takes its place with the two spans joined, and counts as new only when
+        its text differs. Any other word is new, whatever its time, unless it is older than
+        the words that the witness keeps. The times of the clips follow the samples (see
+        ``_PcmBuffer``), so a word does not come again with a shifted time.
         """
         with self._lock:
-            # The newest end of any word, not of the last one: a transcriber may list a segment
-            # that ends earlier after one that ends later (two windows decode the same audio).
-            newest = max((w.end for w in self._words), default=None)
+            latest = max((w.end for w in [*self._words, *heard]), default=None)
             new: list[HeardWord] = []
             for word in heard:
-                at = next((i for i, old in enumerate(self._words) if _same_span(old, word)), None)
-                if at is not None:
-                    if token(self._words[at].text) != token(word.text):
-                        new.append(word)
-                    self._words[at] = word
-                elif newest is None or (word.end - newest).total_seconds() > _REPEAT_S:
+                if latest is not None and word.end < latest - self._keep:
+                    continue
+                at = next((i for i, old in enumerate(self._words) if _same_word(old, word)), None)
+                if at is None:
                     new.append(word)
                     self._words.append(word)
+                    continue
+                old = self._words[at]
+                if token(old.text) != token(word.text):
+                    new.append(word)
+                self._words[at] = HeardWord(
+                    min(old.start, word.start), max(old.end, word.end), word.text
+                )
             if self._words:
                 cutoff = max(w.end for w in self._words) - self._keep
                 self._words = [w for w in self._words if w.end >= cutoff]
@@ -320,12 +340,18 @@ class SpeechWitness(Witness):
 
     def _emit_countdowns(self, emit: Emit, now: datetime) -> None:
         with self._lock:
-            words = list(self._words)
+            words = sorted(self._words, key=lambda w: w.start)
+            newest = max((w.end for w in words), default=None)
+            if newest is not None:  # forget the counts that have left the words kept
+                self._counted = [w for w in self._counted if w.end >= newest - self._keep]
         for run in find_countdowns(words):
             third = run[COUNT_MIN_RUN - 1][1]
-            if self._counted_to is not None and third.start <= self._counted_to:
-                continue
-            self._counted_to = third.start
+            known = any(_same_word(done, third) for done in self._counted)
+            self._counted.extend(  # every number of a count: its later part is not a new count
+                w for _, w in run if not any(_same_word(done, w) for done in self._counted)
+            )
+            if known:
+                continue  # one spoken count gives one pulse, whatever a repeat does to its times
             heard = run[:COUNT_MIN_RUN]
             emit(
                 Pulse(
