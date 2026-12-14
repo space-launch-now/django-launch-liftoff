@@ -312,35 +312,44 @@ class WireWitness(Witness):
         self._fired_at: datetime | None = None
         self._pulsed_at: datetime | None = None
 
-    def step(self) -> Pulse | None:
-        """Take every frame that is new since the last step, then give the pulse that is due.
-
-        The pulse is None when no frame is new or less than ``pulse_every_s`` of frame time has
-        passed since the last pulse. A frame that is not a picture is skipped. Its pulse has the
-        frame time of the newest frame.
-        """
-        newest: datetime | None = None
+    def pulses(self) -> list[Pulse]:
+        """Take every frame that is new since the last call, in order, and give each pulse that
+        falls due: one for each ``pulse_every_s`` of frame time, however the frames arrive. A
+        group of 25 frames at 5 a second gives 5 pulses, 1.0 s apart in frame time, each with the
+        frame time of the frame that made it due. The hold and the frame-count rules see the same
+        frames in the same order whether they come one by one or in a group, so the on/off
+        sequence is the same. A frame that is not a picture is skipped by the detector."""
+        out: list[Pulse] = []
         for frame in self._new_frames():
-            newest = frame.taken_at
             self._seen = frame.taken_at
             if self._detector.update(frame.jpeg):
                 self._fired_at = frame.taken_at
-        if newest is None:
-            return None
-        if (
-            self._pulsed_at is not None
-            and (newest - self._pulsed_at).total_seconds() < self.pulse_every_s
-        ):
-            return None
-        self._pulsed_at = newest
-        on = self._fired_at is not None and (newest - self._fired_at).total_seconds() < self.hold_s
-        return Pulse(
-            witness=self.name,
-            kind=self.name,
-            value={"on": on},
-            frame_at=newest,
-            arrived_at=self._now(),
-        )
+            if (
+                self._pulsed_at is not None
+                and (frame.taken_at - self._pulsed_at).total_seconds() < self.pulse_every_s
+            ):
+                continue
+            self._pulsed_at = frame.taken_at
+            on = (
+                self._fired_at is not None
+                and (frame.taken_at - self._fired_at).total_seconds() < self.hold_s
+            )
+            out.append(
+                Pulse(
+                    witness=self.name,
+                    kind=self.name,
+                    value={"on": on},
+                    frame_at=frame.taken_at,
+                    arrived_at=self._now(),
+                )
+            )
+        return out
+
+    def step(self) -> Pulse | None:
+        """``pulses()`` for a caller that wants one: the newest pulse due, or None. A caller that
+        reads a group of frames in one call loses the older pulses of that group; ``run`` uses
+        ``pulses()`` and loses none."""
+        return next(iter(reversed(self.pulses())), None)
 
     def _new_frames(self) -> list[Frame]:
         frames = self._feed.latest(_READ_ALL, 0.0)
@@ -351,8 +360,7 @@ class WireWitness(Witness):
     def run(self, emit: Emit, stop: threading.Event) -> None:
         warned = False
         while not stop.is_set():
-            pulse = self.step()
-            if pulse is not None:
+            for pulse in self.pulses():
                 emit(pulse)
             stop.wait(_POLL_S)
             # ``ended`` is not on the ``FrameFeedLike`` protocol (it lives in engine/feeds.py, which

@@ -24,6 +24,7 @@ from launch_liftoff.types import Deps, Frame, StreamRef
 from tests.engine.test_feeds import FakeProc, TickClock, ytdlp_stream
 from tests.engine.test_wires import (
     STEP,
+    Scripted,
     jpeg,
     needs_wires,
     scene,
@@ -264,3 +265,33 @@ def test_a_replay_turns_the_light_on_at_five_frames_and_not_at_one():
     thin = file_stream(frames, lambda: clock2["t"]).open_feed(1.0)  # the old wiring
     old = step_through(LightWitness(thin, now=lambda: at(0)), clock2, 50.0)
     assert not any(p.value["on"] for p in old)
+
+
+def test_a_group_of_frames_gives_the_same_pulses_as_the_same_frames_one_by_one():
+    fire_on = {7, 8, 31, 32, 33, 60}  # frames 0..79: 16 s at 5 a second
+
+    def pulses_by(arrival):
+        feed = FrameFeed()
+        witness = LightWitness(feed, Scripted(fire_on), now=lambda: at(0))
+        out = []
+        for start in range(0, 80, arrival):
+            for i in range(start, start + arrival):
+                feed.push(Frame(b"", at(i * STEP)))
+            out.extend(witness.pulses())
+        return [(p.frame_at, p.value["on"]) for p in out]
+
+    one_by_one, in_groups, in_one = pulses_by(1), pulses_by(20), pulses_by(80)
+    assert len(one_by_one) == 16
+    assert in_groups == one_by_one and in_one == one_by_one
+    assert [t for t, _ in in_one] == [at(i) for i in range(16)]  # 1.0 s apart in frame time
+    assert any(on for _, on in one_by_one) and not all(on for _, on in one_by_one)
+
+
+def test_run_emits_every_pulse_of_a_group_read_in_one_poll():
+    feed = FrameFeed()
+    for i in range(25):
+        feed.push(Frame(b"", at(i * STEP)))
+    out = []
+    LightWitness(feed, Scripted({3}), now=lambda: at(0)).run(out.append, Ticks(stop_at=1))
+    assert [p.frame_at for p in out] == [at(i) for i in range(5)]
+    assert [p.value["on"] for p in out] == [False, True, True, True, False]

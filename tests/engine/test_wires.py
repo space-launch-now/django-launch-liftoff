@@ -200,7 +200,8 @@ def test_a_late_step_reads_every_frame_it_missed_in_order():
     witness = LightWitness(feed, Recorder(), now=lambda: at(0))
     for i in range(12):
         push(feed, i)
-    assert witness.step().frame_at == at(11 * STEP)
+    # ``step`` gives the newest pulse due: pulses fall due at frames 0, 5 and 10 (1.0 s apart)
+    assert witness.step().frame_at == at(10 * STEP)
     assert seen == list(range(12))
 
 
