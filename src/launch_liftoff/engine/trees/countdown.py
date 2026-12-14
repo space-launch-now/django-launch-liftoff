@@ -17,10 +17,11 @@ A blind wire is not an off wire (Tasks#1960). When the feed of the wires is stal
 the wire witness pulses ``light.blind`` and ``motion.blind`` (``witnesses/wires.py``). A wire is
 blind while its newest blind pulse came after its newest state pulse (by ``seq``). A blind wire
 tells nothing, so the ``climb_after_s`` deadline moves later while any wire is blind, by at most
-``BLIND_DEADLINE_EXTRA_S``; after that the tree leaves ``COUNTDOWN`` as the deadline does, with a
-``CALL_BLIND_EXIT`` note that says the wires were blind. The deadline is the plain one again on the
-first run after a state pulse follows. ``PRE_LAUNCH`` and ``HOLD`` run no wire and read none, so a
-blind wire changes nothing there.
+``BLIND_DEADLINE_EXTRA_S``, counted from the plain deadline (the NET plus ``climb_after_s``, or the
+entry plus ``climb_after_s`` when that is later), not from the start of the blindness. After that
+the tree leaves ``COUNTDOWN`` as the deadline does, with a ``CALL_BLIND_EXIT`` note that says the
+wires were blind. The deadline is the plain one again on the first run after a state pulse follows.
+``PRE_LAUNCH`` and ``HOLD`` run no wire and read none, so a blind wire changes nothing there.
 
 The tree runs again on every event with the whole window, so it returns the mode change together
 with the call: the decider then stops at the final mode and the call comes once.

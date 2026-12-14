@@ -55,9 +55,9 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "BASE_GAP_FRAMES",
-    "BLIND_EVERY_S",
     "BASE_MIN_FRAMES",
     "BASE_WINDOW_FRAMES",
+    "BLIND_EVERY_S",
     "CUT_DIFF",
     "CUT_HOLDOFF_FRAMES",
     "CUT_NCC",
@@ -133,6 +133,13 @@ PULSE_EVERY_S = 1.0  # frame seconds between two pulses of one wire
 BLIND_EVERY_S = 10.0
 _POLL_S = 0.2  # wall seconds between two looks at the feed
 _READ_ALL = 10_000  # a poll reads every frame the feed holds, so a burst or a slow turn loses none
+
+
+class _Unread:
+    """The type of ``_UNREAD``: no feed state was given, so read it."""
+
+
+_UNREAD = _Unread()
 
 
 class WiresUnavailableError(ImportError):
@@ -339,7 +346,7 @@ class WireWitness(Witness):
         self._blind_state: str | None = None  # the state that pulse said
         self._was_blind = False  # the feed was blind at the last look
 
-    def pulses(self) -> list[Pulse]:
+    def pulses(self, feed_state: str | None | _Unread = _UNREAD) -> list[Pulse]:
         """Take every frame that is new since the last call, in order, and give each pulse that
         falls due. A pulse falls due (a) when ``pulse_every_s`` of frame time has passed since the
         last pulse, however the frames arrive (a group of 25 frames at 5 a second gives 5 pulses,
@@ -349,7 +356,7 @@ class WireWitness(Witness):
         fires costs one extra pulse. The cadence counts from the last pulse. Frame time and frame
         order alone decide, so the same frames give the same pulses one by one or in a group."""
         out: list[Pulse] = []
-        self._note_recovery()
+        self._note_recovery(self._feed_state() if feed_state is _UNREAD else feed_state)
         for frame in self._new_frames():
             self._seen = frame.taken_at
             fired = self._detector.update(frame.jpeg)
@@ -377,24 +384,24 @@ class WireWitness(Witness):
             )
         return out
 
-    def _note_recovery(self) -> None:
+    def _note_recovery(self, feed_state: str | None) -> None:
         """When the feed is fine again after being blind, the first frame gives a state pulse at
         once (the cadence starts over), so the tree sees the wire is no longer blind without
         waiting up to ``pulse_every_s`` of frame time. The stamps of a feed that was opened again
         rise past the newest one read (``sources/ytdlp.py``, ``_FrameStamper``), so no frame is
         lost to ``_seen``."""
-        blind = self._feed_state() is not None
+        blind = feed_state is not None
         if self._was_blind and not blind:
             self._pulsed_at = None
             self._blind_at = self._blind_state = None
         self._was_blind = blind
 
-    def blind_pulse(self) -> Pulse | None:
+    def blind_pulse(self, feed_state: str | None | _Unread = _UNREAD) -> Pulse | None:
         """A ``<name>.blind`` pulse when the feed is stalled or ended and its state changed or
         ``BLIND_EVERY_S`` of wall time has passed since the last one; else None. Call it after
         ``pulses()``, so every frame that came is read first and ``since`` is the time of the last
         frame the wire saw."""
-        state = self._feed_state()
+        state = self._feed_state() if feed_state is _UNREAD else feed_state
         if state is None:
             self._blind_at = self._blind_state = None
             return None
@@ -440,9 +447,10 @@ class WireWitness(Witness):
     def run(self, emit: Emit, stop: threading.Event) -> None:
         warned = False
         while not stop.is_set():
-            for pulse in self.pulses():
+            state = self._feed_state()  # read once a poll: both calls see the same state
+            for pulse in self.pulses(state):
                 emit(pulse)
-            blind = self.blind_pulse()
+            blind = self.blind_pulse(state)
             if blind is not None:
                 emit(blind)
             stop.wait(_POLL_S)
