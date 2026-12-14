@@ -105,7 +105,7 @@ HEARD_KEY = "heard"  # the commentary lines of the call that ended the row
 SPEECH_KEY = "speech"  # ``[verdict, note]`` of the call that ended the row
 HOLD_HEARD_KEY = "hold_heard"  # ``{<event pk>: [line, ...]}``
 HOLD_SPEECH_KEY = "hold_speech"  # ``{<event pk>: [verdict, note]}``
-HOLD_SHEETS_KEEP = 3  # the newest holds that keep a picture: the row is saved every 15 seconds
+HOLD_SHEETS_KEEP = 1  # only the newest hold keeps its picture: the row is saved every 15 seconds
 
 
 def is_replay(row: LiftoffDetection) -> bool:

@@ -13,6 +13,7 @@ import pytest
 
 from launch_liftoff.engine import runner
 from launch_liftoff.engine.commentary import (
+    COUNT_AFTER_MARGIN_S,
     HEARD_BACK_S,
     HEARD_CHARS,
     HEARD_LINES,
@@ -93,12 +94,12 @@ def test_a_hold_read_of_the_speech_witness_agrees_with_a_hold():
 
 def test_liftoff_words_or_a_count_running_on_after_a_hold_disagree():
     liftoff = judge("hold", at(10), say("and liftoff", 11), [], ran=True)
-    counting = judge("hold", at(10), [], [speech_event(1, "countdown", {}, 13)], ran=True)
+    counting = judge("hold", at(10), [], [speech_event(1, "countdown", {}, 16)], ran=True)
     before = judge("hold", at(10), [], [speech_event(1, "countdown", {}, 7)], ran=True)
 
     assert liftoff.verdict == "disagrees"
     assert counting.verdict == "disagrees"
-    assert counting.note == "heard a spoken count 3 s after the frame of the call, not hold words"
+    assert counting.note == "heard a spoken count 6 s after the frame of the call, not hold words"
     assert before.verdict == "silent"  # a count before the hold is the count that stopped
 
 
@@ -135,6 +136,58 @@ def test_the_heard_lines_are_capped_in_count_age_and_length():
     assert said.heard[-1].endswith('..."')
     assert not any("old words" in line for line in said.heard)
     assert at(26) - at(-200) > timedelta(seconds=HEARD_BACK_S)
+
+
+# --- The truth table after the review (Tasks#1957, fix round) -------------------------------------
+
+
+def test_a_listen_that_failed_is_not_run_and_says_so():
+    errors = [speech_event(n, "audio_error", {"error": "OSError"}, n) for n in range(1, 4)]
+
+    said = judge("liftoff", at(10), [], errors, ran=False)
+
+    assert said.verdict == "not_run"
+    assert said.note == "the speech witness's listen failed (an audio error)"
+
+
+def test_an_error_after_a_good_listen_does_not_undo_it():
+    errors = [speech_event(1, "audio_error", {"error": "OSError"}, 5)]
+
+    assert judge("liftoff", at(10), [], errors, ran=True).verdict == "silent"
+
+
+def test_a_later_resume_or_count_cancels_earlier_hold_words_for_a_liftoff():
+    hold_words = say("we are in a hold", 0)
+    resumed = [speech_event(1, "read", {"resumed": True, "quote": "x"}, 4)]
+    counting = [speech_event(1, "countdown", {}, 4)]
+    earlier_count = [speech_event(1, "countdown", {}, -2)]
+
+    assert judge("liftoff", at(10), hold_words, resumed, ran=True).verdict == "silent"
+    assert judge("liftoff", at(10), hold_words, counting, ran=True).verdict == "silent"
+    assert judge("liftoff", at(10), hold_words, earlier_count, ran=True).verdict == "disagrees"
+    assert judge("liftoff", at(10), say("scrub", 0), counting, ran=True).verdict == "silent"
+
+
+def test_a_count_just_after_the_frame_of_a_hold_is_the_same_moment_heard_late():
+    near = [speech_event(1, "countdown", {}, 11.5)]
+    far = [speech_event(1, "countdown", {}, 10 + COUNT_AFTER_MARGIN_S)]
+
+    assert judge("hold", at(10), [], near, ran=True).verdict == "silent"
+    assert judge("hold", at(10), [], far, ran=True).verdict == "disagrees"
+    assert COUNT_AFTER_MARGIN_S == 5.0
+
+
+def test_scrub_words_during_a_hold_disagree():
+    said = judge("hold", at(10), say("we are standing down", 10), [], ran=True)
+
+    assert said.verdict == "disagrees"
+    assert said.note == "heard scrub words at the frame of the call, not hold words"
+
+
+def test_liftoff_words_four_seconds_either_side_of_the_frame_agree():
+    for offset in (6, 14):
+        said = judge("liftoff", at(10), say("and liftoff", offset), [], ran=True)
+        assert said.verdict == "agrees", offset
 
 
 # --- The log ------------------------------------------------------------------------------------

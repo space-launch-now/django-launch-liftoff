@@ -33,6 +33,7 @@ from launch_liftoff.attempts import (
     latest_rows,
     live_check_only,
     may_start_attempt,
+    next_attempt,
     take_lease,
 )
 from launch_liftoff.context import StepContext
@@ -55,6 +56,7 @@ from launch_liftoff.notify import (
     REPLAY_KEY,
     SPEECH_KEY,
     finish_and_notify,
+    is_replay,
     notify_event,
 )
 from launch_liftoff.store import (
@@ -203,7 +205,13 @@ class WatchRow:
     # -- begin ------------------------------------------------------------------------------
 
     def begin(self, now: datetime) -> Refused | None:
-        """Take or make the row and the lease. None when the watch may run; else why not."""
+        """Take or make the row and the lease. None when the watch may run; else why not.
+
+        A live watch reads only live rows (``latest_rows`` leaves out the rows of a replay). A
+        replay (``replay=True``) always gets a new attempt row of its own for its key and is never
+        refused by an older row, live or replay; it touches no other row (``_begin_replay``)."""
+        if self._replay:
+            return self._begin_replay(now)
         spec, deps = self._spec, self._deps
         latest = latest_rows([spec.key]).get(spec.key)
         if latest is not None and latest.state == LiftoffDetection.State.DONE:
@@ -220,18 +228,14 @@ class WatchRow:
         if conf.notify_mode() == "off":
             return self._ended(live_check_only(spec, deps, now, self._sleep))
 
-        attempt = latest.attempt if latest is not None else 1
         created = False
         if latest is not None and latest.state == LiftoffDetection.State.WATCHING:
             row = latest
         else:
-            if latest is not None:
-                if not may_start_attempt(spec, latest, MODES):
-                    return Refused(latest.outcome, "already done")
-                attempt = latest.attempt + 1
+            if latest is not None and not may_start_attempt(spec, latest, MODES):
+                return Refused(latest.outcome, "already done")
             try:
-                with transaction.atomic():
-                    row = new_row(spec, attempt, now)
+                row = self._new_live_row(now)
                 created = True
             except IntegrityError:
                 found = LiftoffDetection.objects.filter(
@@ -239,7 +243,12 @@ class WatchRow:
                 ).first()
                 if found is None:
                     raise
-                row = found
+                if is_replay(found):  # a replay that never ended must not hold the key
+                    finish_row(found.pk, now, "host_closed", deps)
+                    row = self._new_live_row(now)
+                    created = True
+                else:
+                    row = found
         if (
             not created
             and row.lease_until is not None
@@ -251,9 +260,39 @@ class WatchRow:
             return Refused(None, LEASED)
         held_keys(deps).add(spec.key)
 
+        return self._start(row, now)
+
+    def _new_live_row(self, now: datetime) -> LiftoffDetection:
+        with transaction.atomic():
+            return new_row(self._spec, next_attempt(self._spec.key), now)
+
+    def _begin_replay(self, now: datetime) -> Refused | None:
+        """The row of a replay: new, marked at birth, with the next free attempt number of the key.
+
+        It never adopts, ends or reads another row. A watch that is running for the key (the
+        unique key allows one ``watching`` row for each launch) refuses the replay, whoever it
+        belongs to. ``finish_and_notify`` is not called for an older row: the replay sends only
+        its own notices."""
+        spec, deps = self._spec, self._deps
+        if self.switched_off(spec):
+            return Refused("disabled", "switched off")
+        if not spec.open:
+            return Refused("host_closed", "the host closed the launch")
+        if conf.notify_mode() == "off":
+            return self._ended(live_check_only(spec, deps, now, self._sleep))
+        try:
+            with transaction.atomic():
+                row = new_row(spec, next_attempt(spec.key), now)
+                self._mark_replay(row)
+        except IntegrityError:
+            return Refused(None, "a watch of this launch key is running")
+        held_keys(deps).add(spec.key)
+        return self._start(row, now)
+
+    def _start(self, row: LiftoffDetection, now: datetime) -> None:
+        """Keep the row and build the step context."""
+        spec, deps = self._spec, self._deps
         self._row = row
-        if self._replay:
-            self._mark_replay(row)
         svc = ((row.progress or {}).get("extra") or {}).get("svc") or {}
         svc["name"] = spec.name
         svc.setdefault("net0", iso(spec.net))

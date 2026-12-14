@@ -12,8 +12,9 @@ witness) and the ``read`` and ``countdown`` pulses of the witness. There is no s
 * ``agrees``: the audio gave the same event near the call (liftoff words for a liftoff, hold
   words or a hold read for a hold, scrub words or a called-off read for a scrub), and nothing
   newer says another event.
-* ``disagrees``: it gave another event near the call (hold or scrub words near a liftoff; liftoff
-  words, or a count running on after the call, during a hold; liftoff, resume or counting words
+* ``disagrees``: it gave another event near the call (hold or scrub words near a liftoff, unless
+  a later resume or count cancels them; liftoff or scrub words, or a count that runs on
+  ``COUNT_AFTER_MARGIN_S`` past the call, during a hold; liftoff or resume words or the same count
   for a scrub). For a notice with no call, any hold, scrub or liftoff words in the last 90 s.
 * ``silent``: the speech witness listened and heard nothing that bears on the call.
 * ``not_run``: it never finished a listen (no audio path, no transcriber, a recording with no
@@ -37,6 +38,7 @@ from datetime import datetime, timedelta
 from launch_liftoff.engine.pulses import Event
 from launch_liftoff.engine.speech_read import HeardWord, group_words
 from launch_liftoff.engine.trees import countdown, hold, signals
+from launch_liftoff.engine.witnesses.speech import AUDIO_ERROR_KIND, COUNTDOWN_KIND
 from launch_liftoff.phrases import speech_triggers
 from launch_liftoff.timeutil import to_utc
 
@@ -67,15 +69,17 @@ WINDOW_BEFORE_S = 15.0
 WINDOW_AFTER_S = 10.0
 _KEEP_S = 150.0  # the log keeps this much speech behind the newest word
 _SILENT_LOOKBACK_S = 60.0
-COUNT = "count"  # a countdown pulse of the speech witness (a spoken count)
+COUNT = "count"  # the kind of a ``countdown`` pulse of the speech witness (a spoken count)
 
-# What each call expects to hear, and what contradicts it.
+# A spoken count after a hold or a scrub call disagrees only when it reaches this far past the
+# frame of the call. Audio time and frame time are two time lines that are not aligned: until
+# Tasks#1949 lands, an audio time can sit up to about 4 s later than the frame time of the same
+# moment (3.7 s measured on 2026-12-14), so the count that stopped the clock can be heard to run on
+# for that long.
+COUNT_AFTER_MARGIN_S = 5.0
+
+# What each call expects to hear.
 _EXPECTED = {countdown.CALL_LIFTOFF: "liftoff", signals.CALL_HOLD: "hold", hold.CALL_SCRUB: "scrub"}
-_CONTRARY = {
-    countdown.CALL_LIFTOFF: frozenset({"hold", "scrub"}),
-    signals.CALL_HOLD: frozenset({"liftoff", COUNT}),
-    hold.CALL_SCRUB: frozenset({"liftoff", "resume", COUNT}),
-}
 _NO_CALL_EVENTS = frozenset({"liftoff", "hold", "scrub"})
 # The ``read`` flags of the speech witness, as the kinds of ``speech_triggers``.
 _READ_KINDS = (
@@ -144,14 +148,11 @@ def _heard_lines(lines: Sequence[tuple[datetime, str]]) -> tuple[str, ...]:
 
 
 def _hits(
-    lines: Sequence[tuple[datetime, str]],
-    events: Sequence[Event],
-    at: datetime,
-    *,
-    count_after: bool,
+    lines: Sequence[tuple[datetime, str]], events: Sequence[Event], at: datetime
 ) -> list[tuple[datetime, str]]:
-    """The kinds of speech near ``at`` as ``(time, kind)``: the phrases of each line and the
-    ``read`` pulses of the speech witness; with ``count_after`` a spoken count after ``at``."""
+    """The kinds of speech in the window around ``at`` as ``(time, kind)``, oldest first: the
+    phrases of each line, the ``read`` pulses of the speech witness and its ``countdown``
+    pulses (kind ``COUNT``)."""
     lo, hi = at - timedelta(seconds=WINDOW_BEFORE_S), at + timedelta(seconds=WINDOW_AFTER_S)
     found = [
         (start, kind)
@@ -165,9 +166,32 @@ def _hits(
             continue
         if pulse.kind == signals.SPEECH_READ_KIND:
             found += [(pulse.frame_at, kind) for key, kind in _READ_KINDS if pulse.value.get(key)]
-        elif pulse.kind == "countdown" and count_after and pulse.frame_at > at:
+        elif pulse.kind == COUNTDOWN_KIND:
             found.append((pulse.frame_at, COUNT))
     return sorted(found)
+
+
+def _contrary_hits(
+    call_kind: str, hits: Sequence[tuple[datetime, str]], at: datetime
+) -> list[tuple[datetime, str]]:
+    """The hits that say another event than the call.
+
+    * liftoff: hold or scrub words, unless a later resume or a later spoken count cancels them
+      (the count went on after the hold);
+    * hold: liftoff or scrub words, or a spoken count that goes on to ``COUNT_AFTER_MARGIN_S``
+      after the frame of the call;
+    * scrub: liftoff or resume words, or the same late count.
+    """
+    if call_kind == countdown.CALL_LIFTOFF:
+        return [
+            (t, k)
+            for t, k in hits
+            if k in ("hold", "scrub")
+            and not any(later > t and other in ("resume", COUNT) for later, other in hits)
+        ]
+    late = at + timedelta(seconds=COUNT_AFTER_MARGIN_S)
+    kinds = {signals.CALL_HOLD: ("liftoff", "scrub"), hold.CALL_SCRUB: ("liftoff", "resume")}
+    return [(t, k) for t, k in hits if k in kinds.get(call_kind, ()) or (k == COUNT and t >= late)]
 
 
 def _offset(when: datetime, at: datetime) -> str:
@@ -193,12 +217,17 @@ def judge(
 
     ``ran`` is True when the speech witness finished a listen. A speech pulse in ``events`` also
     shows that it ran."""
-    heard_pulses = [e for e in events if e.pulse.witness == signals.SPEECH_WITNESS]
+    speech = [e for e in events if e.pulse.witness == signals.SPEECH_WITNESS]
+    # An ``audio_error`` pulse says a listen failed: it is no proof that the witness listened.
+    heard_pulses = [e for e in speech if e.pulse.kind != AUDIO_ERROR_KIND]
     if not (ran or words or heard_pulses):
+        failed = len(speech) > len(heard_pulses)
         return Commentary(
             (),
             NOT_RUN,
-            "the speech witness did not listen (no audio, no transcriber, or a recording "
+            "the speech witness's listen failed (an audio error)"
+            if failed
+            else "the speech witness did not listen (no audio, no transcriber, or a recording "
             "with no sound)",
         )
     anchor = at or max((w.end for w in words), default=None)
@@ -211,11 +240,10 @@ def judge(
     heard = _heard_lines(lines)
     if call_kind is None:
         return _judge_no_call(heard, lines, anchor)
-    hits = _hits(lines, heard_pulses, anchor, count_after=call_kind == signals.CALL_HOLD)
+    hits = _hits(lines, heard_pulses, anchor)
     expected = _EXPECTED.get(call_kind)
-    contrary = _CONTRARY.get(call_kind, frozenset())
     same = [(t, k) for t, k in hits if k == expected]
-    other = [(t, k) for t, k in hits if k in contrary]
+    other = _contrary_hits(call_kind, hits, anchor)
     if same and (not other or same[-1][0] >= other[-1][0]):
         when, kind = min(same, key=lambda h: abs((h[0] - anchor).total_seconds()))
         return Commentary(heard, AGREES, f"heard {_words_of(kind)} {_offset(when, anchor)}")

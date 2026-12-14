@@ -19,7 +19,7 @@ from launch_liftoff.engine.evidence import (
     STRIP_FRAMES,
     TILE_WIDTH,
     Tile,
-    build_strip,
+    build_film_strip,
     gather,
     reason_lines,
     strip_frames,
@@ -218,7 +218,7 @@ def test_a_notice_with_no_call_has_no_call_mark():
 
 
 def test_a_strip_of_eight_is_two_rows_of_four_with_a_caption_bar_under_each_frame():
-    sheet = build_strip(tiles(frames(*range(8)), [], call=True))
+    sheet = build_film_strip(tiles(frames(*range(8)), [], call=True))
 
     width, height = size_of(sheet)
     tile_h = round(TILE_WIDTH * 180 / 320)
@@ -226,16 +226,16 @@ def test_a_strip_of_eight_is_two_rows_of_four_with_a_caption_bar_under_each_fram
 
 
 def test_up_to_four_frames_stay_in_one_row_and_one_frame_is_larger():
-    four = size_of(build_strip(tiles(frames(0, 1, 2, 3), [], call=False)))
+    four = size_of(build_film_strip(tiles(frames(0, 1, 2, 3), [], call=False)))
     assert four[0] == 4 * TILE_WIDTH and four[1] == round(TILE_WIDTH * 180 / 320) + 34
-    assert size_of(build_strip(tiles(frames(0), [], call=False)))[0] == 720
-    assert size_of(build_strip(tiles(frames(*range(6)), [], call=False)))[0] == 3 * TILE_WIDTH
+    assert size_of(build_film_strip(tiles(frames(0), [], call=False)))[0] == 720
+    assert size_of(build_film_strip(tiles(frames(*range(6)), [], call=False)))[0] == 3 * TILE_WIDTH
 
 
 def test_a_yes_frame_has_a_bright_border_and_every_frame_has_a_drawn_caption():
     made = tiles(frames(0, 1), [look(1, 1, yes=True)], call=True)
 
-    with Image.open(io.BytesIO(build_strip(made))) as image:
+    with Image.open(io.BytesIO(build_film_strip(made))) as image:
         rgb = image.convert("RGB")
         tile_h = round(TILE_WIDTH * 180 / 320)
 
@@ -260,19 +260,19 @@ def test_a_strip_is_kept_under_the_byte_limit_by_lowering_quality_then_size(monk
     noisy.save(out, format="JPEG", quality=95)
     big = [Frame(jpeg=out.getvalue(), taken_at=at(n)) for n in range(8)]
 
-    sheet = build_strip(tiles(big, [], call=True))
+    sheet = build_film_strip(tiles(big, [], call=True))
     assert sheet is not None and len(sheet) <= SHEET_MAX_BYTES
 
     monkeypatch.setattr(evidence, "SHEET_MAX_BYTES", 60_000)
-    small = build_strip(tiles(big, [], call=True))
+    small = build_film_strip(tiles(big, [], call=True))
     assert small is not None and len(small) <= 60_000
     assert size_of(small)[0] < size_of(sheet)[0]  # the tiles shrank
 
 
 def test_no_tile_or_an_unreadable_frame_gives_no_strip_and_one_warning(caplog):
-    assert build_strip([]) is None
+    assert build_film_strip([]) is None
     with caplog.at_level("WARNING"):
-        assert build_strip([Tile(Frame(jpeg=b"not an image", taken_at=at(0)), "x")]) is None
+        assert build_film_strip([Tile(Frame(jpeg=b"not an image", taken_at=at(0)), "x")]) is None
     assert "UnidentifiedImageError" in caplog.text
 
 

@@ -46,12 +46,13 @@ __all__ = [
     "FRAME_TOLERANCE_S",
     "REASONS_MAX",
     "REASON_CHARS",
+    "HOLD_SHEET_MAX_BYTES",
     "SHEET_MAX_BYTES",
     "STRIP_FRAMES",
     "TILE_WIDTH",
     "Evidence",
     "Tile",
-    "build_strip",
+    "build_film_strip",
     "gather",
     "reason_lines",
     "strip_frames",
@@ -67,7 +68,10 @@ STRIP_STEP_S = 1.0  # the frames of the strip are this far apart
 STRIP_SLACK_S = 0.15  # a live frame is stamped when it leaves the pipe: gaps are 0.97 s, 1.03 s
 TILE_WIDTH = 480  # pixels of one frame, before the size bound
 SINGLE_TILE_WIDTH = 720  # a strip of one frame
-SHEET_MAX_BYTES = 900_000
+SHEET_MAX_BYTES = 900_000  # a strip kept in ``evidence_sheet`` (a liftoff, a scrub, a no-result)
+# A strip kept inside ``progress`` (a hold): the row is saved whole every 15 s, so the strip is
+# small, about 270 kB as base64.
+HOLD_SHEET_MAX_BYTES = 200_000
 FRAME_TOLERANCE_S = 3.0  # the newest strip frame may be this far before the call
 LOOK_MATCH_S = 0.5  # a look reads the frame within this of its pulse's frame time
 NO_RESULT_LOOKS = 3  # the last looks a no-result notice shows
@@ -305,7 +309,7 @@ def tiles(picked: Sequence[Frame], events: Sequence[Event], *, call: bool) -> li
     return made
 
 
-def build_strip(strip: Sequence[Tile]) -> bytes | None:
+def build_film_strip(strip: Sequence[Tile], max_bytes: int | None = None) -> bytes | None:
     """One JPEG film strip: the tiles in time order, left to right and top to bottom (one row
     for up to four, else two rows), each frame 480 pixels wide with its caption under it. A frame
     that a look read as yes has a bright border. At most ``STRIP_FRAMES`` tiles and
@@ -314,13 +318,13 @@ def build_strip(strip: Sequence[Tile]) -> bytes | None:
     if not strip:
         return None
     try:
-        return _strip(list(strip)[-STRIP_FRAMES:])
+        return _strip(list(strip)[-STRIP_FRAMES:], max_bytes or SHEET_MAX_BYTES)
     except Exception as exc:  # a picture must never stop a notice
         logger.warning("the evidence strip was not made: %s", type(exc).__name__)
         return None
 
 
-def _strip(strip: list[Tile]) -> bytes:
+def _strip(strip: list[Tile], max_bytes: int) -> bytes:
     from PIL import Image, ImageDraw, ImageFont  # lazy: the host's API process never loads Pillow
 
     sources = []
@@ -353,7 +357,7 @@ def _strip(strip: list[Tile]) -> bytes:
         for quality in _QUALITIES:
             out = io.BytesIO()
             picture.save(out, format="JPEG", quality=quality)
-            if out.tell() <= SHEET_MAX_BYTES:
+            if out.tell() <= max_bytes:
                 return out.getvalue()
         scale *= _SHRINK
 
@@ -368,6 +372,7 @@ def gather(
     from_record: bool = False,
     words: Sequence[HeardWord] = (),
     speech_ran: bool = False,
+    max_bytes: int | None = None,
 ) -> Evidence:
     """The evidence of one call, or of a no-result end (``call_kind`` and ``at`` None).
 
@@ -376,7 +381,7 @@ def gather(
     listened at all. A call with no frame in the feed gets no strip."""
     reasons = reason_lines(call_kind, at, names, events, from_record=from_record)
     picked = strip_frames(call_kind, at, frames)
-    sheet = build_strip(tiles(picked, events, call=call_kind is not None))
+    sheet = build_film_strip(tiles(picked, events, call=call_kind is not None), max_bytes)
     said = commentary.judge(call_kind, at, words, events, ran=speech_ran)
     return Evidence(
         sheet=sheet,

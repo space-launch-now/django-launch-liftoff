@@ -14,6 +14,7 @@ import pytest
 from PIL import Image
 
 from launch_liftoff.engine import runner
+from launch_liftoff.engine.evidence import HOLD_SHEET_MAX_BYTES
 from launch_liftoff.engine.feeds import FrameFeed
 from launch_liftoff.engine.runner import Witnesses, run_modes_watch
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent
@@ -207,7 +208,7 @@ def test_a_scrub_notice_has_the_called_off_words_and_the_card(live):
     assert bytes(launch.row().evidence_sheet) == scrub.sheet
 
 
-def test_only_the_newest_holds_keep_their_picture_on_the_row(live):
+def test_only_the_newest_hold_keeps_its_picture_on_the_row(live):
     script = {"clock": [stopped(-50), (-45, "moving", {}), stopped(-40), (-35, "moving", {})]}
     script["clock"] += [stopped(-30), (-25, "moving", {}), stopped(-20), (-15, "moving", {})]
     launch = FedLaunch(-60, script, stop_after=60)
@@ -216,8 +217,33 @@ def test_only_the_newest_holds_keep_their_picture_on_the_row(live):
 
     assert [n.kind for n in launch.sent] == ["hold"] * 4
     extra = launch.row().progress["extra"]
-    assert len(extra["hold_sheets"]) == 3
+    assert len(extra["hold_sheets"]) == 1  # only the newest hold keeps its picture
     assert len(extra["hold_reasons"]) == 4  # the lines of an old hold stay: they are small
+
+
+@pytest.fixture
+def byte_limits(monkeypatch):
+    limits = []
+    real = runner.gather
+
+    def spy(*args, **kwargs):
+        limits.append(kwargs.get("max_bytes"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "gather", spy)
+    return limits
+
+
+def test_a_hold_strip_is_built_under_the_small_bound(live, byte_limits):
+    FedLaunch(-60, {"clock": [stopped(-40)]}, stop_after=25).run()
+
+    assert byte_limits == [HOLD_SHEET_MAX_BYTES] and HOLD_SHEET_MAX_BYTES == 200_000
+
+
+def test_a_liftoff_strip_is_built_under_the_default_bound(live, byte_limits):
+    liftoff_launch().run()
+
+    assert byte_limits == [None]  # ``evidence.SHEET_MAX_BYTES``, 900 000 bytes
 
 
 # --- A notice with no call ----------------------------------------------------------------------
@@ -288,7 +314,12 @@ def test_no_log_line_holds_the_stream_address_or_the_launch_name(live, caplog):
 
 
 def test_an_end_reason_with_an_address_is_logged_without_it():
-    assert runner._log_text("failed at https://example.invalid/live?x=1 now") == (
-        "failed at <address> now"
-    )
+    assert runner._log_text("https://example.invalid/live?x=1 now") == "<address>"
     assert len(runner._log_text("x" * 500)) == runner._LOG_DETAIL_CHARS
+
+
+def test_a_bare_video_id_in_an_end_reason_is_not_logged():
+    secret = "dQw4w9WgXcQ"  # made up: the shape of a bare stream id
+    assert secret not in runner._log_text(f"net_moved {secret} refused")
+    assert runner._log_text("status_exit:scrubbed extra words") == "status_exit:scrubbed"
+    assert runner._log_text("") == ""

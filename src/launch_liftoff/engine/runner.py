@@ -72,7 +72,12 @@ from launch_liftoff.engine.actions import Call, EndWatch, EnterMode
 from launch_liftoff.engine.commentary import HeardLog
 from launch_liftoff.engine.decider import Decider, TreeError
 from launch_liftoff.engine.eventlog import EngineParts, EventLogError, EventWriter, read_events
-from launch_liftoff.engine.evidence import EVIDENCE_WITNESSES, Evidence, gather
+from launch_liftoff.engine.evidence import (
+    EVIDENCE_WITNESSES,
+    HOLD_SHEET_MAX_BYTES,
+    Evidence,
+    gather,
+)
 from launch_liftoff.engine.feeds import FrameFeedLike
 from launch_liftoff.engine.intake import Intake
 from launch_liftoff.engine.modes import DEFAULT_ROWS, HOLD, ModeError
@@ -164,7 +169,7 @@ _WIRE_KEEP = (
 # Frames a second of the feed the light and motion wires read: the rate they were tuned at. The
 # look keeps its own feed at the look rate (Tasks#1951).
 WIRE_FEED_FPS = FPS
-EVIDENCE_KEEP = 600  # pulses kept for the notice of a call: about ten minutes of looks
+PULSE_MEMORY_MAX = 600  # pulses kept for the notice of a call: about ten minutes of looks
 ALL_FRAMES = 100_000  # ``feed.latest(ALL_FRAMES, 0.0)``: every frame the feed holds
 _URL = re.compile(r"\b\w+://\S+")
 _LOG_DETAIL_CHARS = 120
@@ -502,8 +507,13 @@ class _Counter:
 
 
 def _log_text(text: str) -> str:
-    """A reason for a log line: no address (a webcast address is never logged), clipped."""
-    return _URL.sub("<address>", text)[:_LOG_DETAIL_CHARS]
+    """The reason code of an end for a log line: its first word only, no address, clipped.
+
+    A reason is a fixed code (``net_moved``, ``status_exit:<status>``). Any text after the first
+    space is dropped, so a stream failure text with an address or a bare video id never reaches
+    the log."""
+    words = text.split()
+    return _URL.sub("<address>", words[0] if words else "")[:_LOG_DETAIL_CHARS]
 
 
 class _CountedVision:
@@ -596,7 +606,7 @@ class _Watch:
         self._ticker = Ticker()
         self._wires = _WireLog()
         self._calls: list[dict[str, Any]] = []
-        self._memory: deque[Event] = deque(maxlen=EVIDENCE_KEEP)  # for the reasons of a call
+        self._memory: deque[Event] = deque(maxlen=PULSE_MEMORY_MAX)  # for the reasons of a call
         self._heard = HeardLog()  # what the speech witness heard, for the commentary of a call
         self._frames_seen = _Counter()
         self._unsubscribe_frames: Callable[[], None] | None = None
@@ -723,12 +733,12 @@ class _Watch:
         now = self._clock()
         self._stop_witnesses()  # the witnesses stop before the notice goes out; the writers after
         logger.info(
-            "watch end: launch %s attempt %d outcome %s (%s); %d loop steps, %d frames, "
+            "watch end: launch %s attempt %d outcome %s%s; %d loop steps, %d frames, "
             "%d calls, %d model calls",
             self._row.key,
             self._row.attempt,
             ending.outcome,
-            _log_text(ending.detail),
+            f" (call signals {','.join(ending.call.signals)})" if ending.call else "",
             steps,
             self._frames_seen.count,
             len(self._calls),
@@ -905,7 +915,6 @@ class _Watch:
         changed = False
         failure: _Ending | None = None  # a limit or a tree failure; a liftoff call beats it
         called: list[_Decided] = []  # every call of this batch; the wires are read once drained
-        holds: list[Call] = []  # the hold calls of this batch; their notices go out once drained
         for event in self._intake.drain():
             if self._writer is not None:
                 self._writer.put(event)
@@ -933,7 +942,10 @@ class _Watch:
                     if action.kind in _FINAL_CALLS and final is None:
                         final = action
                     elif action.kind == CALL_HOLD:
-                        holds.append(action)
+                        # In the loop, as before Tasks#1957: the notice goes out at once. The
+                        # memory holds every pulse the tree has read, so the evidence has the
+                        # signals the call names.
+                        self._row.open_hold(action, self._evidence(action))
                 elif isinstance(action, EndWatch):
                     end = end or action
                     changed = True
@@ -952,8 +964,6 @@ class _Watch:
                     if action.mode != HOLD:
                         self._row.close_holds(self._clock())
                     changed = True
-        for hold_call in holds:  # after the batch: the evidence has every pulse of the second
-            self._row.open_hold(hold_call, self._evidence(hold_call))
         for decided in called:
             self._note_call(decided)
         if changed:
@@ -999,8 +1009,12 @@ class _Watch:
             events = tuple(self._memory)
             frames = self._feed_frames()
             words, ran = self._heard.snapshot()
+            # A hold's strip goes into ``progress``, which is saved whole every 15 s: a small one.
+            limit = HOLD_SHEET_MAX_BYTES if call is not None and call.kind == CALL_HOLD else None
             if call is None:
-                found = gather(None, None, (), events, frames, words=words, speech_ran=ran)
+                found = gather(
+                    None, None, (), events, frames, words=words, speech_ran=ran, max_bytes=limit
+                )
             else:
                 found = gather(
                     call.kind,
@@ -1011,6 +1025,7 @@ class _Watch:
                     from_record=call.from_record,
                     words=words,
                     speech_ran=ran,
+                    max_bytes=limit,
                 )
             logger.info(
                 "speech %s at the %s: %s",

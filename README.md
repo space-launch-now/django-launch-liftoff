@@ -331,8 +331,9 @@ works unchanged:
   wide with a caption under it: its time (UTC, `HH:MM:SS`) and, when a look read that frame, the
   answer and its confidence (`no 0.90`, `yes 0.95`). A frame that a look read as yes has a bright
   border, and the last caption ends in `CALL`. Up to four frames stay in one row; more go in two
-  rows (eight frames: 1920 by about 600 pixels). The strip is at most 900 000 bytes: the JPEG
-  quality falls from 80 to 40 first, then the frames shrink. A liftoff, a hold and a scrub get a
+  rows (eight frames: 1920 by about 600 pixels). The strip is at most 900 000 bytes (a hold's
+  strip, kept inside the row, at most 200 000): the JPEG quality falls from 80 to 40 first, then
+  the frames shrink. A liftoff, a hold and a scrub get a
   strip when the look feed holds a frame near the call (a hold or a scrub that came from speech or
   the record alone still shows the frames, which may show nothing); a no-result shows the newest
   frames. With no frame at hand, `None`. The strip reads the look feed's own buffer (the newest 60
@@ -363,10 +364,32 @@ The row keeps them in the columns and JSON it already had, so `retry_notificatio
 `retry_event_notification` send the same notice: the picture of a liftoff or a scrub in
 `evidence_sheet`, its lines in `progress.extra["reasons"]`, its commentary in `["heard"]` and
 `["speech"]` (`[verdict, note]`), and the same for each hold in `progress.extra["hold_reasons"]`,
-`["hold_sheets"]` (base64; the pictures of the newest three holds stay), `["hold_heard"]` and
-`["hold_speech"]`. The commentary adds about 1 KB to a row. The picture is made by `engine/evidence.py`, which imports Pillow inside the
-function that draws it: the host's API process, which imports `types` and `notify`, never loads
+`["hold_sheets"]` (base64; only the newest hold keeps its picture: an older hold keeps its reasons
+and its commentary, not its picture), `["hold_heard"]` and
+`["hold_speech"]`. The commentary adds about 1 KB to a row. The picture is made by `engine/evidence.py`, which
+imports Pillow inside the function that draws it: the host's API process, which imports `types` and `notify`, never loads
 Pillow.
+
+### Replay in a database that also runs live watches
+
+`liftoff_replay --keep` keeps the detection row of the replay. The row is marked: its
+`progress.extra["replay"]` is `True` (the admin list has a read-only `replay` column), and so is
+`Notification.replay` in each notice the replay sends. The live paths ignore a marked row:
+`due_watches` does not count a replay's liftoff as the end of the launch, `attempts.latest_rows`
+(the retry and the refusal checks) never returns it, and `WatchRow.begin` does not adopt it. A
+live watch of the same launch key starts, finishes and notifies as if the replay had not run.
+
+A replay never touches a live row. It always makes a new row of its own, with the next free attempt
+number for the key (the highest attempt of any row, replay or live, plus one), so an older row,
+live or replay, never refuses it and two kept replays of one key both run. The only refusal is a
+watch that is running for the key (the database allows one `watching` row for a key); a replay
+leaves that row alone. In the other direction, a live watch that finds a replay row still
+`watching` (a replay that died) closes it as `host_closed` and starts its own row. Attempt numbers
+of live rows can therefore have gaps. Nothing in the app assumes they do not.
+
+A replay still writes the `LiftoffCall` rows of its calls, on its own detection row; it writes no
+truth. A host notifier that sends to real people must look at `Notification.replay` and decide
+(`liftoff_replay --notifier` is how a replay sends at all).
 
 ### The log of a watch
 
