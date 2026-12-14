@@ -9,7 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from launch_liftoff.engine.feeds import FrameFeed, FrameFeedLike, pick_spaced
+from launch_liftoff.engine.feeds import (
+    ENDED,
+    OK,
+    FeedHealth,
+    FrameFeed,
+    FrameFeedLike,
+    pick_spaced,
+)
 from launch_liftoff.errors import StreamError
 from launch_liftoff.sources.file import FileFrameSource
 from launch_liftoff.sources.ytdlp import YtDlpFrameSource
@@ -76,7 +83,7 @@ def ytdlp_stream(procs, clock=None):
         stderr="",
         stdout=json.dumps({"live_status": "is_live", "url": "https://media.invalid/s.m3u8"}),
     )
-    source = YtDlpFrameSource("youtube", runner=runner, popen=popen, clock=clock)
+    source = YtDlpFrameSource("youtube", runner=runner, popen=popen, clock=clock, supervise=False)
     return source.open(StreamRef("youtube", "https://example.invalid/watch")), started
 
 
@@ -209,15 +216,28 @@ def test_close_ends_the_process_the_thread_and_the_feed():
     assert calls == [] and feed.latest(1, 1.0) == []
 
 
-def test_the_feed_ends_when_the_pipe_closes():
-    proc = FakeProc(b"")
-    stream, _ = ytdlp_stream([proc])
+def test_a_pipe_that_closes_is_noticed_but_the_feed_ends_only_when_the_reader_gives_up():
+    procs = [FakeProc(b"") for _ in range(4)]
+    first = procs[0]
+    stream, _ = ytdlp_stream(procs)
     feed = stream.open_feed(1.0)
-    assert not feed.ended
-    proc.stdout.gate.set()
+    reader = stream._readers["feed-1"]
+    assert not feed.ended and feed.health().state == "ok"
+    first.stdout.gate.set()  # the pipe closes (the process poll still says "running")
     stream._threads[0].join(WAIT_S)
-    assert feed.ended
+    reader.check()
+    assert not feed.ended  # an ended ffmpeg is opened again, the feed goes on
+    assert feed.health().state == "stalled" and first.terminated
     stream.close()
+    assert feed.ended and feed.health().reason == "closed"
+
+
+def test_finish_keeps_its_first_reason_and_a_later_health_does_not_undo_it():
+    feed = FrameFeed(lambda: NET)
+    feed.finish("ffmpeg exit 1")
+    feed.finish()
+    feed.set_health(FeedHealth(OK))
+    assert feed.ended and feed.health() == FeedHealth(ENDED, NET, "ffmpeg exit 1")
 
 
 def test_both_feeds_fit_the_protocol():

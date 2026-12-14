@@ -7,6 +7,7 @@ a run is the same each time. The decision trees are the real ones, unless a test
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from dataclasses import replace
@@ -20,6 +21,7 @@ from launch_liftoff.engine import hook, runner
 from launch_liftoff.engine.actions import Call
 from launch_liftoff.engine.decider import Decider
 from launch_liftoff.engine.eventlog import EngineParts, read_events, replay_calls
+from launch_liftoff.engine.feeds import STALLED, FeedHealth, FrameFeed
 from launch_liftoff.engine.modes import DEFAULT_ROWS, ModeError
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.persist import EventStore, stored_events
@@ -336,6 +338,43 @@ def test_a_frame_feed_that_ends_during_the_watch_gives_stream_ended(live):
     assert result.outcome == "stream_ended"
     assert harness.row().outcome == "stream_ended"
     assert [n.kind for n in harness.sent] == ["no_result"]
+
+
+def test_a_look_feed_that_the_reader_gave_up_ends_the_watch_and_names_the_cause(live):
+    feed = FrameFeed()
+    cause = "ffmpeg exit 1: IO error: End of file; gave up after 3 tries to open it again"
+
+    def end_feed(h):
+        if h.sleeps == 5:
+            feed.finish(cause)
+
+    harness = Harness(-60, on_sleep=end_feed)
+    build = harness.witnesses
+    harness.witnesses = lambda ctx: Witnesses(build(ctx).factories, feed)
+
+    result = harness.run()
+
+    assert result.outcome == "stream_ended"
+    row = harness.row()
+    assert row.outcome == "stream_ended"
+    assert f"the look feed ended: {cause}" in json.dumps(row.progress)  # the notice can say why
+    assert [n.kind for n in harness.sent] == ["no_result"]
+
+
+def test_a_stalled_look_feed_does_not_end_the_watch(live):
+    feed = FrameFeed()
+
+    def stall(h):
+        if h.sleeps == 3:
+            feed.set_health(FeedHealth(STALLED, h.now, "ffmpeg is alive but gives no data"))
+
+    harness = Harness(-60, stop_after=30, on_sleep=stall)
+    build = harness.witnesses
+    harness.witnesses = lambda ctx: Witnesses(build(ctx).factories, feed)
+
+    result = harness.run()
+
+    assert result.stopped is True and result.outcome is None
 
 
 def test_a_bound_stream_is_never_searched_again_so_no_probe_stops_the_countdown(live):

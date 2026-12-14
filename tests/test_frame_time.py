@@ -115,6 +115,7 @@ class Live:
             "youtube",
             runner=runner,
             popen=lambda args, **kw: procs.pop(0),
+            supervise=False,
             clock=lambda: NET + timedelta(seconds=self.clock["s"]),
         )
         self.stream = source.open(StreamRef("youtube", "https://example.invalid/watch"))
@@ -776,7 +777,9 @@ def stubborn_stream(count: int, clock: FakeMonotonic):
     runner = lambda args, timeout: SimpleNamespace(  # noqa: E731
         returncode=0, stderr="", stdout=json.dumps({"live_status": "is_live", "url": "u"})
     )
-    source = YtDlpFrameSource("youtube", runner=runner, popen=lambda a, **kw: procs.pop(0))
+    source = YtDlpFrameSource(
+        "youtube", runner=runner, popen=lambda a, **kw: procs.pop(0), supervise=False
+    )
     stream = source.open(StreamRef("youtube", "https://example.invalid/watch"))
     spawned = list(procs)
     for rate in (1.0, 5.0)[:count]:

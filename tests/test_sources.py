@@ -19,11 +19,11 @@ from launch_liftoff.sources.file import (
     load_frames,
     parse_frame_time,
 )
+from launch_liftoff.sources.reader import STDERR_TAIL_BYTES
+from launch_liftoff.sources.reader import read_some as _read_some
 from launch_liftoff.sources.ytdlp import (
-    STDERR_TAIL_BYTES,
     YtDlpFrameSource,
     _JpegCutter,
-    _read_some,
     classify_error,
     live_check_from_info,
     media_url,
@@ -180,7 +180,9 @@ def info(**over):
 
 
 def stream_for(runner, popen=None, kind="youtube", clock=None):
-    source = YtDlpFrameSource(kind, runner=runner, popen=popen, sleep=lambda s: None, clock=clock)
+    source = YtDlpFrameSource(
+        kind, runner=runner, popen=popen, sleep=lambda s: None, clock=clock, supervise=False
+    )
     return source.open(StreamRef(kind, "https://example.invalid/watch"))
 
 
@@ -267,7 +269,7 @@ def test_ytdlp_never_uses_a_cookie_proxy_login_header_or_user_agent_option():
 
 
 def test_a_source_only_opens_its_own_site():
-    source = YtDlpFrameSource("youtube", runner=Runner(info()))
+    source = YtDlpFrameSource("youtube", runner=Runner(info()), supervise=False)
     with pytest.raises(NotLive):
         source.open(StreamRef("x", "https://x.com/i/broadcasts/1"))
 
