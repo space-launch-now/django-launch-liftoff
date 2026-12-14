@@ -299,8 +299,60 @@ The delay is what a live watch would see. The simulated clock does not move whil
 for the model, so the command times each backend call in real (wall) time and adds it to the
 `arrived_at` of that look's pulse in the event file (`frame_at` and the calls do not change).
 `delay_s` is the detection time minus the first climbing frame, plus the wait of the look that
-brought the call, in seconds with one decimal; `detected_at` includes it. The notifier is a stub: nothing is sent or posted, and `--notify live` only prints
-the notice it would send. The rows roll back unless you pass `--keep`.
+brought the call, in seconds with one decimal; `detected_at` includes it. By default the notifier
+is a stub: nothing is sent or posted, and `--notify live` only prints the notice it would send.
+The rows roll back unless you pass `--keep`. A kept row is marked `progress.extra["replay"] = true`
+(`launch_liftoff.notify.is_replay(row)` reads it), so scores and a person can tell it from a live
+watch. Every notice of a replay has `replay=True`.
+
+### Send the notices of a replay to the host's notifier
+
+```
+python manage.py liftoff_replay RECORDING_DIR --net 2026-12-20T14:00:00Z \
+    --backend myhost.vision.make_backend --notifier myhost.notify.make_notifier
+```
+
+`--notifier` takes a dotted path, as `--backend` does, to a class (made with no arguments), to a
+function that takes no argument and returns a notifier (called once; for example
+`myhost.notify.make_notifier`), or to a ready callable that takes one `Notification`. Each notice
+then goes to that notifier with `replay=True`, and `NOTIFY` acts as `live` for the run, whatever
+`--notify` says. What the notifier does (a post to a chat room, for example) is real. Without
+`--notifier` nothing changes. A notifier error is printed (type and text) and does not end the
+replay; with `--keep` the row holds it in `notify_error`. A class or factory result with a
+`close()` is closed at the end.
+
+## What a notice carries
+
+`Notification` has these fields at the end, both optional, so a host written for the older shape
+works unchanged:
+
+- `sheet`: one JPEG of the frames the call rests on, side by side (three in a row), each with its
+  frame time (UTC, `HH:MM:SS`) drawn on it. At most 6 frames and 900 000 bytes: the quality falls,
+  then the tiles shrink, until it fits. A liftoff shows the newest frame of each of the two yes
+  looks that made the call and the frame 4 seconds before the first. A hold or a scrub shows the
+  frame at the call. A no-result shows the newest frame of the feed. With no frame at hand, `None`.
+- `reasons`: one readable line for each signal behind the call, in time order, at most 8 lines of
+  200 characters, for example `07:26:08 look yes 0.95: <the model's reason>`. Speech gives the
+  words heard, an on-screen card its text, the Launch Library record its status (a hold that only
+  the record gave says so). The clock witness never keeps the clock's reading, so a clock line says
+  that the clock stopped. A no-result shows its last three looks.
+- `replay`: `True` when the watch read a recording.
+
+The row keeps them in the columns and JSON it already had, so `retry_notification` and
+`retry_event_notification` send the same notice: the picture of a liftoff or a scrub in
+`evidence_sheet`, its lines in `progress.extra["reasons"]`, and the lines and the picture of each
+hold in `progress.extra["hold_reasons"]` and `["hold_sheets"]` (base64; the pictures of the newest
+three holds stay). The picture is made by `engine/evidence.py`, which imports Pillow inside the
+function that draws it: the host's API process, which imports `types` and `notify`, never loads
+Pillow.
+
+### The log of a watch
+
+The runner logs at INFO: the start of the watch (launch key, attempt, mode), the stream bound
+(stream kind and the witnesses that run), each mode change with its cause (the witness and kind of
+the pulse), each call with its signals, a request to end the watch, and the end (outcome and
+reason, loop steps, frames, calls, model calls). A line holds the launch key and never a webcast
+address or a launch name.
 
 The output has one line for each call (`call: liftoff at <frame time> (+62.0 s in the recording)
 signals=look seq=N`; hold, scrub and `climb_out_of_span` calls too) and then the result lines
