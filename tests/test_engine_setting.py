@@ -76,16 +76,26 @@ def test_the_setting_modes_hands_the_watch_to_the_modes_runner():
     assert len(runner.params) == 1
 
 
-@pytest.mark.parametrize("row", [{}, {"engine": "rules"}])
-def test_rules_or_an_untouched_row_runs_the_old_loop(row):
+def test_the_setting_rules_runs_the_old_loop():
     rig = Rig(timeline())
     runner = ParamsRunner()
     hook.register_engine("modes", runner)
-    set_row(**row)
+    set_row(engine="rules")
 
     watch(rig)
 
     assert runner.params == []
+
+
+def test_an_untouched_row_runs_the_modes_runner():
+    rig = Rig(timeline())
+    runner = ParamsRunner()
+    hook.register_engine("modes", runner)
+    set_row()
+
+    watch(rig)
+
+    assert len(runner.params) == 1
 
 
 def test_an_explicit_argument_beats_the_setting():
@@ -163,10 +173,13 @@ def test_due_watches_takes_the_engine_and_the_start_window_from_the_settings():
     s = spec(rig)
     now = NET - timedelta(seconds=600)
     set_row(enabled=True)
+    assert due_watches([s], now) == []  # the default is modes: 10 minutes out is more than 300 s
+
+    set_row(engine="rules")
     assert due_watches([s], now) == [s]  # rules: the 30-minute lead
 
     set_row(engine="modes")
-    assert due_watches([s], now) == []  # modes: 10 minutes out is more than 300 s
+    assert due_watches([s], now) == []
     set_row(watch_start_before_s=900.0)
     assert due_watches([s], now) == [s]
 

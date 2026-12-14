@@ -529,7 +529,7 @@ class Command(BaseCommand):
         )
         override = _override(options)
         with override_settings(LAUNCH_LIFTOFF=override), transaction.atomic():
-            result = watch_launch(spec_for, deps, clock=clock, sleep=sleep)
+            result = watch_launch(spec_for, deps, clock=clock, sleep=sleep, engine="rules")
             row = LiftoffDetection.objects.filter(launch_key=spec.key).order_by("-attempt").first()
             if not options["keep"]:
                 transaction.set_rollback(True)
