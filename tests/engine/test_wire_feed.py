@@ -281,9 +281,15 @@ def test_a_group_of_frames_gives_the_same_pulses_as_the_same_frames_one_by_one()
         return [(p.frame_at, p.value["on"]) for p in out]
 
     one_by_one, in_groups, in_one = pulses_by(1), pulses_by(20), pulses_by(80)
-    assert len(one_by_one) == 16
     assert in_groups == one_by_one and in_one == one_by_one
-    assert [t for t, _ in in_one] == [at(i) for i in range(16)]  # 1.0 s apart in frame time
+    times = [t for t, _ in in_one]
+    # A pulse each 1.0 s of frame time, and one at once on each frame where the wire fires while
+    # the last pulse said off (frames 7, 31 and 60); a fire inside the hold adds no pulse.
+    for fire in (7, 31, 60):
+        assert at(fire * STEP) in times
+    assert at(8 * STEP) not in times and at(32 * STEP) not in times
+    cadence_gaps = [(b - a).total_seconds() for a, b in zip(times, times[1:], strict=False)]
+    assert all(gap > 0 for gap in cadence_gaps)
     assert any(on for _, on in one_by_one) and not all(on for _, on in one_by_one)
 
 
@@ -293,5 +299,51 @@ def test_run_emits_every_pulse_of_a_group_read_in_one_poll():
         feed.push(Frame(b"", at(i * STEP)))
     out = []
     LightWitness(feed, Scripted({3}), now=lambda: at(0)).run(out.append, Ticks(stop_at=1))
-    assert [p.frame_at for p in out] == [at(i) for i in range(5)]
-    assert [p.value["on"] for p in out] == [False, True, True, True, False]
+    # frame 0, the fire at frame 3 (0.6 s), then 1.0 s apart from it
+    assert [p.frame_at for p in out] == [at(0), at(0.6), at(1.6), at(2.6), at(3.6), at(4.6)]
+    assert [p.value["on"] for p in out] == [False, True, True, True, False, False]
+
+
+def burst_pulses(frame_times, fire_on, every=1.0):
+    feed = FrameFeed()
+    witness = LightWitness(feed, Scripted(fire_on), now=lambda: at(0))
+    for t in frame_times:
+        feed.push(Frame(b"", t))
+    return [(p.frame_at, p.value["on"]) for p in witness.pulses()]
+
+
+def test_a_fire_inside_a_group_with_close_stamps_is_reported_at_its_frame():
+    """Today's live shape: 25 frames stamped 6.6 ms apart, a group each 5 s."""
+    times = [at(5.0 * g + 0.0066 * i) for g in range(2) for i in range(25)]
+    got = burst_pulses(times, fire_on={10})
+    assert (times[10], True) in got  # the fire is reported at its own frame
+    first_next = next(p for p in got if p[0] >= at(5.0))
+    assert first_next == (times[25], False)  # 5 s later the hold (3 s) is over
+    assert [on for _, on in got] == [False, True, False]
+
+
+def test_a_fire_at_five_frames_a_second_gives_an_on_pulse_then_one_a_second_to_the_hold_end():
+    times = [at(i * STEP) for i in range(40)]  # 8 s
+    got = burst_pulses(times, fire_on={12})  # fires at 2.4 s, in the middle of a second
+    assert got == [
+        (at(0.0), False),
+        (at(1.0), False),
+        (at(2.0), False),
+        (at(2.4), True),  # at the firing frame
+        (at(3.4), True),  # 1.0 s later
+        (at(4.4), True),  # 2.0 s later
+        (at(5.4), False),  # 3.0 s: the hold is over
+        (at(6.4), False),
+        (at(7.4), False),
+    ]
+    assert sum(on for _, on in got) == 3  # three on pulses for one fire
+
+
+def test_ten_fires_in_a_row_give_one_extra_pulse_not_ten():
+    times = [at(i * STEP) for i in range(40)]
+    got = burst_pulses(times, fire_on=set(range(11, 21)))  # fires from 2.2 s to 4.0 s
+    in_burst = [t for t, _ in got if at(11 * STEP) <= t <= at(20 * STEP)]
+    assert in_burst == [at(11 * STEP), at(16 * STEP)]  # the fire, then the cadence: not 10
+    assert [(t, on) for t, on in got if t >= at(11 * STEP)] == [
+        (at(i * STEP), i < 36) for i in (11, 16, 21, 26, 31, 36)
+    ]  # the hold renews at each fire: on until 3.0 s after the last one (4.0 s)

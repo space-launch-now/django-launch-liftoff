@@ -95,7 +95,7 @@ from launch_liftoff.errors import BudgetExceeded, NotLive, StreamError, StreamRe
 from launch_liftoff.scorer import score_detection
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
 from launch_liftoff.truth import TruthTracker
-from launch_liftoff.types import Deps, LaunchSpec, LiveStream, WatchResult
+from launch_liftoff.types import Deps, Frame, LaunchSpec, LiveStream, WatchResult
 
 __all__ = [
     "CHECKPOINT_EVERY_S",
@@ -148,7 +148,9 @@ SCORE_RULE = "d37-v1"  # the rule version of the scorer (D37)
 STREAM_LOST_OUTCOME = "stream_ended"  # the outcome of the old engine for a stream that ends
 DECIDER_NAME = "modes"  # the name of the decider whose calls go to the notifier (T2 ``decider``)
 MODEL_CALLS_KEY = "model_calls"  # ``progress["extra"]["engine"]`` holds the model calls so far
-_WIRE_KEEP = 120  # pulses kept for each wire: about two minutes at one pulse a second
+_WIRE_KEEP = (
+    240  # pulses kept for each wire: two minutes at two pulses a second, the most one gives
+)
 # Frames a second of the feed the light and motion wires read: the rate they were tuned at. The
 # look keeps its own feed at the look rate (Tasks#1951).
 WIRE_FEED_FPS = FPS
@@ -292,7 +294,7 @@ def _log_first_frame(label: str, feed: FrameFeedLike) -> None:
     shows the offset between the look feed and the wire feed."""
     remove: list[Callable[[], None]] = []
 
-    def seen(frame: Any) -> None:
+    def seen(frame: Frame) -> None:
         if remove:
             remove.pop()()
             logger.info("first frame of the %s feed at %s", label, iso(frame.taken_at))
@@ -315,7 +317,7 @@ def _open_wire_feed(open_feed: Callable[..., FrameFeedLike]) -> FrameFeedLike | 
         logger.warning(
             "the wire feed did not open (%s: %s); the light and motion wires do not run",
             type(exc).__name__,
-            exc,
+            str(exc)[:200],
         )
         return None
     except (OSError, subprocess.SubprocessError) as exc:

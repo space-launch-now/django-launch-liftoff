@@ -311,26 +311,31 @@ class WireWitness(Witness):
         self._seen: datetime | None = None
         self._fired_at: datetime | None = None
         self._pulsed_at: datetime | None = None
+        self._last_on = False  # what the last pulse said
 
     def pulses(self) -> list[Pulse]:
         """Take every frame that is new since the last call, in order, and give each pulse that
-        falls due: one for each ``pulse_every_s`` of frame time, however the frames arrive. A
-        group of 25 frames at 5 a second gives 5 pulses, 1.0 s apart in frame time, each with the
-        frame time of the frame that made it due. The hold and the frame-count rules see the same
-        frames in the same order whether they come one by one or in a group, so the on/off
-        sequence is the same. A frame that is not a picture is skipped by the detector."""
+        falls due. A pulse falls due (a) when ``pulse_every_s`` of frame time has passed since the
+        last pulse, however the frames arrive (a group of 25 frames at 5 a second gives 5 pulses,
+        1.0 s apart in frame time), or (b) on a frame where the wire fires while the last pulse
+        said off: it is reported at once, with that frame's time and ``on``. Later fires inside
+        the hold add no pulse (the cadence pulses say ``on`` until the hold ends), so a run of
+        fires costs one extra pulse. The cadence counts from the last pulse. Frame time and frame
+        order alone decide, so the same frames give the same pulses one by one or in a group."""
         out: list[Pulse] = []
         for frame in self._new_frames():
             self._seen = frame.taken_at
-            if self._detector.update(frame.jpeg):
+            fired = self._detector.update(frame.jpeg)
+            if fired:
                 self._fired_at = frame.taken_at
-            if (
-                self._pulsed_at is not None
-                and (frame.taken_at - self._pulsed_at).total_seconds() < self.pulse_every_s
-            ):
+            cadence = (
+                self._pulsed_at is None
+                or (frame.taken_at - self._pulsed_at).total_seconds() >= self.pulse_every_s
+            )
+            if not (cadence or (fired and not self._last_on)):
                 continue
             self._pulsed_at = frame.taken_at
-            on = (
+            self._last_on = (
                 self._fired_at is not None
                 and (frame.taken_at - self._fired_at).total_seconds() < self.hold_s
             )
@@ -338,7 +343,7 @@ class WireWitness(Witness):
                 Pulse(
                     witness=self.name,
                     kind=self.name,
-                    value={"on": on},
+                    value={"on": self._last_on},
                     frame_at=frame.taken_at,
                     arrived_at=self._now(),
                 )
@@ -352,6 +357,8 @@ class WireWitness(Witness):
         return next(iter(reversed(self.pulses())), None)
 
     def _new_frames(self) -> list[Frame]:
+        # Known limit: a frame stamped at or before the newest one seen is never read, so a stream
+        # time that steps back blinds the wire for that span.
         frames = self._feed.latest(_READ_ALL, 0.0)
         if self._seen is None:
             return frames
