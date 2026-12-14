@@ -683,7 +683,7 @@ class _Watch:
         self._next_acquire: datetime | None = None
         self._next_checkpoint: datetime | None = None
         self._in_flight_at = self._saved_in_flight(saved)
-        self._resumed_at = self._saved_time(saved, "resumed_at")
+        self._in_flight_seen_at = self._saved_time(saved, "in_flight_seen_at")
         self._look_errors = 0
         self._tree_errors = 0
         self._tree_messages: set[str] = set()
@@ -999,18 +999,21 @@ class _Watch:
             self._checkpoint(self._clock())  # saved at once: a restart keeps the time
 
     def _note_in_flight_record(self, spec: LaunchSpec, now: datetime) -> None:
-        """A watch that starts or resumes on a launch already in flight saw no In Flight pulse (the
-        first sample is a baseline) and may have no saved time. Its limit starts at the first step
-        with a bound stream, when a look is possible (the stream search can sleep longer than the
-        limit), or ``in_flight_limit_s`` after the resume when no stream is bound by then,
-        whichever comes first. The resume time is saved at once and kept over restarts, so repeated
-        restarts cannot push the end out (Tasks#1952)."""
+        """The limit of a watch that saw no In Flight pulse (the first sample is a baseline), for
+        a launch the record shows in flight. ``_in_flight_seen_at`` is the time the watch first saw
+        the record in flight with no bound stream; the give-up time is this plus
+        ``in_flight_limit_s``. The In Flight time is set at the first step with a bound stream (a
+        look is possible; the stream search can sleep longer than the limit), or to the give-up
+        time when no stream is bound by then, whichever comes first. A stream that binds after the
+        first limit therefore gets only the rest of the window: the In Flight time is already the
+        give-up time. ``_in_flight_seen_at`` is saved at once and kept over restarts, so repeated
+        restarts cannot push the end out. A new attempt row starts with none (Tasks#1952)."""
         if self._in_flight_at is not None or not is_in_flight(spec.status):
             return
-        if self._resumed_at is None:
-            self._resumed_at = now
+        if self._in_flight_seen_at is None:
+            self._in_flight_seen_at = now
             self._checkpoint(now)
-        give_up = self._resumed_at + timedelta(seconds=self._params.in_flight_limit_s)
+        give_up = self._in_flight_seen_at + timedelta(seconds=self._params.in_flight_limit_s)
         if self._stream is not None:
             self._in_flight_at = max(now, self._clock())
         elif now >= give_up:
@@ -1257,8 +1260,8 @@ class _Watch:
         }
         if self._in_flight_at is not None:
             state["in_flight_at"] = iso(self._in_flight_at)
-        if self._resumed_at is not None:
-            state["resumed_at"] = iso(self._resumed_at)
+        if self._in_flight_seen_at is not None:
+            state["in_flight_seen_at"] = iso(self._in_flight_seen_at)
         if self._calls:
             state["calls"] = list(self._calls)
         if end is not None:

@@ -1018,7 +1018,7 @@ def test_a_stream_that_binds_inside_the_first_limit_gets_a_full_window_from_the_
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("liftoff_settings")
-def test_a_restart_in_the_middle_keeps_the_first_resume_time():
+def test_a_restart_in_the_middle_keeps_the_first_in_flight_seen_time():
     from launch_liftoff.live_check import UPCOMING_RECHECK_S
 
     limit = 4 * UPCOMING_RECHECK_S  # 240 s: the search waits 60 s between tries
@@ -1046,7 +1046,7 @@ def test_a_restart_in_the_middle_keeps_the_first_resume_time():
     run(-4, 0)
     run(5, 9)  # the second resume starts later; the time of the first one stays
     saved = LiftoffDetection.objects.get(pk=row.pk).progress["extra"]["engine"]
-    assert saved["resumed_at"] == iso(sec(-4))
+    assert saved["in_flight_seen_at"] == iso(sec(-4))
 
 
 @pytest.mark.django_db
@@ -1076,3 +1076,21 @@ def test_a_call_in_the_step_where_the_row_was_lost_is_not_made():
     assert result.outcome == "host_closed"
     assert harness.sent == []
     assert harness.row().outcome == "host_closed"
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_new_attempt_row_starts_with_no_in_flight_seen_time(liftoff_settings):
+    from launch_liftoff.store import finish_row
+
+    liftoff_settings(MAX_WATCH_H=0.01)
+    old = prior_row()
+    old.progress["extra"]["engine"] = {"name": hook.MODES, "in_flight_seen_at": iso(sec(-300))}
+    old.save()
+    harness = Harness(-60)
+    finish_row(old.pk, sec(-100), "host_closed", harness.deps)
+
+    harness.run()
+
+    new = LiftoffDetection.objects.get(launch_key="launch-1", attempt=2)
+    assert "in_flight_seen_at" not in new.progress["extra"]["engine"]
