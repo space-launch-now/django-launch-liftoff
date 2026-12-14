@@ -17,8 +17,9 @@ import pytest
 from launch_liftoff.attempts import take_lease
 from launch_liftoff.engine import hook
 from launch_liftoff.errors import StreamRefused
-from launch_liftoff.models import LiftoffDetection, LiftoffSiteBreaker
-from launch_liftoff.services import retry_notification
+from launch_liftoff.models import LiftoffAdminSettings, LiftoffDetection, LiftoffSiteBreaker
+from launch_liftoff.notify import finish_and_notify
+from launch_liftoff.services import disable_launch, enable_launch, retry_notification
 from launch_liftoff.testing import FakeFrameSource, FakeStream, stub_frame
 from launch_liftoff.types import Deps, LiveCheck, StreamRef
 from tests.engine.test_runner import LIVE, REF, Harness, looks, sec
@@ -107,6 +108,28 @@ def test_not_live_tries_the_next_stream_in_the_list(live):
     row = harness.row()
     assert (row.stream_kind, row.state) == ("x", "watching")
     assert len(x_source.opened) == 1
+
+
+def test_an_upcoming_stream_is_probed_again_only_after_60_seconds_and_ends_not_live_at_net(live):
+    upcoming = LiveCheck(live=False, status="upcoming", started_at=NET)
+    probed: list[float] = []  # seconds from NET at each new probe of the stream
+    states: set[str] = set()
+
+    def watch_the_probes(h):
+        if h.stream.live_check_calls > len(probed):
+            probed.append((h.now - NET).total_seconds())
+        states.add(h.row().state)
+
+    harness = Harness(-200, live_checks=[upcoming], on_sleep=watch_the_probes)
+
+    result = harness.run()
+
+    assert len(probed) >= 3
+    assert [b - a for a, b in zip(probed, probed[1:], strict=False)] == [60.0] * (len(probed) - 1)
+    assert states == {"watching"}  # the row waits; it ends only at NET
+    assert result.outcome == "not_live"
+    assert harness.now >= NET
+    assert harness.sent == []  # no notice for a stream that never went live
 
 
 # --- Refusal and the site breaker -------------------------------------------------------------
@@ -212,7 +235,10 @@ def test_a_notifier_failure_sets_notify_error_and_keeps_the_claim(live):
     assert "webhook down" in row.notify_error
     assert row.notify_claimed_at is not None and row.notified_at is None
 
-    # A person runs retry_notification; the claim then sends the one notice.
+    # A second pass sends nothing; a person runs retry_notification.
+    again = Harness(-60, rows=LIFTOFF_ROWS)
+    assert again.run().outcome == "liftoff"
+    assert again.sent == [] and LiftoffDetection.objects.count() == 1
     harness.deps.notifier = harness.sent.append
     assert retry_notification(row.pk, harness.deps) is True
     assert [n.kind for n in harness.sent] == ["liftoff"]
@@ -237,11 +263,150 @@ def test_a_launch_whose_window_closed_gets_a_new_attempt_with_its_own_notice(liv
     assert [n.kind for n in harness.sent] == ["liftoff"]
 
 
-def test_a_live_check_that_finds_the_stream_live_costs_no_row_in_notify_off(live):
+# --- NOTIFY off: the live check only -----------------------------------------------------------
+
+
+def test_notify_off_runs_the_live_check_and_writes_no_row_and_reads_no_frame(live):
     live(NOTIFY="off")
-    harness = Harness(-60, live_checks=[LIVE], stop_after=2)
+    harness = Harness(-60, rows=LIFTOFF_ROWS, live_checks=[LIVE])
 
-    harness.run()
+    result = harness.run()
 
+    assert harness.stream.live_check_calls >= 1  # the check ran: it is not a plain refusal
+    assert result.outcome is None  # a live stream is no result; the watch does not go on
+    assert harness.stream.frames_calls == []
+    assert harness.instances == []  # no witness started
     assert LiftoffDetection.objects.count() == 0
     assert harness.sent == []
+
+
+def test_notify_off_still_ends_a_stream_that_is_not_live_with_not_live_and_no_row(live):
+    live(NOTIFY="off")
+    harness = Harness(-60, live_checks=[LiveCheck(live=False, status="replay")])
+
+    result = harness.run()
+
+    assert harness.stream.live_check_calls >= 1
+    assert result.outcome == "not_live"
+    assert LiftoffDetection.objects.count() == 0
+    assert harness.sent == []
+
+
+# --- The switches in the middle of a watch ------------------------------------------------------
+
+
+def run_until(harness: Harness, after_sleeps: int, change) -> None:
+    """Call ``change`` once, after the given number of sleeps (the watch is then running)."""
+    done = []
+
+    def on_sleep(h):
+        if h.sleeps >= after_sleeps and not done:
+            done.append(True)
+            change()
+
+    harness.on_sleep = on_sleep
+
+
+def test_the_global_switch_going_off_in_the_middle_of_a_watch_ends_it_disabled(live):
+    harness = Harness(-60)
+    run_until(harness, 3, lambda: LiftoffAdminSettings.objects.filter(pk=1).update(enabled=False))
+
+    assert harness.run().outcome == "disabled"
+    assert harness.row().outcome == "disabled"
+    assert harness.sent == []
+
+
+def test_the_spec_flag_going_off_in_the_middle_of_a_watch_ends_it_disabled(live):
+    harness = Harness(-60)
+    harness.spec_over = lambda spec, now: replace(spec, enabled=now < sec(-50))
+
+    assert harness.run().outcome == "disabled"
+    assert harness.row().outcome == "disabled"
+
+
+def test_a_launch_switch_in_the_middle_of_a_watch_ends_it_and_switching_on_allows_a_new_attempt(
+    live,
+):
+    first = Harness(-60)
+    run_until(first, 3, lambda: disable_launch("launch-1", "test", "me"))
+    assert first.run().outcome == "disabled"
+
+    enable_launch("launch-1")
+    second = Harness(-60, rows=LIFTOFF_ROWS)  # a new attempt starts at once: no 15-minute gap
+    assert second.run().outcome == "liftoff"
+
+    rows = list(LiftoffDetection.objects.order_by("attempt"))
+    assert [(r.attempt, r.outcome) for r in rows] == [(1, "disabled"), (2, "liftoff")]
+    assert [n.kind for n in second.sent] == ["liftoff"]
+
+
+# --- A restart and a repeat call send nothing again ------------------------------------------
+
+
+def test_a_second_watch_of_a_finished_liftoff_and_a_repeat_call_send_nothing_more(live):
+    first = Harness(-60, rows=LIFTOFF_ROWS)
+    assert first.run().outcome == "liftoff"
+    row = first.row()
+    assert [n.kind for n in first.sent] == ["liftoff"]
+
+    assert finish_and_notify(row, first.deps) is False  # a repeat call
+    second = Harness(-60, rows=LIFTOFF_ROWS)
+    result = second.run()  # a restart of the same launch
+
+    assert result.outcome == "liftoff" and result.steps == 0
+    assert second.sent == [] and second.instances == []
+    assert [n.kind for n in first.sent] == ["liftoff"]
+    assert LiftoffDetection.objects.count() == 1
+
+
+def test_a_crash_between_claim_and_send_leaves_the_claim_and_sends_nothing(live):
+    first = Harness(-60, rows=LIFTOFF_ROWS)
+    first.run()
+    row = first.row()
+    # Simulate the crash: the claim exists, the send never happened.
+    LiftoffDetection.objects.filter(pk=row.pk).update(notified_at=None, notify_error="")
+    first.sent.clear()
+
+    assert finish_and_notify(row, first.deps) is False
+    second = Harness(-60, rows=LIFTOFF_ROWS)
+    assert second.run().outcome == "liftoff"
+
+    assert first.sent == [] and second.sent == []
+    stuck = LiftoffDetection.objects.get()
+    assert stuck.notify_claimed_at is not None and stuck.notified_at is None
+
+
+def test_a_restart_sends_the_notice_that_the_first_run_died_before_claiming(live):
+    first = Harness(-60, rows=LIFTOFF_ROWS)
+    first.run()
+    row = first.row()
+    # Simulate a death between the row and the notice: no claim, nothing sent.
+    LiftoffDetection.objects.filter(pk=row.pk).update(
+        notify_claimed_at=None, notified_at=None, notify_error=""
+    )
+
+    second = Harness(-60, rows=LIFTOFF_ROWS)
+    result = second.run()
+
+    assert result.outcome == "liftoff" and result.steps == 0
+    assert [n.kind for n in second.sent] == ["liftoff"]  # sent once, by the restart
+    assert LiftoffDetection.objects.count() == 1
+    assert finish_and_notify(row, second.deps) is False
+
+
+def test_a_row_that_ended_inside_the_new_attempt_gap_is_not_started_again(live):
+    LiftoffDetection.objects.create(
+        launch_key="launch-1",
+        attempt=1,
+        state="done",
+        outcome="window_closed",
+        started_at=NET - timedelta(hours=1),
+        ended_at=NET - timedelta(minutes=5),  # NET is 5 minutes later: inside the 15-minute gap
+    )
+    harness = Harness(-60, rows=LIFTOFF_ROWS)
+
+    result = harness.run()
+
+    assert (result.outcome, result.steps) == ("window_closed", 0)
+    assert LiftoffDetection.objects.count() == 1
+    assert harness.instances == [] and harness.sent == []
