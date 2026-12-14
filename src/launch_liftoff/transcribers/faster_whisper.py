@@ -1,11 +1,16 @@
 """A ``Transcriber`` on faster-whisper that gives each word its time (build plan unit U9).
 
 The speech witness hands it the clip of ``stream.audio(seconds)``: 16 kHz mono
-16-bit WAV bytes. It cuts the clip into overlapping windows, so that a word at the edge of
-one window sits whole in the next, asks the model for word times in each window, moves the
-times to the start of the clip, and drops a word that an earlier window gave. The times in the
-answer count from the start of the clip, as the ``Transcriber`` protocol says; the caller adds
-``clip.started_at``.
+16-bit WAV bytes. It cuts the clip into overlapping windows, asks the model for word times in
+each window and moves the times to the start of the clip. The times in the answer count from the
+start of the clip, as the ``Transcriber`` protocol says; the caller adds ``clip.started_at``.
+
+Each window gives only the words in its own zone: the part of it that is at least a margin
+(``(window_s - step_s) / 2``, 2.5 s) from both of its edges. The zones of the windows meet
+without a gap and without an overlap, so each stretch of the stream belongs to one window that
+heard it with context on both sides, and a word that an edge cuts in two is never used: the
+window that holds it whole gives it (Tasks#1948). The words of a zone that start after the end of
+the word before it from an earlier window are pieces of that word and are dropped.
 
 The transcriber remembers the windows it has done (Tasks#1894). The speech witness asks for
 more audio than one step (``CLIP_S`` at least, and the time since its last listen plus
@@ -14,9 +19,10 @@ words of the finished windows and gives the model only the windows that reach ne
 window grid is fixed at the first clip, so a window holds the same audio in every call. A clip
 shorter than one window that starts after a grid point would give the model only the part after
 the next grid point, so the caller must not ask for clips of the length of its listen period
-(Tasks#1946). A window that the clip cuts short is done again at the next call: its words come
-with their end at the cut, and again with their true end when the window is whole. The caller
-treats two words that hold the same time as one word.
+(Tasks#1946). A window that the clip cuts short is done again at the next call: its words, up
+to the end of the clip, come at once (the newest words wait for no later window), with their
+end at the cut, and again with their true end when the window is whole. The caller treats two
+words that hold the same time as one word.
 
 The model gets a float32 numpy array (PCM / 32768) and never a file, so ``av`` does not run
 (faster-whisper 1.2.1 calls ``av.open(..., metadata_errors=...)``, which ``av`` 19 refuses).
@@ -35,7 +41,7 @@ import threading
 import wave
 from collections.abc import Callable, Iterator
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from launch_liftoff.errors import LiftoffError
 from launch_liftoff.types import AudioClip, Segment, Word
@@ -43,15 +49,17 @@ from launch_liftoff.types import AudioClip, Segment, Word
 __all__ = ["FasterWhisperTranscriber", "default_model_factory"]
 
 # Guess G8 of the build plan (ops/plans/2026-12-12-liftoff-detector-build.md, unit U9): 10 s
-# windows each 5 s, because the Tasks#1864 test split a countdown across 5 s chunks. Keep them
-# arguments until a recorded count shows better numbers.
+# windows each 5 s, because the Tasks#1864 test split a countdown across 5 s chunks. Each window
+# gives the words of its middle 5 s (Tasks#1948). Keep them arguments until a recorded count
+# shows better numbers.
 WINDOW_S = 10.0
 STEP_S = 5.0
 # Tasks#1894: the fastest size that heard the count on 9 of 10 recorded launches, paced at real
 # speed on a CPU (``tiny``: 10 of 10, a step takes 0.8 s on average; ``small`` took 4.7 s and
 # heard 9 of 10, ``base`` 1.6 s and 10 of 10). Pass ``size=`` for another.
 DEFAULT_SIZE = "tiny"
-# The same word from two windows (same text, starts within this gap) counts once.
+# The same word from two windows (same text, starts within this gap) counts once. A zone seam
+# rarely needs it: it stays as a guard for a window that hears a word twice.
 DEDUPE_S = 0.3
 
 # faster-whisper reads a numpy array as 16 kHz mono; it cannot resample an array.
@@ -158,6 +166,9 @@ class FasterWhisperTranscriber:
         self._language = language  # "en": the phrase lists are English; None: the model picks
         self._window_s = window_s
         self._step_s = step_s
+        # Each window gives the words of its middle ``step_s``: ``margin`` s from each edge. Windows
+        # that do not overlap have no edge to keep away from.
+        self._margin = max(0.0, (window_s - step_s) / 2)
         self._dedupe_s = dedupe_s
         self._model: Any = None
         self._lock = threading.Lock()
@@ -183,7 +194,8 @@ class FasterWhisperTranscriber:
             offset = memory.start_clip(clip.started_at, pcm)
             kept = [w for seg in memory.done for w in seg.words or ()]  # for the repeat check
             fresh: list[Segment] = []  # segments of the windows of this call
-            for index, start_s, chunk, whole in _windows(
+            expected = memory.next_window  # the window that follows the last one that was done
+            for window in _windows(
                 pcm,
                 rate,
                 self._window_s,
@@ -192,17 +204,44 @@ class FasterWhisperTranscriber:
                 first=memory.next_window,
                 covered=memory.covered_to,
             ):
+                zone_from, zone_to = self._zone(window, expected)
+                expected = window.index + 1
                 earlier = list(kept)  # a word repeats only a word of an earlier window
-                for seg in self._run(model, chunk, rate):
-                    words = [w for w in _words(seg, start_s) if not self._repeats(w, earlier)]
-                    if words:
-                        kept.extend(words)
-                        fresh.append(_segment(words))
-                if whole:  # a whole window is final; the others are tentative
-                    memory.finish_window(index, start_s + self._window_s, fresh)
-                    fresh = []
+                final: list[Segment] = []  # what the zone of the window gives
+                tail: list[Segment] = []  # the words after the zone, from the newest window only
+                for seg in self._run(model, window.pcm, rate):
+                    inside: list[Word] = []
+                    after: list[Word] = []
+                    for word in _words(seg, window.start_s):
+                        if word.start_s < zone_from - _EPS or self._repeats(word, earlier):
+                            continue
+                        if _is_piece(word, earlier):
+                            continue
+                        if word.start_s < zone_to - _EPS:
+                            inside.append(word)
+                        elif window.last:
+                            after.append(word)
+                    final += [_segment(inside)] if inside else []
+                    tail += [_segment(after)] if after else []
+                    kept.extend(inside)
+                if window.whole:  # a whole window is final; the others are tentative
+                    memory.finish_window(window.index, window.start_s + self._window_s, final)
+                    fresh = tail
+                else:
+                    fresh = [*final, *tail]
             memory.end_clip(offset, pcm)
             return _from_clip([*memory.done, *fresh], offset)
+
+    def _zone(self, window: _Window, expected: int) -> tuple[float, float]:
+        """The part of ``window`` that gives its words, in seconds from the anchor.
+
+        The zones of two windows that follow each other meet at one point. The first window of a
+        run has no audio before it, so its zone starts at its start; so does a window that the
+        last call did not lead up to (the clip started after the window before it).
+        """
+        open_left = window.index == 0 or window.index != expected
+        start = window.start_s if open_left else window.start_s + self._margin
+        return start, window.start_s + self._window_s - self._margin
 
     def _load(self) -> Any:
         with self._lock:
@@ -266,6 +305,14 @@ def _float_audio(pcm: bytes) -> Any:
     return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / np.float32(32768.0)
 
 
+class _Window(NamedTuple):
+    index: int
+    start_s: float  # from the anchor
+    pcm: bytes
+    whole: bool  # the clip holds all of the window
+    last: bool  # the clip ends in this window: it gives the newest words, to the end of the clip
+
+
 def _windows(
     pcm: bytes,
     rate: int,
@@ -275,8 +322,8 @@ def _windows(
     offset: float,
     first: int,
     covered: float,
-) -> Iterator[tuple[int, float, bytes, bool]]:
-    """Yield ``(index, start second, PCM bytes, whole)`` for windows that overlap.
+) -> Iterator[_Window]:
+    """Yield the windows that overlap the clip.
 
     Window ``index`` starts ``index * step_s`` seconds after the anchor. The clip starts
     ``offset`` seconds after the anchor. The windows begin at index ``first`` (or the first one
@@ -297,10 +344,20 @@ def _windows(
         whole = end - begin == size
         if not whole and offset + end / rate <= covered + _EPS:
             return  # a cut window with nothing new in it
-        yield index, start_s, pcm[begin * 2 : end * 2], whole
+        yield _Window(index, start_s, pcm[begin * 2 : end * 2], whole, last=end >= total)
         if end >= total:
             return
         index += 1
+
+
+def _is_piece(word: Word, earlier: list[Word]) -> bool:
+    """True when ``word`` is the rest of a word of an earlier window.
+
+    An earlier window gave a word that starts before this one and still lasts past its middle:
+    this window heard the same speech as two words (or its cut falls inside the word).
+    """
+    middle = (word.start_s + word.end_s) / 2
+    return any(w.start_s <= word.start_s + _EPS and w.end_s > middle + _EPS for w in earlier)
 
 
 def _from_clip(segments: list[Segment], offset: float) -> list[Segment]:
