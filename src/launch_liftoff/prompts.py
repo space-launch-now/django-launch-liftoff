@@ -1,8 +1,8 @@
 """Prompt text for the vision backends (plan 7, 9 and 14).
 
 The Render clip check owned the first form of these (plan 14). After this build the module
-owns the text. Every prompt asks for JSON only, and ``parse`` reads the reply. The look,
-clock and text witnesses use ``fast_frame_prompt``; the speech read uses ``transcript_prompt``.
+owns the text. Every prompt asks for JSON only, and ``parse`` reads the reply. The look
+and clock witnesses use ``fast_frame_prompt``; the speech read uses ``transcript_prompt``.
 """
 
 from __future__ import annotations
@@ -27,22 +27,14 @@ _CLOCK_RULES = """Clock: if the webcast shows a launch clock on the tile (for ex
 T+00:00:05), read it as text with its sign. If no clock shows, use null. Never guess a clock.
 The clock is only a note: decide the state from the picture, never from the clock."""
 
-_OVERLAY_RULES = """overlay_text: a list of the on-screen text strings on the tile (may be empty).
-scrub_card: true only when the on-screen text says the launch is scrubbed, scrub, stand down,
-postponed, a new launch date, or "no launch today". Otherwise false.
-hold_card: true only when the on-screen text says the countdown is on hold or holding
-(for example "HOLD", "launch on hold"). A scrub card is not a hold card, and a clock that
-merely looks stopped is not a hold card. Otherwise false."""
-
 
 def fast_frame_prompt() -> str:
     """The far-mode prompt: one frame, one tile."""
     return (
         "You read one frame of a rocket launch webcast.\n"
-        f"{STATE_VOCABULARY}\n{_CLOCK_RULES}\n{_OVERLAY_RULES}\n"
+        f"{STATE_VOCABULARY}\n{_CLOCK_RULES}\n"
         'Answer with JSON only, no other text: {"tiles": [{"tile": 1, "state": "<state>", '
-        '"clock": "T-00:00:10" or null, "overlay_text": [], "scrub_card": false, '
-        '"hold_card": false}]}'
+        '"clock": "T-00:00:10" or null}]}'
     )
 
 
@@ -63,10 +55,13 @@ def transcript_prompt(transcript: str) -> str:
         '"after liftoff", "T-minus 4 minutes to liftoff", for a past launch, a replay or a '
         "description of the rocket.\n"
         "2. called_off: true only when the speaker says now that today's attempt is called off "
-        '(a scrub): "we are scrubbing today", "stand down for today", "no launch today". Answer '
-        'false for a hypothetical or a risk ("a scrub is possible", "if we scrub", "if for any '
-        'reason launch is called off, a backup is tomorrow"), for a past event ("they scrubbed '
-        'on Tuesday"), for a hold, and for a call about another launch.\n'
+        '(a scrub): "we are scrubbing today", "stand down for today", "no launch today". A delay '
+        "is not a scrub: answer false for a new T-0 or a moved launch time on the same day, "
+        '"we are recycling", "holding", "standing down from this attempt for now and resetting '
+        'the clock". Answer false for a hypothetical or a risk ("a scrub is possible", '
+        '"if we scrub", "if for any reason launch is called off, a backup is tomorrow"), '
+        'for a past event ("they scrubbed on Tuesday"), for a hold, and for a call about '
+        "another launch.\n"
         "3. hold: true only when the speaker says now that the countdown is on hold or has "
         'stopped ("hold, hold, hold", "we are in a hold", "holding the count", "the count is '
         'holding"). A hold is a pause, not a scrub. A planned built-in hold counts. Answer false '

@@ -99,11 +99,30 @@ def scrub_card(offset):
     return (offset, "text", {"scrub_card": True})
 
 
+def hold_card(offset):
+    return (offset, "text", {"hold_card": True, "scrub_card": False, "strings": []})
+
+
+class EndingFeed:
+    """A frame feed that reports its end once the simulated time passes ``ends_at``."""
+
+    def __init__(self, launch, ends_at):
+        self._launch = launch
+        self._ends_at = ends_at
+
+    @property
+    def ended(self):
+        return self._launch.now >= self._ends_at
+
+
 class Launch:
     """A simulated clock, a ``FakeStream``, a stub notifier and the scripted witnesses."""
 
-    def __init__(self, start_s, script, *, stop_after=None, spec_over=None, sent=None):
+    def __init__(
+        self, start_s, script, *, stop_after=None, spec_over=None, sent=None, feed_ends_at=None
+    ):
         self.now = sec(start_s)
+        self.feed = None if feed_ends_at is None else EndingFeed(self, sec(feed_ends_at))
         self.script = script  # registry name -> rows
         self.stop_after = stop_after
         self.stop = threading.Event()
@@ -150,7 +169,7 @@ class Launch:
 
             return make
 
-        return Witnesses({name: maker(name) for name in WITNESS_NAMES})
+        return Witnesses({name: maker(name) for name in WITNESS_NAMES}, self.feed)
 
     def run(self):
         return run_modes_watch(
@@ -244,6 +263,21 @@ def test_a_scrub_card_in_the_same_minute_lifts_the_level_to_high(live):
 
     scrub = launch.sent[1]
     assert (scrub.signals, scrub.confidence) == (("speech", "text"), "high")
+
+
+def test_a_same_day_delay_card_then_the_stream_ends_gives_hold_then_no_result_never_a_scrub(live):
+    # The card says a new time on the same day: a hold card, and (a wrong model answer) a scrub
+    # card too. No speech says the attempt is called off. The stream then ends with no liftoff.
+    script = {"clock": [stopped(-40)], "text": [hold_card(-40), scrub_card(-30)]}
+    launch = Launch(-60, script, feed_ends_at=-10)
+
+    result = launch.run()
+
+    assert result.outcome == "stream_ended"
+    assert launch.kinds() == ["hold", "no_result"]
+    assert "scrub" not in launch.kinds()
+    row = launch.row()
+    assert (row.state, row.outcome, row.notify_kind) == ("done", "stream_ended", "no_result")
 
 
 # --- Hold details ------------------------------------------------------------------------------

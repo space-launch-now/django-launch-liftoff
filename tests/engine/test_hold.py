@@ -293,6 +293,22 @@ def test_a_scrub_card_far_from_the_words_does_not_lift_the_level():
     assert hold_tree(window, ModeState(HOLD, at(-1)), PARAMS)[0].detail == {"level": "high"}
 
 
+def test_a_scrub_card_in_hold_with_no_called_off_speech_gives_no_call():
+    decider = in_hold(clock("stopped", 10))
+    # a card (even a wrong scrub card for a delay), a speech read that is not called off, and
+    # a long wait: the text never gives a scrub on its own
+    actions = feed_more(
+        decider,
+        text(45, scrub_card=True),
+        speech(50, hold=True),
+        text(400, scrub_card=True),
+        speech(405),
+    )
+    assert calls_of(actions) == []
+    assert decider.mode == HOLD
+    assert [c.kind for c in decider.calls] == ["hold"]
+
+
 # -- Done when: called_off in COUNTDOWN gives nothing ----------------------------------------
 
 
