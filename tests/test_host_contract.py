@@ -212,8 +212,12 @@ def test_a_heavy_name_loads_its_module_on_first_read(tmp_path):
     assert "launch_liftoff.engine.runner" in out
 
 
+def test_the_lazy_table_and_the_export_list_name_the_same_names():
+    assert set(api._HOME) == set(api.__all__)
+
+
 def test_dir_lists_every_public_name():
-    assert set(api.__all__) <= set(dir(api))
+    assert sorted(dir(api)) == sorted(api.__all__)
 
 
 def test_an_unknown_name_raises_attribute_error_with_the_module_name():

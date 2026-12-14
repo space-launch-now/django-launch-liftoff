@@ -21,6 +21,8 @@ loads no heavy module (Pillow, numpy, OpenCV, the engine runner). A name is not 
 read of ``api.<name>`` returns what its home module holds at that moment, so a patch at the home
 module (``monkeypatch.setattr(runner, "make_runner", ...)``) reaches a caller that reads
 ``api.make_runner`` at call time. ``from launch_liftoff.api import x`` binds ``x`` once, at import.
+``from launch_liftoff.api import *`` imports every name, heavy ones included, so a host that wants a
+light start-up imports names one by one.
 """
 
 from __future__ import annotations
