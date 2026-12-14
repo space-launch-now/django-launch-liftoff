@@ -1,4 +1,4 @@
-"""``liftoff_replay --engine modes`` (build plan U31): a recording through the modes runner.
+"""``liftoff_replay`` (build plan U31): a recording through the modes runner.
 
 The recording is made inside each test from stub frames (a plain colour and a line of text; no
 webcast frame). The backend is a stub that answers by call number, so no model is called. The
@@ -94,8 +94,6 @@ def run(directory, *extra, backend=BACKEND):
     call_command(
         "liftoff_replay",
         str(directory),
-        "--engine",
-        "modes",
         "--net",
         NET.isoformat(),
         "--backend",
@@ -351,14 +349,15 @@ def test_events_out_refuses_a_file_that_already_holds_events(recording, tmp_path
 # --- Refusals ---------------------------------------------------------------------------
 
 
-def test_modes_refuses_a_transcript(recording, tmp_path):
-    with pytest.raises(CommandError, match="--transcript is not used"):
-        run(recording, "--transcript", str(tmp_path / "t.json"))
+@pytest.mark.parametrize("option", ["--transcript", "--engine"])
+def test_the_options_of_the_removed_rules_replay_are_gone(recording, tmp_path, option):
+    with pytest.raises(CommandError, match="unrecognized arguments"):
+        run(recording, option, str(tmp_path / "t.json"))
 
 
 def test_modes_needs_a_backend_and_a_real_recording(recording, tmp_path):
     with pytest.raises(CommandError):
-        call_command("liftoff_replay", str(recording), "--engine", "modes", "--net", "2026-12-20")
+        call_command("liftoff_replay", str(recording), "--net", "2026-12-20")
     with pytest.raises(CommandError, match="Cannot import"):
         run(recording, backend="launch_liftoff.testing.nothing_here")
     with pytest.raises(CommandError, match="Not a directory"):

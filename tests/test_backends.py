@@ -34,16 +34,18 @@ from launch_liftoff.testing import (
 )
 from launch_liftoff.types import (
     AudioClip,
+    ClockReading,
     FrameSource,
     LiveCheck,
     LiveStream,
     Segment,
     StreamRef,
+    TileReading,
     VisionBackend,
     VisionReply,
 )
 
-from .helpers import NET, tile
+from .helpers import NET
 
 
 class FakeMessages:
@@ -157,14 +159,13 @@ def test_recorded_vision_can_raise_a_scripted_error():
 
 
 def test_reply_helpers_round_trip_through_parse():
-    from launch_liftoff.parse import parse_speech_call, parse_tiles
+    from launch_liftoff.parse import parse_frame, parse_speech_call
 
-    readings = [tile(0, "pad", "T-00:00:10"), tile(5, "rising", "T+00:00:01", card=True)]
-    parsed = parse_tiles(tiles_reply(readings), [r.taken_at for r in readings])
-    assert [(t.state, t.clock.seconds, t.scrub_card) for t in parsed] == [
-        ("pad", -10, False),
-        ("rising", 1, True),
-    ]
+    reading = TileReading(
+        taken_at=NET, state="rising", clock=ClockReading(1, "T+00:00:01"), scrub_card=True
+    )
+    parsed = parse_frame(tiles_reply([reading]), reading.taken_at)
+    assert (parsed.state, parsed.clock.seconds, parsed.scrub_card) == ("rising", 1, True)
     assert parse_speech_call(scrub_reply(True, "scrub")).called_off
 
 
