@@ -17,7 +17,9 @@ rolling buffer. ``frames`` and ``audio`` read the buffers and wait for nothing b
 frame.
 
 The new engine uses ``open_feed(fps)``: its own ``ffmpeg`` at ``fps`` frames a second, a
-``FrameFeed`` that it fills. ``frames`` keeps its 5 s reader for the old engine.
+``FrameFeed`` that it fills. ``frames`` keeps its 5 s reader for the old engine, and stamps each
+frame with the time it leaves the pipe. A frame of a feed gets its picture time, counted in
+frames from a run time by the rule that the audio uses (``RunTime``).
 """
 
 from __future__ import annotations
@@ -35,12 +37,14 @@ from typing import Any
 
 from launch_liftoff.engine.feeds import FrameFeed
 from launch_liftoff.errors import NotLive, StreamEnded, StreamError, StreamRefused
+from launch_liftoff.sources.runtime import RunTime
 from launch_liftoff.types import AudioClip, Frame, LiveCheck, LiveStream, StreamRef
 
 FRAME_EVERY_S = 5.0
 BUFFER_FRAMES = 40
 AUDIO_RATE = 16000
 AUDIO_BUFFER_S = 150
+# The three limits below are the time rule of the audio and of the frames of a feed (``RunTime``).
 # The most that the time of the audio may fall behind the wall clock before a new run starts.
 AUDIO_MAX_LAG_S = 15.0
 # How long the lag must stay over the limit without shrinking before the audio counts as skipped
@@ -54,11 +58,14 @@ AUDIO_FIRST_SETTLE_S = 2.0
 # audio that came in a burst (a catch-up after a stall) is not skipped. It is the overlap that the
 # speech witness asks for (``OVERLAP_S``): a test holds the two together.
 AUDIO_REACH_BACK_S = 10.0
-# A fall of the lag by this much shows that a catch-up is going on.
-_CATCH_UP_S = 0.2
 
 YTDLP_TIMEOUT_S = 60.0
 WARMUP_S = 25.0
+# ``close`` gives each ffmpeg this long (all of them together) to end after ``terminate``, and
+# each reader thread (all together) this long to see the end of its pipe. A process that is still
+# alive then is killed and waited for.
+CLOSE_WAIT_S = 1.0
+_TICK = timedelta(microseconds=1)
 
 _REFUSAL_MARKERS = (
     "http error 403",
@@ -139,12 +146,22 @@ def media_url(info: dict[str, Any]) -> str:
     return str(max(small, key=lambda f: f.get("height") or 0)["url"])
 
 
+def _run_time(units_per_s: float) -> RunTime:
+    """The time rule of this module for a stream of ``units_per_s`` units a second."""
+    return RunTime(
+        units_per_s,
+        max_lag_s=AUDIO_MAX_LAG_S,
+        settle_s=AUDIO_SETTLE_S,
+        first_settle_s=AUDIO_FIRST_SETTLE_S,
+    )
+
+
 class _JpegCutter:
     """Cut a byte stream into JPEG images (SOI ``FFD8`` to EOI ``FFD9``). Each frame is stamped
-    with the time it leaves the pipe and handed to ``on_frame``."""
+    with ``stamp()`` (called once for each frame, in order) and handed to ``on_frame``."""
 
-    def __init__(self, clock: Callable[[], datetime], on_frame: Callable[[Frame], None]):
-        self._clock = clock
+    def __init__(self, stamp: Callable[[], datetime], on_frame: Callable[[Frame], None]):
+        self._stamp = stamp
         self._on_frame = on_frame
         self._pending = b""
 
@@ -162,7 +179,7 @@ class _JpegCutter:
                 return
             jpeg = self._pending[start : end + 2]
             self._pending = self._pending[end + 2 :]
-            self._on_frame(Frame(jpeg=jpeg, taken_at=self._clock()))
+            self._on_frame(Frame(jpeg=jpeg, taken_at=self._stamp()))
 
 
 class _JpegBuffer:
@@ -191,7 +208,8 @@ class _PcmBuffer:
     ffmpeg reads the stream in lumps and has no ``-re``, so the instant a lump arrives says little
     about the time of its samples: the same audio would get a different time in each clip. The
     time of a sample here is counted in samples: the time of the first sample of the run plus its
-    index over the rate.
+    index over the rate. The rule itself (the guess, the freeze, the stall and the new run) is
+    ``RunTime``, which the frames of a feed use as well; the text below says what it does here.
 
     A run starts with a guess: "the newest sample is from this instant" (each lump gives one: now
     minus the audio fed so far). Until the first clip is handed out the run keeps the least guess,
@@ -203,7 +221,7 @@ class _PcmBuffer:
     A stall makes the stream time fall behind the wall clock. A catch-up after the stall brings
     the lag down again, and nothing is lost. So the buffer does not act on a lag over
     ``AUDIO_MAX_LAG_S`` at once: it waits until the lag has stopped shrinking for
-    ``AUDIO_SETTLE_S``. A catch-up that gains less than ``_CATCH_UP_S`` in that time (under about
+    ``AUDIO_SETTLE_S``. A catch-up that gains less than ``CATCH_UP_S`` in that time (under about
     1.02 times real time) counts as no catch-up. A second stall while the lag is still over the
     limit is not seen as one: real audio comes in groups with the rhythm of the stream segments,
     and the lag rises by a segment at each group. When the lag has stopped shrinking, the audio
@@ -224,17 +242,13 @@ class _PcmBuffer:
         self._carry = b""  # the first byte of a sample that is not whole yet
         self._first = 0  # bytes fed before the first byte of ``_data``
         self._fed = 0  # bytes fed in all (whole samples)
-        self._run_start = 0  # the byte index where the current run starts
-        self._run_time: datetime | None = None  # the time of that byte
-        self._frozen = False  # a clip of this run has been handed out
+        self._time = _run_time(AUDIO_RATE * 2)  # a unit is one byte
         self._handed: int | None = None  # the byte index after the newest clip
-        self._lag_floor: float | None = None  # the least lag seen since it passed the limit
-        self._lag_since: datetime | None = None  # when the lag last fell, rose, or passed the limit
-        self._moved_at: datetime | None = None  # when the guess of the run last moved
-        self.runs = 1  # how many runs have started
 
-    def _seconds(self, size: int) -> timedelta:
-        return timedelta(seconds=size / (AUDIO_RATE * 2))
+    @property
+    def runs(self) -> int:
+        """How many runs have started."""
+        return self._time.runs
 
     def feed(self, chunk: bytes) -> None:
         now = self._clock()
@@ -250,26 +264,12 @@ class _PcmBuffer:
                 drop = len(self._data) - self._keep
                 del self._data[:drop]
                 self._first += drop
-            guess = now - self._seconds(self._fed - self._run_start)
-            if self._run_time is None:
-                self._run_time, self._moved_at = guess, now
-                return
-            lag_s = (guess - self._run_time).total_seconds()
-            if lag_s <= AUDIO_MAX_LAG_S:
-                self._lag_floor = None
-                if lag_s < 0 and not self._frozen:
-                    self._run_time, self._moved_at = guess, now
-            elif self._lag_floor is None or lag_s < self._lag_floor - _CATCH_UP_S:
-                self._lag_floor, self._lag_since = lag_s, now  # a catch-up gets its chance
-            elif (now - self._lag_since).total_seconds() >= AUDIO_SETTLE_S:
+            if self._time.observe(self._fed, now):
                 self._new_run(now)
 
     def _new_run(self, now: datetime) -> None:
-        start = self._run_start if self._handed is None else max(self._handed, self._run_start)
-        self._run_start = max(start, self._first)
-        self._run_time, self._moved_at = now - self._seconds(self._fed - self._run_start), now
-        self._frozen, self._lag_floor = False, None
-        self.runs += 1
+        start = self._time.start if self._handed is None else max(self._handed, self._time.start)
+        self._time.start_run(max(start, self._first), self._fed, now)
 
     def tail(self, seconds: float) -> tuple[bytes, datetime | None]:
         """The newest ``seconds`` of the current run, and the time of its first sample.
@@ -280,19 +280,58 @@ class _PcmBuffer:
         """
         size = int(seconds * AUDIO_RATE) * 2
         with self._lock:
-            if not size or self._run_time is None or self._fed == self._run_start:
+            if not size or self._time.time is None or self._fed == self._time.start:
                 return b"", None
-            if not self._frozen and (
-                (self._clock() - self._moved_at).total_seconds() < AUDIO_FIRST_SETTLE_S
-            ):
+            if not self._time.settled(self._clock()):
                 return b"", None  # the guess is still moving: wait for it to settle
             begin = self._fed - size
             if self._handed is not None:  # reach back to the audio that no clip has held
                 begin = min(begin, self._handed - int(AUDIO_REACH_BACK_S * AUDIO_RATE) * 2)
-            begin = max(begin, self._run_start, self._first)
-            self._frozen, self._handed = True, self._fed
-            started = self._run_time + self._seconds(begin - self._run_start)
-            return bytes(self._data[begin - self._first :]), started
+            begin = max(begin, self._time.start, self._first)
+            self._time.freeze()
+            self._handed = self._fed
+            return bytes(self._data[begin - self._first :]), self._time.time_at(begin)
+
+
+class _FrameStamper:
+    """The time of each frame of one feed: the picture time, counted in frames from a run time.
+
+    Live video reaches ffmpeg one segment at a time, so the frames of a segment leave the pipe
+    within milliseconds of each other. The time of frame ``n`` of a run is the run time plus
+    ``n`` over the rate (``RunTime``, the rule of the audio), so the frames of one group are
+    ``1/fps`` apart.
+
+    A frame goes to the readers at once, and its time never changes. So the frames before the
+    run time has settled are stamped with the least guess so far (the guess moves down when a
+    group of frames arrives faster than real time). Such a frame is never earlier than its
+    settled time and never later than the moment it left the pipe, minus one frame: the frames
+    of one burst (the start of a feed, or of a new run) get nearly one time, and the error is
+    at most the length of the burst. After the guess has stayed put ``AUDIO_FIRST_SETTLE_S``
+    the run time freezes and every later frame is exactly ``1/fps`` after the one before.
+
+    The times of a feed rise by at least one microsecond from frame to frame, also when the
+    clock goes back. One reader thread calls it: it takes no lock.
+    """
+
+    def __init__(self, fps: float, clock: Callable[[], datetime]) -> None:
+        self._clock = clock
+        self._time = _run_time(fps)
+        self._count = 0  # frames stamped so far
+        self._last: datetime | None = None
+
+    def __call__(self) -> datetime:
+        now = self._clock()
+        index = self._count
+        self._count += 1
+        if self._time.observe(self._count, now):  # the stream skipped: a new run at this frame
+            self._time.start_run(index, self._count, now)
+        if self._time.settled(now):
+            self._time.freeze()
+        stamp = self._time.time_at(index)
+        if self._last is not None and stamp <= self._last:
+            stamp = self._last + _TICK
+        self._last = stamp
+        return stamp
 
 
 READ_SIZE = 65536
@@ -356,6 +395,26 @@ def _pump(
     finally:
         if on_end is not None:
             on_end()
+
+
+def _reap(proc: Any, deadline: float) -> None:
+    """Wait for ``proc`` to end until ``deadline`` (a ``time.monotonic`` value); if it is still
+    alive, kill it and wait for it. A fake without ``wait`` is only killed when it is alive."""
+    wait = getattr(proc, "wait", None)
+    try:
+        if wait is None:
+            if proc.poll() is None:
+                proc.kill()
+            return
+        try:
+            wait(timeout=max(0.0, deadline - time.monotonic()))
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        proc.kill()
+        wait(timeout=CLOSE_WAIT_S)
+    except Exception:  # noqa: BLE001, S110
+        pass
 
 
 class YtDlpStream:
@@ -456,17 +515,17 @@ class YtDlpStream:
     def open_feed(self, fps: float = 1.0) -> FrameFeed:
         """Start one ``ffmpeg`` that writes ``fps`` frames a second and return the feed it fills.
 
-        Each frame gets its time when it leaves the pipe. The feed keeps the newest
-        ``BUFFER_S`` seconds. A second call with the same ``fps`` returns the same feed; a
-        different ``fps`` starts its own process. It runs beside the ``frames`` reader, which
-        is not changed.
+        Each frame gets its picture time (``_FrameStamper``), not the time it leaves the pipe. The
+        feed keeps the newest ``BUFFER_S`` seconds. A second call with the same ``fps`` returns
+        the same feed; a different ``fps`` starts its own process. It runs beside the ``frames``
+        reader, which is not changed.
         """
         if fps <= 0:
             raise StreamError("a frame feed needs a rate above zero")
         feed = self._feeds.get(fps)
         if feed is None:
             feed = FrameFeed(self._clock)
-            cutter = _JpegCutter(self._clock, feed.push)
+            cutter = _JpegCutter(_FrameStamper(fps, self._clock), feed.push)
             self._start(
                 f"feed-{fps:g}",
                 [
@@ -541,24 +600,28 @@ class YtDlpStream:
         )
 
     def close(self) -> None:
-        """Stop every ``ffmpeg``, end every feed (no subscriber runs again) and wait up to a
-        second for each reader thread, which ends when its pipe closes. A process that is still
-        alive after the wait is killed."""
+        """Stop every ``ffmpeg``, end every feed (no subscriber runs again) and leave no process
+        and no thread behind.
+
+        Each process gets ``CLOSE_WAIT_S`` (all together) to end after ``terminate``; one that is
+        still alive is killed, and every process is waited for, so none stays as a zombie. A
+        reader thread ends when its pipe closes, which is when the process is gone: the threads
+        get ``CLOSE_WAIT_S`` in all, not each, and a thread of a dead process ends at once.
+        """
         for feed in self._feeds.values():
             feed.finish()
-        for proc in self._procs.values():
+        procs = list(self._procs.values())
+        for proc in procs:
             try:
                 proc.terminate()
             except Exception:  # noqa: BLE001, S110
                 pass
+        deadline = time.monotonic() + CLOSE_WAIT_S
+        for proc in procs:
+            _reap(proc, deadline)
+        deadline = time.monotonic() + CLOSE_WAIT_S
         for thread in [*self._threads, *(t.thread for t in self._stderr.values())]:
-            thread.join(timeout=1.0)
-        for proc in self._procs.values():
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-            except Exception:  # noqa: BLE001, S110
-                pass
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
         self._procs.clear()
         self._stderr.clear()
         self._feeds.clear()

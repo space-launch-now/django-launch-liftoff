@@ -1,0 +1,103 @@
+"""``RunTime``: the time of the units of one live stream, counted from a run time.
+
+A live stream reaches ffmpeg one segment at a time, so the instant at which a piece of audio or
+a frame leaves the pipe says little about when it was on air: all the frames of a segment leave
+within milliseconds. The time of a unit here is counted in units: the time of the first unit of
+the run plus its index over the rate. The audio (``_PcmBuffer``, a unit is one byte) and the
+frames (``_FrameStamper``, a unit is one frame) use this one rule, so they cannot drift apart.
+
+The run time is a guess: "the newest unit is from this instant" (``observe`` takes the position
+after the newest unit and the wall time: the guess is the wall time minus the units before that
+position). It keeps the least guess until it is *frozen*, and it has stayed put ``first_settle_s``
+before it may freeze (``settled``). After that the time of a unit never changes in its run.
+
+A stall makes the stream time fall behind the wall clock. A catch-up after the stall brings the
+lag down again and nothing is lost. So ``observe`` does not act on a lag over ``max_lag_s`` at
+once: it waits until the lag has stopped shrinking (by ``catch_up_s``) for ``settle_s``, and then
+says that a new run is due (the stream skipped). A group of units that arrives each segment is
+no stall: the lag rises by a segment at each group and falls back by the group.
+
+This module imports no Django, starts no thread and holds no lock: the caller serialises calls.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+__all__ = ["CATCH_UP_S", "RunTime"]
+
+# A fall of the lag by this much shows that a catch-up is going on.
+CATCH_UP_S = 0.2
+
+
+class RunTime:
+    def __init__(
+        self,
+        units_per_s: float,
+        *,
+        max_lag_s: float,
+        settle_s: float,
+        first_settle_s: float,
+        catch_up_s: float = CATCH_UP_S,
+    ) -> None:
+        self._rate = units_per_s
+        self._max_lag_s = max_lag_s
+        self._settle_s = settle_s
+        self._first_settle_s = first_settle_s
+        self._catch_up_s = catch_up_s
+        self.start = 0  # the index of the first unit of the current run
+        self.time: datetime | None = None  # the time of that unit; None before the first guess
+        self.frozen = False
+        self.runs = 1  # how many runs have started
+        self._lag_floor: float | None = None  # the least lag seen since it passed the limit
+        self._lag_since: datetime | None = None  # when the lag last fell, rose, or passed the limit
+        self._moved_at: datetime | None = None  # when the guess of the run last moved
+
+    def span(self, units: int) -> timedelta:
+        return timedelta(seconds=units / self._rate)
+
+    def time_at(self, index: int) -> datetime:
+        """The time of unit ``index`` of the current run. Call ``observe`` first."""
+        assert self.time is not None
+        return self.time + self.span(index - self.start)
+
+    def observe(self, position: int, now: datetime) -> bool:
+        """Take the position after the newest unit, which is on air at ``now`` at the latest.
+
+        Before the freeze the run time moves down to a lower guess. Returns True when the stream
+        has skipped: the lag stayed over the limit without shrinking for ``settle_s``. The caller
+        then chooses the first unit of the new run and calls ``start_run``.
+        """
+        guess = now - self.span(position - self.start)
+        if self.time is None:
+            self.time, self._moved_at = guess, now
+            return False
+        lag_s = (guess - self.time).total_seconds()
+        if lag_s <= self._max_lag_s:
+            self._lag_floor = None
+            if lag_s < 0 and not self.frozen:
+                self.time, self._moved_at = guess, now
+            return False
+        if self._lag_floor is None or lag_s < self._lag_floor - self._catch_up_s:
+            self._lag_floor, self._lag_since = lag_s, now  # a catch-up gets its chance
+            return False
+        assert self._lag_since is not None
+        return (now - self._lag_since).total_seconds() >= self._settle_s
+
+    def start_run(self, start: int, position: int, now: datetime) -> None:
+        """Start a new run whose first unit is ``start``, with the newest unit at ``position``."""
+        self.start = start
+        self.time, self._moved_at = now - self.span(position - start), now
+        self.frozen, self._lag_floor = False, None
+        self.runs += 1
+
+    def settled(self, now: datetime) -> bool:
+        """True when the guess has stayed put for ``first_settle_s`` (or the run is frozen)."""
+        if self.frozen:
+            return True
+        assert self._moved_at is not None
+        return (now - self._moved_at).total_seconds() >= self._first_settle_s
+
+    def freeze(self) -> None:
+        """The time of the units of this run is final."""
+        self.frozen = True
