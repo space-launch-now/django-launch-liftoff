@@ -131,7 +131,10 @@ class LiftoffAdminSettings(SingletonModel):
     prelaunch_live_check_every_s = _seconds(
         "PRELAUNCH_LIVE_CHECK_EVERY_S", "Time between live checks in PRE_LAUNCH."
     )
-    speech_chunk_s = _seconds("SPEECH_CHUNK_S", "Length of one speech chunk.")
+    speech_chunk_s = _seconds(
+        "SPEECH_CHUNK_S",
+        "Time between two listens of the speech witness. A value below 1 acts as 1.",
+    )
     prelaunch_net_move_end_s = _seconds(
         "PRELAUNCH_NET_MOVE_END_S", "In PRE_LAUNCH a NET move beyond this ends the watch."
     )
