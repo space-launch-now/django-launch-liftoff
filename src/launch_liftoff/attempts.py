@@ -7,11 +7,13 @@ frame: it decides whether a watch may start, takes the lease, and finds a live s
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
 from django.db.models import Max
+from django.utils import timezone
 
 from launch_liftoff import conf
 from launch_liftoff.context import Acquisition, StepContext
@@ -43,14 +45,22 @@ __all__ = [
     "take_lease",
 ]
 
+logger = logging.getLogger(__name__)
+
 LEASED = "leased"  # the detail of a step that did not run because another watch holds the lease
+STREAM_ENDED = "stream_ended"
+_CAP_LOGGED: set[tuple[str, int]] = set()  # (launch key, attempt) already logged as capped
 
 
-def may_start_attempt(spec: LaunchSpec, row: LiftoffDetection) -> bool:
+def may_start_attempt(spec: LaunchSpec, row: LiftoffDetection, now: datetime | None = None) -> bool:
     """Plan 12: the latest row is done and the spec asks for a new attempt.
 
     A row that ended ``net_moved`` (D22) allows a new attempt at once:
-    the gap does not apply to it (P25). Every other outcome keeps the gap.
+    the gap does not apply to it (P25). A row that ended ``stream_ended`` (a lost stream) also
+    allows one ``STREAM_LOST_RETRY_AFTER`` after it ended, whatever the NET is, while ``now`` is
+    inside the watch window (up to ``window_end + GRACE``) and the run of lost-stream rows is
+    under ``STREAM_LOST_MAX_ATTEMPTS`` (``_lost_stream_retry``). Every other outcome keeps the gap.
+    ``now`` is the host's clock; without it the rule reads the real clock.
     """
     if row.outcome == "liftoff":
         return False
@@ -61,7 +71,57 @@ def may_start_attempt(spec: LaunchSpec, row: LiftoffDetection) -> bool:
     if row.outcome == "net_moved":
         return True
     ended = row.ended_at or row.last_step_at or row.started_at
-    return spec.net >= ended + conf.get("NEW_ATTEMPT_GAP")
+    if spec.net >= ended + conf.get("NEW_ATTEMPT_GAP"):
+        return True
+    return row.outcome == STREAM_ENDED and _lost_stream_retry(spec, row, ended, now)
+
+
+def _lost_stream_retry(
+    spec: LaunchSpec, row: LiftoffDetection, ended: datetime, now: datetime | None
+) -> bool:
+    """A lost stream: a new attempt after the short wait, inside the window, up to the cap."""
+    now = now or timezone.now()
+    if now < ended + conf.host_only("STREAM_LOST_RETRY_AFTER"):
+        return False
+    if now > spec.window_end + conf.get("GRACE"):
+        return False
+    cap = conf.host_only("STREAM_LOST_MAX_ATTEMPTS")
+    run = _lost_stream_run(spec.key)
+    if run <= cap:
+        return True
+    if (spec.key, row.attempt) not in _CAP_LOGGED:  # due_watches asks each tick; say it once
+        _CAP_LOGGED.add((spec.key, row.attempt))
+        logger.info(
+            "launch %s: no new attempt after attempt %s: the stream was lost %s times in a row "
+            "(cap %s new attempts)",
+            spec.key,
+            row.attempt,
+            run,
+            cap,
+        )
+    return False
+
+
+def _lost_stream_run(key: str) -> int:
+    """The unbroken run of live ``stream_ended`` rows at the newest end of the key's history.
+
+    A kept replay row is skipped (it neither counts nor breaks the run). Any other live outcome,
+    or a row still watching, ends the run.
+    """
+    rows = (
+        LiftoffDetection.objects.filter(launch_key=key)
+        .defer("evidence_sheet")
+        .order_by("-attempt")
+        .iterator()
+    )
+    run = 0
+    for found in rows:
+        if is_replay(found):
+            continue
+        if found.outcome != STREAM_ENDED:
+            break
+        run += 1
+    return run
 
 
 def latest_rows(keys: Sequence[str]) -> dict[str, LiftoffDetection]:

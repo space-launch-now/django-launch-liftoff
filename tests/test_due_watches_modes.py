@@ -110,13 +110,13 @@ def test_a_net_moved_row_still_needs_go_and_the_5_minute_lead(liftoff_settings):
         "scrub",
         "window_closed",
         "stream_refused",
-        "stream_ended",
         "not_live",
         "vision_failed",
         "budget",
         "timeout",
     ],
 )
+# ``stream_ended`` has its own rule: tests/test_attempts_lost_stream.py.
 def test_other_outcomes_keep_the_15_minute_gap(liftoff_settings, outcome):
     s = spec(status=GO)
     row(outcome=outcome, ended_at=NET - timedelta(minutes=14))

@@ -87,6 +87,18 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
+# Settings that the host dict sets and the admin does not show. They have no column on
+# ``LiftoffAdminSettings`` (a new column needs a migration), so they stay out of ``DEFAULTS`` and
+# ``get``; read them with ``host_only``.
+HOST_ONLY_DEFAULTS: dict[str, Any] = {
+    # A lost stream (``stream_ended``) allows a new attempt this long after the row ended, whatever
+    # the NET is, while the launch is inside its watch window.
+    "STREAM_LOST_RETRY_AFTER": timedelta(minutes=2),
+    # At most this many such new attempts for one NET (the run of ``stream_ended`` rows).
+    "STREAM_LOST_MAX_ATTEMPTS": 3,
+}
+
+
 @contextmanager
 def ignore_admin() -> Iterator[None]:
     """Skip the admin row inside the block: read the dict over DEFAULTS, and never touch the row.
@@ -122,6 +134,17 @@ def host_value(name: str) -> Any:
     if name == "ENGINE" and value != ONLY_ENGINE:
         raise engine_error(value)
     return value
+
+
+def host_only(name: str) -> Any:
+    """Return a host-only setting: the host's ``LAUNCH_LIFTOFF`` dict over ``HOST_ONLY_DEFAULTS``.
+
+    No admin row is read, so the value changes with the host settings and a restart.
+    """
+    if name not in HOST_ONLY_DEFAULTS:
+        raise KeyError(f"Unknown LAUNCH_LIFTOFF host-only setting: {name}")
+    user = getattr(settings, "LAUNCH_LIFTOFF", None) or {}
+    return user[name] if name in user else HOST_ONLY_DEFAULTS[name]
 
 
 def prices_to_json(prices: dict[str, dict[str, Any]]) -> dict[str, dict[str, str]]:
