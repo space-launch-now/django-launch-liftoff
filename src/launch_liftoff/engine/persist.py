@@ -67,11 +67,12 @@ from launch_liftoff.store import (
     finish_row,
     held_keys,
     new_row,
+    progress_of,
     release_stream,
     round_money,
 )
 from launch_liftoff.timeutil import iso, parse_iso
-from launch_liftoff.types import Deps, LaunchSpec, LiveStream, Progress, WatchResult
+from launch_liftoff.types import Deps, LaunchSpec, LiveStream, WatchResult
 
 __all__ = [
     "Acquired",
@@ -317,7 +318,8 @@ class WatchRow:
         """Keep the row and build the step context."""
         spec, deps = self._spec, self._deps
         self._row = row
-        svc = ((row.progress or {}).get("extra") or {}).get("svc") or {}
+        extra = progress_of(row)["extra"]
+        svc = extra.get("svc") or {}
         svc["name"] = spec.name
         svc.setdefault("net0", iso(spec.net))
         self._ctx = StepContext(
@@ -329,7 +331,7 @@ class WatchRow:
             attempt=row.attempt,
             base_cost=Decimal(row.cost_usd),
         )
-        saved = ((row.progress or {}).get("extra") or {}).get("engine")
+        saved = extra.get("engine")
         self.saved_engine = dict(saved) if isinstance(saved, dict) else {}
         return None
 
@@ -338,9 +340,9 @@ class WatchRow:
         """Mark the row as the watch of a recording: ``progress.extra["replay"] = True``. Every
         notice of the row then carries ``replay=True``, and a kept row tells itself from a live
         watch. No column: the mark is in the JSON the row already has."""
-        progress = Progress.from_dict(row.progress)
-        progress.extra[REPLAY_KEY] = True
-        row.progress = progress.to_dict()
+        progress = progress_of(row)
+        progress["extra"][REPLAY_KEY] = True
+        row.progress = progress
         row.save(update_fields=["progress"])
 
     @staticmethod
@@ -369,6 +371,12 @@ class WatchRow:
         """The kind of the bound stream (``youtube`` or ``x``), or ``""`` before one is bound."""
         assert self._ctx is not None
         return (self._ctx.svc.get("stream") or {}).get("kind", "")
+
+    @property
+    def saved_calls(self) -> int:
+        """The model calls that the ``calls`` column holds (0 for a new row)."""
+        assert self._row is not None
+        return max(int(self._row.calls or 0), 0)
 
     @property
     def base_cost(self) -> Decimal:
@@ -518,8 +526,11 @@ class WatchRow:
 
     # -- saving -------------------------------------------------------------------------------
 
-    def checkpoint(self, now: datetime, engine: dict[str, Any], cost: Decimal) -> bool:
-        """Save the engine state, the cost and the lease. The row stays ``watching``.
+    def checkpoint(
+        self, now: datetime, engine: dict[str, Any], cost: Decimal, model_calls: int
+    ) -> bool:
+        """Save the engine state, the cost, the model calls and the lease. The row stays
+        ``watching``. ``model_calls`` goes to the ``calls`` column.
 
         The write is an update on the row that is still ``watching``: it never writes over a row
         that another process ended (``row.save()`` would write every field, ``state`` too, and
@@ -527,11 +538,12 @@ class WatchRow:
         end with no notice of its own."""
         row, ctx = self._row, self._ctx
         assert row is not None and ctx is not None
-        progress = Progress.from_dict(row.progress)
-        progress.extra["svc"] = ctx.svc
-        progress.extra["engine"] = engine
+        progress = progress_of(row)
+        progress["extra"]["svc"] = ctx.svc
+        progress["extra"]["engine"] = engine
         fields: dict[str, Any] = {
-            "progress": progress.to_dict(),
+            "progress": progress,
+            "calls": model_calls,
             "last_step_at": now,
             "lease_until": now + timedelta(seconds=LEASE_MIN_S),
             "cost_usd": round_money(cost),
@@ -555,6 +567,7 @@ class WatchRow:
         detail: str,
         engine: dict[str, Any],
         cost: Decimal,
+        model_calls: int,
         call: Call | None = None,
         evidence: Evidence | None = None,
     ) -> bool:
@@ -563,6 +576,7 @@ class WatchRow:
         ``call`` is the liftoff or the scrub call: its frame time becomes ``event_seen_at``, the
         time that the notice shows, and its signals go to the notice. The level of a scrub call
         (``medium`` or ``high``) is kept as the confidence of the row, so the notice shows it.
+        ``model_calls`` is the count of model calls of the watch; it goes to the ``calls`` column.
         ``evidence`` is the picture (kept in ``evidence_sheet``), the reason lines (kept in
         ``progress.extra["reasons"]``) and the commentary (``heard`` and ``speech`` in the same
         place) of the call or of the no-result end.
@@ -570,13 +584,17 @@ class WatchRow:
         row, ctx = self._row, self._ctx
         assert row is not None and ctx is not None
         ctx.svc["detail"] = ctx.svc.get("detail") or detail
-        progress = Progress.from_dict(row.progress)
-        progress.extra["svc"] = ctx.svc
-        progress.extra["engine"] = engine
+        progress = progress_of(row)
+        progress["extra"]["svc"] = ctx.svc
+        progress["extra"]["engine"] = engine
         entry: dict[str, Any] = {"at": iso(now), "ended": outcome, "note": detail}
-        fields: dict[str, Any] = {"last_step_at": now, "cost_usd": round_money(cost)}
+        fields: dict[str, Any] = {
+            "last_step_at": now,
+            "cost_usd": round_money(cost),
+            "calls": model_calls,
+        }
         if call is not None:
-            progress.signals = list(call.signals)
+            progress["signals"] = list(call.signals)
             entry["call"] = {
                 "kind": call.kind,
                 "at": iso(call.at),
@@ -591,10 +609,10 @@ class WatchRow:
         if evidence is not None:
             if evidence.sheet:
                 fields["evidence_sheet"] = evidence.sheet
-            progress.extra[REASONS_KEY] = list(evidence.reasons)
-            progress.extra[HEARD_KEY] = list(evidence.heard)
-            progress.extra[SPEECH_KEY] = [evidence.speech_verdict, evidence.speech_note]
-        fields["progress"] = progress.to_dict()
+            progress["extra"][REASONS_KEY] = list(evidence.reasons)
+            progress["extra"][HEARD_KEY] = list(evidence.heard)
+            progress["extra"][SPEECH_KEY] = [evidence.speech_verdict, evidence.speech_note]
+        fields["progress"] = progress
         fields["evidence"] = [*list(row.evidence or []), entry][-EVIDENCE_KEEP:]
         stream = ctx.svc.get("stream")
         if stream:

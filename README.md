@@ -522,6 +522,21 @@ contract is logged once for each message; after 100 events in a row the watch en
 `vision_failed`. The engine saves `progress["extra"]["engine"]` (name, mode, event number)
 every 15 s; after a restart the watch enters the saved mode with an empty window.
 
+The columns of a detection row, as the modes engine fills them: `launch_key`, `attempt`, `state`
+and `outcome` (the key, the try, `watching` or `done`, and how it ended); `started_at`,
+`last_step_at`, `lease_until` and `ended_at` (the lease moves at each 15 s checkpoint);
+`event_seen_at` and `lag_s` (the frame time of the call and the delay to it); `confidence` (the
+level of a scrub call; a liftoff row has none); `stream_kind` and `stream_url`; `evidence` (the
+last 20 end notes) and `evidence_sheet` (the picture of the call); `cost_usd` (the cost of the
+model calls so far); **`calls`, the count of model calls of the watch** (look, slow look, clock,
+text and speech reads, a failed call too), written at each checkpoint and at the end, live or
+kept replay, and carried over a restart of the same attempt (a restart counts on from the larger of this column and `model_calls`, so the column never goes down); the same number is in
+`progress["extra"]["engine"]["model_calls"]`; and `notify_*` (the one notice and its claim).
+`progress` has two keys: `signals` (the signals of the call, for the notice) and `extra`
+(`svc`, `engine`, `replay`, `reasons`, `heard`, `speech` and the hold keys). The keys of the
+removed rules engine (`mode`, `tiles`, `hold`, `candidate` and the like) are not written to a
+new row; an older row still holds them, nothing reads them, and nothing writes them again.
+
 The default witnesses are the look, the slow look, the clock, the text witness (they need a
 frame feed) and the speech witness (it needs `stream.audio` and `Deps.transcriber`; the
 `whisper` extra is optional). A witness that the stream or the host cannot give is skipped with
