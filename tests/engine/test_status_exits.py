@@ -26,9 +26,10 @@ from launch_liftoff.engine.runner import (
 )
 from launch_liftoff.engine.trees import signals
 from launch_liftoff.engine.witness import Witness
+from launch_liftoff.errors import StreamError
 from launch_liftoff.models import LiftoffDetection
 from launch_liftoff.testing import FakeFrameSource, FakeStream
-from launch_liftoff.timeutil import iso
+from launch_liftoff.timeutil import iso, parse_iso
 from launch_liftoff.types import Deps, LaunchSpec, LiveCheck, StreamRef
 from tests.helpers import NET
 
@@ -954,3 +955,124 @@ def test_a_second_restart_keeps_the_in_flight_time_the_first_one_saved():
 
     saved = LiftoffDetection.objects.get(pk=row.pk).progress["extra"]["engine"]
     assert saved["in_flight_at"] == iso(sec(-4))
+
+
+# Tasks#1952 round 2.
+
+
+class NoStream(Harness):
+    """The first ``waits`` stream searches fail soft and wait; the next one finds it live."""
+
+    def __init__(self, *args, waits=1000, **kwargs):
+        super().__init__(*args, **kwargs)
+        streams = [FakeStream(live_checks=[StreamError("not yet")]) for _ in range(waits)]
+        self.deps.frame_sources[:] = [FakeFrameSource([*streams, FakeStream(live_checks=[LIVE])])]
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_resumed_watch_whose_stream_never_binds_ends_timeout_at_twice_the_limit():
+    from launch_liftoff.live_check import UPCOMING_RECHECK_S
+
+    limit = 4 * UPCOMING_RECHECK_S  # 240 s: the search waits 60 s between tries
+    prior_row()
+    harness = NoStream(
+        -4,
+        params=EngineParams(in_flight_limit_s=limit),
+        in_flight_open=False,
+        statuses=[(-60, "In Flight")],
+        step_s=1.0,
+    )
+
+    result = harness.run()
+
+    row = harness.row()
+    assert result.outcome == "timeout"
+    assert sec(-4 + 2 * limit) <= row.ended_at <= sec(-4 + 2 * limit + 2)  # not before the limit
+    assert [n.kind for n in harness.sent] == ["no_result"]
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_stream_that_binds_inside_the_first_limit_gets_a_full_window_from_the_bind():
+    from launch_liftoff.live_check import UPCOMING_RECHECK_S
+
+    limit = 4 * UPCOMING_RECHECK_S  # 240 s: the search waits 60 s between tries
+    prior_row()
+    harness = NoStream(
+        -4,
+        waits=2,
+        params=EngineParams(in_flight_limit_s=limit),
+        in_flight_open=False,
+        statuses=[(-60, "In Flight")],
+        step_s=1.0,
+    )
+
+    harness.run()
+
+    saved = harness.row().progress["extra"]["engine"]
+    bound = parse_iso(saved["in_flight_at"])
+    assert sec(-4 + UPCOMING_RECHECK_S) <= bound < sec(-4 + limit)  # the bind, not the give-up
+    assert harness.row().ended_at >= bound + timedelta(seconds=limit)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_restart_in_the_middle_keeps_the_first_resume_time():
+    from launch_liftoff.live_check import UPCOMING_RECHECK_S
+
+    limit = 4 * UPCOMING_RECHECK_S  # 240 s: the search waits 60 s between tries
+    row = prior_row()
+
+    class Dies(NoStream):
+        def sleep(self, seconds):
+            super().sleep(seconds)
+            if self.now >= self.die_at:
+                raise RuntimeError("the process died")
+
+    def run(start, die):
+        harness = Dies(
+            start,
+            params=EngineParams(in_flight_limit_s=limit),
+            in_flight_open=False,
+            statuses=[(-60, "In Flight")],
+            step_s=1.0,
+        )
+        harness.die_at = sec(die)
+        with pytest.raises(RuntimeError):
+            harness.run()
+        LiftoffDetection.objects.filter(pk=row.pk).update(lease_until=None)
+
+    run(-4, 0)
+    run(5, 9)  # the second resume starts later; the time of the first one stays
+    saved = LiftoffDetection.objects.get(pk=row.pk).progress["extra"]["engine"]
+    assert saved["resumed_at"] == iso(sec(-4))
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_call_in_the_step_where_the_row_was_lost_is_not_made():
+    """The In Flight pulse checkpoints at once and finds the row ended; the liftoff call that the
+    same step would decide is dropped, and the watch ends with no notice of its own."""
+    from launch_liftoff.store import finish_row
+
+    t = -5
+
+    class Ended(Harness):
+        done = False
+
+        def sleep(self, seconds):
+            super().sleep(seconds)
+            if not self.done and self.now >= sec(t + 19.5):
+                self.done = True
+                finish_row(self.row().pk, self.now, "host_closed", self.deps)
+
+    harness = Ended(
+        -60, statuses=[(t + 20, "In Flight")], looks=[(t + 19, True), (t + 20, True)], step_s=0.5
+    )
+
+    result = harness.run()
+
+    assert result.outcome == "host_closed"
+    assert harness.sent == []
+    assert harness.row().outcome == "host_closed"
