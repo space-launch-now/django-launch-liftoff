@@ -155,10 +155,10 @@ def test_a_wire_pulses_each_second_and_holds_on_for_three_seconds():
     feed = FrameFeed()
     witness = LightWitness(feed, Scripted({22}), now=lambda: at(1000))  # fires at 4.4 s
     pulses = run_frames(witness, feed, 60)  # 12 s
-    assert [t for t, _ in on_states(pulses)] == [float(s) for s in range(12)]
+    # a pulse each second, and one at once on the firing frame (4.4 s); the cadence counts from it
+    assert [t for t, _ in on_states(pulses)] == [*range(5), *(x + 0.4 for x in range(4, 12))]
     assert all(p.witness == p.kind == LIGHT_NAME for p in pulses)
-    states = dict(on_states(pulses))
-    assert [s for s in range(12) if states[float(s)]] == [5, 6, 7]  # 4.4 s + 3.0 s = 7.4 s
+    assert [t for t, on in on_states(pulses) if on] == [4.4, 5.4, 6.4]  # 4.4 s + 3.0 s = 7.4 s
     assert {p.arrived_at for p in pulses} == {at(1000)}
 
 
@@ -200,7 +200,8 @@ def test_a_late_step_reads_every_frame_it_missed_in_order():
     witness = LightWitness(feed, Recorder(), now=lambda: at(0))
     for i in range(12):
         push(feed, i)
-    assert witness.step().frame_at == at(11 * STEP)
+    # ``step`` gives the newest pulse due: pulses fall due at frames 0, 5 and 10 (1.0 s apart)
+    assert witness.step().frame_at == at(10 * STEP)
     assert seen == list(range(12))
 
 

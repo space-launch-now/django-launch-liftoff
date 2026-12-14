@@ -21,14 +21,14 @@ uv:
 dependencies = ["django-launch-liftoff[anthropic,ytdlp,whisper]"]
 
 [tool.uv.sources]
-django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff", tag = "v0.3.2" }
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff", tag = "v0.3.3" }
 ```
 
 Poetry:
 
 ```toml
 [tool.poetry.dependencies]
-django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff.git", tag = "v0.3.2", extras = ["anthropic", "ytdlp", "whisper"] }
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff.git", tag = "v0.3.3", extras = ["anthropic", "ytdlp", "whisper"] }
 ```
 
 The build needs `git` and network access to GitHub. Leave out any extra you do not use.
@@ -59,6 +59,8 @@ python manage.py migrate launch_liftoff
 | `live_check` | The live test of plan 8.3: the source says live, time moves, the start time fits, the newest frame is fresh. |
 | `services` | `due_watches`, `watch_step`, `watch_launch`, `retry_notification`, `retry_event_notification`, `disable_launch`, `enable_launch`, `purge_evidence`, `streams_from_vid_urls`. |
 | `testing` | `RecordedVision`, `FakeStream`, `FakeFrameSource`, `FakeTranscriber`, stub frames. |
+| `api` | The names a host imports, in one place (`from launch_liftoff import api`). Import it after `django.setup()` (in `AppConfig.ready` or later); before that it raises `AppRegistryNotReady`. It does not import the Django admin, so it works without `django.contrib.admin`: a host with the admin imports `LiftoffAdminSettingsAdmin` from `launch_liftoff.admin`. The old paths keep working. |
+| `store`, `attempts`, `context`, `notify` | What both engines share: the row, the lease and the stream search, the step context, the notices. Public names; `engine/persist.py` is the only engine file that imports them. |
 
 ### The `claude` command pool
 
@@ -214,7 +216,7 @@ of model names, each with an `input` and an `output` price of zero or more.
 numbers become the `EngineParams` of a `modes` watch once, when the watch starts, so a change
 applies to the next watch and not to one in progress. The default engine is `modes`. A host that
 must keep the old loop sets `"ENGINE": "rules"` in its `LAUNCH_LIFTOFF` dict before the row is made, or
-changes the row in the admin; a row that already exists keeps its value. `EVENT_LOG_DAYS` and `TRUTH_TAIL_S` are stored but no engine reads them yet.
+changes the row in the admin; a row that already exists keeps its value. A host on the default that never calls `register_modes_engine()` at start-up gets `LiftoffError` ("the modes engine is not built"); call it, or set `ENGINE` to `rules`. `EVENT_LOG_DAYS` and `TRUTH_TAIL_S` are stored but no engine reads them yet.
 
 The Anthropic key and the webhook URL stay in the host's secret store; the admin never holds a
 secret or a prompt.
@@ -416,5 +418,15 @@ The host chooses the engine for each call; nothing in the database selects it.
 ## Tests
 
 `uv run pytest`. No test opens a network connection or starts `yt-dlp` or `ffmpeg`.
+
+`make lint` runs `ruff` and `lint-imports`. The import rules are in `pyproject.toml`
+(`[tool.importlinter]`):
+
+- The engine imports no Django and no persistence module (`engine/persist.py` is the one
+  exception, until Tasks#1861). The rule checks direct imports only: `engine.hook` and
+  `engine.runner` still reach Django through `conf`, `scorer` and `truth`. Tasks#1861 ends this limit.
+- Sources, transcribers and backends import nothing from the engine but its feeds.
+- No import cycles, checked between the siblings of each package. Four named cycles are listed in
+  the file with their owners; the `persist.py` one is the real cycle engine, attempts, engine.
 
 Licence: Apache 2.0.

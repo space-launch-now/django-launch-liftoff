@@ -1,0 +1,230 @@
+"""What both engines do before and while a step runs: the attempt rule, the lease and the stream.
+
+The old engine (``services.py``) and the modes engine (``engine/persist.py``) share these. They
+were private names in ``services.py``; here they are public. Nothing here runs a step or reads a
+frame: it decides whether a watch may start, takes the lease, and finds a live stream.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta
+from typing import Any
+
+from launch_liftoff import conf
+from launch_liftoff.context import Acquisition, StepContext
+from launch_liftoff.engine.hook import MODES
+from launch_liftoff.errors import NotLive, StreamEnded, StreamError, StreamRefused
+from launch_liftoff.live_check import UPCOMING_RECHECK_S, check_live
+from launch_liftoff.models import LiftoffDetection
+from launch_liftoff.notify import breaker_active, notify_refusal, trip_breaker
+from launch_liftoff.store import LEASE_MIN_S, open_streams, release_stream
+from launch_liftoff.timeutil import iso, parse_iso
+from launch_liftoff.types import (
+    RETRYABLE_OUTCOMES,
+    Deps,
+    LaunchSpec,
+    LiveStream,
+    StepResult,
+    StreamRef,
+)
+
+__all__ = [
+    "LEASED",
+    "acquire",
+    "candidates",
+    "globally_enabled",
+    "latest_rows",
+    "live_check_only",
+    "may_start_attempt",
+    "record_failure",
+    "take_lease",
+]
+
+LEASED = "leased"  # the detail of a step that did not run because another watch holds the lease
+
+
+def may_start_attempt(spec: LaunchSpec, row: LiftoffDetection, engine: str | None = None) -> bool:
+    """Plan 12: the latest row is done and the spec asks for a new attempt.
+
+    For the ``modes`` engine a row that ended ``net_moved`` (D22) allows a new attempt at once:
+    the gap does not apply to it (P25). Every other outcome keeps the gap.
+    """
+    if row.outcome == "liftoff":
+        return False
+    if row.outcome in ("disabled", "host_closed"):
+        return True
+    if row.outcome not in RETRYABLE_OUTCOMES:
+        return False
+    if engine == MODES and row.outcome == "net_moved":
+        return True
+    ended = row.ended_at or row.last_step_at or row.started_at
+    return spec.net >= ended + conf.get("NEW_ATTEMPT_GAP")
+
+
+def latest_rows(keys: Sequence[str]) -> dict[str, LiftoffDetection]:
+    latest: dict[str, LiftoffDetection] = {}
+    for row in LiftoffDetection.objects.filter(launch_key__in=keys).order_by(
+        "launch_key", "-attempt"
+    ):
+        latest.setdefault(row.launch_key, row)
+    return latest
+
+
+def globally_enabled() -> bool:
+    return bool(conf.get("ENABLED"))
+
+
+def candidates(spec: LaunchSpec) -> list[StreamRef]:
+    sites = set(conf.get("SITES"))
+    refs = [r for r in spec.streams if r.kind in sites]
+    return sorted(refs, key=lambda r: 0 if r.kind == "youtube" else 1)
+
+
+def record_failure(ctx: StepContext, ref: StreamRef, exc: Exception) -> str:
+    """Note a stream failure. A refusal, an end or a non-live stream is never retried in this
+    watch (the URL goes on the dead list). A refusal also trips the site breaker (plan 8.4).
+    Returns refused, ended, notlive or wait."""
+    svc = ctx.svc
+    dead: list[str] = svc.setdefault("dead", [])
+    kinds: list[str] = svc.setdefault("fail_kinds", [])
+    ctx.notes.append(f"stream {ref.kind} failed: {exc}")
+    if isinstance(exc, StreamRefused):
+        site = exc.site or ref.kind
+        reason = exc.reason or str(exc)
+        svc["refused"] = {"site": site, "reason": reason}
+        if trip_breaker(site, reason, ctx.now):
+            notify_refusal(site, ctx.spec.key, ctx.spec.name, ctx.attempt, ctx.deps)
+        kind = "refused"
+    elif isinstance(exc, StreamEnded):
+        kind = "ended"
+    elif isinstance(exc, NotLive):
+        kind = "notlive"
+    else:  # StreamError: a soft failure; try again next step
+        return "wait"
+    dead.append(ref.url)
+    if kind not in kinds:
+        kinds.append(kind)
+    return kind
+
+
+def acquire(ctx: StepContext) -> Acquisition:
+    """Find a live stream: the open one when its check is not due, else the first that passes."""
+    spec, deps, svc, now = ctx.spec, ctx.deps, ctx.svc, ctx.now
+    dead: list[str] = svc.setdefault("dead", [])
+    kinds: list[str] = svc.setdefault("fail_kinds", [])
+    seen: dict[str, bool] = {"wait": False}
+    details: list[str] = []
+    max_age = float(conf.get("MAX_FRAME_AGE"))
+
+    def probe(stream: LiveStream) -> Any:
+        return check_live(
+            stream,
+            spec,
+            clock=lambda: max(now, deps.clock()),
+            sleep=ctx.sleep,
+            max_frame_age=max_age,
+        )
+
+    def fail(ref: StreamRef, exc: Exception) -> None:
+        details.append(f"{ref.kind}: {exc}")
+        if record_failure(ctx, ref, exc) == "wait":
+            seen["wait"] = True
+
+    cur = open_streams(deps).get(spec.key)
+    if cur is not None:
+        ref, stream = cur
+        last = svc.get("last_live_check")
+        every = float(conf.get("LIVE_CHECK_EVERY"))
+        if last is not None and (now - parse_iso(last)).total_seconds() < every:
+            return Acquisition(stream=stream, ref=ref)
+        try:
+            check = probe(stream)
+            if not check.live:
+                raise NotLive("the stream stopped being live")
+            svc["last_live_check"] = iso(now)
+            svc["lag_s"] = check.lag_s
+            kinds.clear()
+            return Acquisition(stream=stream, ref=ref)
+        except (StreamRefused, StreamEnded, NotLive, StreamError) as exc:
+            open_streams(deps).pop(spec.key, None)
+            stream.close()
+            fail(ref, exc)
+
+    for ref in candidates(spec):
+        if ref.url in dead:
+            continue
+        breaker = breaker_active(ref.kind, now)
+        if breaker is not None:
+            if "refused" not in kinds:
+                kinds.append("refused")
+            svc["refused"] = {"site": ref.kind, "reason": f"breaker until {breaker.until:%H:%M}"}
+            details.append(f"{ref.kind}: breaker active")
+            continue
+        source = next((s for s in deps.frame_sources if s.kind == ref.kind), None)
+        if source is None:
+            details.append(f"{ref.kind}: no frame source")
+            continue
+        try:
+            stream = source.open(ref)
+            try:
+                check = probe(stream)
+            except BaseException:
+                stream.close()
+                raise
+        except (StreamRefused, StreamEnded, NotLive, StreamError) as exc:
+            fail(ref, exc)
+            continue
+        if not check.live:  # upcoming, before NET
+            stream.close()
+            seen["wait"] = True
+            details.append(f"{ref.kind}: upcoming")
+            continue
+        open_streams(deps)[spec.key] = (ref, stream)
+        svc["stream"] = {"kind": ref.kind, "url": ref.url}
+        svc["last_live_check"] = iso(now)
+        svc["lag_s"] = check.lag_s
+        kinds.clear()
+        return Acquisition(stream=stream, ref=ref)
+
+    detail = "; ".join(details)
+    if seen["wait"]:
+        return Acquisition(wait_s=UPCOMING_RECHECK_S, detail=detail or "waiting for the stream")
+    for kind, outcome in (
+        ("refused", "stream_refused"),
+        ("ended", "stream_ended"),
+        ("notlive", "not_live"),
+    ):
+        if kind in kinds:
+            return Acquisition(outcome=outcome, detail=detail)
+    return Acquisition(outcome="not_live", detail=detail or "no usable stream")
+
+
+def take_lease(row: LiftoffDetection, now: datetime) -> bool:
+    """Take the lease with a compare-and-set on the value this process read.
+
+    The write succeeds only while ``lease_until`` still holds what ``row`` read, so two
+    processes that both saw an expired lease cannot both continue: the loser gets False.
+    """
+    seen = row.lease_until
+    new_until = now + timedelta(seconds=LEASE_MIN_S)
+    guard = {"lease_until__isnull": True} if seen is None else {"lease_until": seen}
+    won = LiftoffDetection.objects.filter(pk=row.pk, **guard).update(lease_until=new_until)
+    if won:
+        row.lease_until = new_until
+    return bool(won)
+
+
+def live_check_only(
+    spec: LaunchSpec, deps: Deps, now: datetime, sleep: Callable[[float], None]
+) -> StepResult:
+    """NOTIFY off (plan 11): the live check, then nothing is written."""
+    svc = deps.state.setdefault("off", {}).setdefault(spec.key, {})
+    ctx = StepContext(spec=spec, deps=deps, now=now, sleep=sleep, svc=svc)
+    acq = acquire(ctx)
+    if acq.stream is not None:
+        release_stream(deps, spec.key)
+        return StepResult(True, None, 0.0, detail="live; NOTIFY is off, so nothing was read")
+    if acq.outcome is None:
+        return StepResult(False, None, acq.wait_s, detail=acq.detail)
+    return StepResult(True, acq.outcome, 0.0, detail=acq.detail)
