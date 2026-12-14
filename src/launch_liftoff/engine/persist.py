@@ -23,7 +23,7 @@ from decimal import Decimal
 from typing import Any
 
 from django.db import DatabaseError, IntegrityError, connections, transaction
-from django.db.models import Max
+from django.db.models import Max, Q
 
 from launch_liftoff import conf
 from launch_liftoff.attempts import (
@@ -42,6 +42,7 @@ from launch_liftoff.engine.eventlog import StoredEventWriter
 from launch_liftoff.engine.evidence import Evidence
 from launch_liftoff.engine.hook import MODES
 from launch_liftoff.engine.pulses import Event, Pulse
+from launch_liftoff.engine.statuses import is_in_flight
 from launch_liftoff.models import (
     CallKind,
     LiftoffCall,
@@ -163,6 +164,41 @@ def prune_event_log(now: datetime) -> int:
     return deleted
 
 
+def _resumes_in_flight(spec: LaunchSpec, latest: LiftoffDetection | None) -> bool:
+    """True for a row still ``watching`` of a launch that the host calls not open because it is in
+    flight (or past In Flight, at Payload Deployed): the watch goes on and the limit after In
+    Flight ends it. A launch in flight with no ``watching`` row starts no watch (Tasks#1950)."""
+    return (
+        latest is not None
+        and latest.state == LiftoffDetection.State.WATCHING
+        and is_in_flight(spec.status)
+    )
+
+
+def end_abandoned_rows(own_key: str, now: datetime, deps: Deps) -> int:
+    """End the ``watching`` rows that no process will resume, as ``host_closed`` with no notice.
+
+    The host starts a watch only for an open launch, so the row of a launch that flew while its
+    watch was stopped stays ``watching`` for ever. A row counts as abandoned when its lease has
+    run out and it started more than ``MAX_WATCH_H`` ago: no watch may run that long. The row of
+    ``own_key`` is left to its own watch, which ends it by the limit. Each ``begin`` of a live
+    watch runs this once. Returns how many rows it ended."""
+    cutoff = now - timedelta(hours=float(conf.get("MAX_WATCH_H")))
+    stale = (
+        LiftoffDetection.objects.filter(
+            state=LiftoffDetection.State.WATCHING, started_at__lt=cutoff
+        )
+        .exclude(launch_key=own_key)
+        .filter(Q(lease_until__isnull=True) | Q(lease_until__lte=now))
+        .defer("evidence_sheet")
+    )
+    ended = 0
+    for row in list(stale):
+        end_row(row, row.launch_key, "host_closed", now, deps, "no watch resumed this row")
+        ended += 1
+    return ended
+
+
 CONTENDED = "contended"  # the detail of a begin that lost a race for the key; try next tick
 
 
@@ -216,6 +252,7 @@ class WatchRow:
         if self._replay:
             return self._begin_replay(now)
         spec, deps = self._spec, self._deps
+        end_abandoned_rows(spec.key, now, deps)
         latest = latest_rows([spec.key]).get(spec.key)
         if latest is not None and latest.state == LiftoffDetection.State.DONE:
             if latest.outcome in ("liftoff", "scrub"):
@@ -225,7 +262,7 @@ class WatchRow:
                 return Refused(latest.outcome, "already done")
         if self.switched_off(spec):
             return self._ended(end_row(latest, spec.key, "disabled", now, deps, "switched off"))
-        if not spec.open:
+        if not spec.open and not _resumes_in_flight(spec, latest):
             host = "the host closed the launch"
             return self._ended(end_row(latest, spec.key, "host_closed", now, deps, host))
         if conf.notify_mode() == "off":
