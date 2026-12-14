@@ -27,6 +27,7 @@ __all__ = [
     "HeardWord",
     "SpeechReader",
     "find_quote",
+    "group_words",
     "token",
     "transcript_lines",
 ]
@@ -58,12 +59,9 @@ def token(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
-def transcript_lines(words: Sequence[HeardWord], now: datetime) -> str:
-    """One line for each stretch of speech, oldest first: ``[12 s ago] And liftoff.``
-
-    A line ends at a pause of a second or more, or after 30 words; the number is how long
-    ago its last word ended, as ``transcript_prompt`` asks.
-    """
+def group_words(words: Sequence[HeardWord]) -> list[list[HeardWord]]:
+    """The words as stretches of speech, oldest first. A stretch ends at a pause of a second or
+    more, or after 30 words."""
     lines: list[list[HeardWord]] = []
     for word in words:
         if (
@@ -74,10 +72,19 @@ def transcript_lines(words: Sequence[HeardWord], now: datetime) -> str:
             lines[-1].append(word)
         else:
             lines.append([word])
+    return lines
+
+
+def transcript_lines(words: Sequence[HeardWord], now: datetime) -> str:
+    """One line for each stretch of speech, oldest first: ``[12 s ago] And liftoff.``
+
+    A line ends at a pause of a second or more, or after 30 words (``group_words``); the number
+    is how long ago its last word ended, as ``transcript_prompt`` asks.
+    """
     return "\n".join(
         f"[{max(0.0, (now - line[-1].end).total_seconds()):.0f} s ago] "
         + " ".join(w.text for w in line)
-        for line in lines
+        for line in group_words(words)
     )
 
 
