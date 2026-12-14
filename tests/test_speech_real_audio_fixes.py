@@ -232,12 +232,13 @@ def test_the_witness_hears_a_count_once_and_each_step_gives_the_model_one_new_wi
     ]
     ten_nine_eight = [
         fw_segment(
-            1.0,
-            4.0,
-            [fw_word(1.0, 1.4, " ten,"), fw_word(2.0, 2.4, " nine,"), fw_word(3.0, 3.4, " eight,")],
+            3.0,
+            6.0,
+            [fw_word(3.0, 3.4, " ten,"), fw_word(4.0, 4.4, " nine,"), fw_word(5.0, 5.4, " eight,")],
         ),
     ]
-    # Windows of step 1 start at 0, 5, 10, 15, 20 s; the window at 20 s hears the count.
+    # Windows of step 1 start at 0, 5, 10, 15, 20 s; the window at 20 s hears the count in its
+    # zone (22.5 s on, Tasks#1948): the model hears it at 3 to 5 s of the window.
     model = FakeModel([[], [], [], [], ten_nine_eight, count, [], []])
     transcriber = transcriber_for(model)
     steps = {"n": 0}

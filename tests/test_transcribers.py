@@ -97,8 +97,17 @@ def test_a_repeat_more_than_the_gap_apart_is_kept():
     assert [w.text for s in segments for w in s.words] == ["three,", "two", "two"]
 
 
-def test_a_different_word_at_the_same_time_is_kept():
+def test_a_different_word_at_the_same_time_from_the_next_window_is_not_a_second_word():
+    # The second window hears "too" at 7.0 s, where the first heard "two": the zone of the first
+    # window runs to 7.5 s, so one word comes out for the one spoken word (Tasks#1948).
     second = [fw_segment(2.0, 2.4, [fw_word(2.0, 2.4, " too")])]
+    model = FakeModel([FIRST_WINDOW, second])
+    segments = transcriber_for(model).transcribe(wav_clip(15))
+    assert [w.text for s in segments for w in s.words] == ["three,", "two"]
+
+
+def test_a_different_word_after_the_seam_is_kept():
+    second = [fw_segment(2.6, 3.0, [fw_word(2.6, 3.0, " too")])]  # 7.6 s: a word of its own
     model = FakeModel([FIRST_WINDOW, second])
     segments = transcriber_for(model).transcribe(wav_clip(15))
     assert [w.text for s in segments for w in s.words] == ["three,", "two", "too"]
