@@ -87,7 +87,7 @@ from launch_liftoff.engine.pulses import Event, Pulse, Sequencer
 from launch_liftoff.engine.registry import WitnessFactory, WitnessRegistry
 from launch_liftoff.engine.speech_read import HeardWord
 from launch_liftoff.engine.spend import SpendMeter
-from launch_liftoff.engine.statuses import IN_FLIGHT, launch_status_name
+from launch_liftoff.engine.statuses import IN_FLIGHT, is_in_flight
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
 from launch_liftoff.engine.trees import countdown, hold, prelaunch, signals
 from launch_liftoff.engine.witness import ERROR_KIND, WitnessGroup
@@ -683,6 +683,7 @@ class _Watch:
         self._tree_messages: set[str] = set()
         self._done_logged = False
         self._is_shut = False
+        self._row_lost = False
         self._witnesses_stopped = False
 
     # -- set up and shut down -------------------------------------------------------------
@@ -768,12 +769,16 @@ class _Watch:
             self._shutdown()
 
     def _step(self, spec: LaunchSpec | None, now: datetime) -> _Ending | None:
+        if self._row_lost:
+            # The row is done (ended by another process). Ending it here writes nothing and the
+            # claim sends no second notice.
+            return _Ending("host_closed", "the row was ended by another process")
         if spec is None:
             return _Ending("host_closed", "the host dropped the launch")
         if not spec.open:
             # A host that has no "open" for a launch in flight (it flew) still lets the limit after
             # In Flight run (Tasks#1950): the watch ends by a call or by that limit, not here.
-            if launch_status_name(spec.status) != IN_FLIGHT:
+            if not is_in_flight(spec.status):
                 return _Ending("host_closed", "the host closed the launch")
         ending = self._check_limits(spec, now)
         if ending is not None:
@@ -781,6 +786,7 @@ class _Watch:
         ending = self._ensure_stream(spec, now)
         if ending is not None:
             return ending
+        self._note_in_flight_record(spec, max(now, self._clock()))  # after the search (it sleeps)
         now = max(now, self._clock())  # the live check may have slept
         self._put_loop_pulses(spec, now)
         ending = self._decide()
@@ -979,6 +985,17 @@ class _Watch:
         """Start the limit of D34 at the frame time of the first In Flight pulse."""
         if self._in_flight_at is None and signals.in_flight_seen(pulse):
             self._in_flight_at = pulse.frame_at
+            self._checkpoint(pulse.frame_at)  # saved at once: a restart keeps the time
+
+    def _note_in_flight_record(self, spec: LaunchSpec, now: datetime) -> None:
+        """A watch that starts or resumes on a launch already in flight saw no In Flight pulse (the
+        first sample is a baseline) and may have no saved time. Its limit counts from the first
+        step with a bound stream, when a look is possible: the stream search can sleep longer than
+        the limit. The time is saved at once, so a process that dies early cannot reset the limit
+        at each restart (Tasks#1952)."""
+        if self._in_flight_at is None and self._stream is not None and is_in_flight(spec.status):
+            self._in_flight_at = now
+            self._checkpoint(now)
 
     def _decide(self) -> _Ending | None:
         final: Call | None = None  # the liftoff or scrub call that ends the row
@@ -1253,7 +1270,8 @@ class _Watch:
         return record
 
     def _checkpoint(self, now: datetime) -> None:
-        self._row.checkpoint(now, self._engine_state(now), self._meter.cost)
+        if not self._row.checkpoint(now, self._engine_state(now), self._meter.cost):
+            self._row_lost = True  # another process ended the row; the next step ends this watch
         self._next_checkpoint = now + timedelta(seconds=CHECKPOINT_EVERY_S)
 
 
