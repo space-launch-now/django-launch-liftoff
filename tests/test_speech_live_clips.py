@@ -118,7 +118,6 @@ class Sim:
             clock=self.clock,
             sleep=lambda _s: None,
             timeout=1.0,
-            warmup_s=0.0,
         )
         self.stream._procs["audio"] = object()  # the audio process is a fake: no ffmpeg starts
 

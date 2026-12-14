@@ -11,15 +11,12 @@ Install the extra: ``pip install django-launch-liftoff[ytdlp]`` (and put ``ffmpe
   ``stdout`` and ``stderr``. ``popen(args, **kw)`` starts a long ``ffmpeg`` process. Tests inject
   fakes for both, so no process starts in a test.
 
-Frames come from one background ``ffmpeg`` that writes a JPEG every ``FRAME_EVERY_S`` seconds
-into a rolling buffer. Audio comes from a second ``ffmpeg`` that writes 16 kHz mono PCM into a
-rolling buffer. ``frames`` and ``audio`` read the buffers and wait for nothing but the first
-frame.
+Audio comes from a background ``ffmpeg`` that writes 16 kHz mono PCM into a rolling buffer;
+``audio`` reads it.
 
-The modes engine uses ``open_feed(fps)``: its own ``ffmpeg`` at ``fps`` frames a second, a
-``FrameFeed`` that it fills. ``frames`` keeps the 5 s reader that the removed rules engine used,
-and stamps each frame with the time it leaves the pipe. A frame of a feed gets its picture time,
-counted in frames from a run time by the rule that the audio uses (``RunTime``).
+The modes engine reads frames through ``open_feed(fps)``: its own ``ffmpeg`` at ``fps`` frames a
+second, a ``FrameFeed`` that it fills. A frame of a feed gets its picture time, counted in
+frames from a run time by the rule that the audio uses (``RunTime``).
 
 The ``ffmpeg`` of each feed and of the audio is watched (``sources/reader.py``, Tasks#1956): an end
 or a stall is logged, the process is opened again when it ended, and ``audio()`` and the feeds say
@@ -35,7 +32,6 @@ import subprocess
 import threading
 import time
 import wave
-from collections import deque
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -46,8 +42,6 @@ from launch_liftoff.sources.reader import Child, Reader, StderrTail
 from launch_liftoff.sources.runtime import RunTime
 from launch_liftoff.types import AudioClip, Frame, LiveCheck, LiveStream, StreamRef
 
-FRAME_EVERY_S = 5.0
-BUFFER_FRAMES = 40
 AUDIO_RATE = 16000
 AUDIO_BUFFER_S = 150
 # The three limits below are the time rule of the audio and of the frames of a feed (``RunTime``).
@@ -74,7 +68,6 @@ FRAME_SLEW = 0.05
 AUDIO_REACH_BACK_S = 10.0
 
 YTDLP_TIMEOUT_S = 60.0
-WARMUP_S = 25.0
 # ``close`` gives each ffmpeg this long (all of them together) to end after ``terminate``, and
 # each reader thread (all together) this long to see the end of its pipe. A process that is still
 # alive then is killed and waited for.
@@ -219,26 +212,6 @@ class _JpegCutter:
             jpeg = self._pending[start : end + 2]
             self._pending = self._pending[end + 2 :]
             self._on_frame(Frame(jpeg=jpeg, taken_at=self._stamp()))
-
-
-class _JpegBuffer:
-    """Keep the newest frames of a JPEG byte stream (the old ``frames`` path)."""
-
-    def __init__(self, clock: Callable[[], datetime], keep: int = BUFFER_FRAMES):
-        self._lock = threading.Lock()
-        self.frames: deque[Frame] = deque(maxlen=keep)
-        self._cutter = _JpegCutter(clock, self._add)
-
-    def _add(self, frame: Frame) -> None:
-        with self._lock:
-            self.frames.append(frame)
-
-    def feed(self, chunk: bytes) -> None:
-        self._cutter.feed(chunk)
-
-    def snapshot(self) -> list[Frame]:
-        with self._lock:
-            return list(self.frames)
 
 
 class _PcmBuffer:
@@ -452,21 +425,19 @@ class YtDlpStream:
         clock: Callable[[], datetime],
         sleep: Callable[[float], None],
         timeout: float,
-        warmup_s: float,
         supervise: bool = True,
     ):
         self.ref = ref
         self._ytdlp, self._ffmpeg = ytdlp, ffmpeg
         self._runner, self._popen = runner, popen
         self._clock, self._sleep = clock, sleep
-        self._timeout, self._warmup_s = timeout, warmup_s
+        self._timeout = timeout
         self._supervise = supervise
         self._url: str | None = None
         self._url_lock = threading.Lock()  # only ever held for a read or a write of ``_url``
         self._resolve_lock = threading.Lock()  # one ``yt-dlp`` call for an address at a time
         self._reg_lock = threading.Lock()  # the lists of processes and threads below
         self._readers: dict[str, Reader] = {}
-        self._video = _JpegBuffer(clock)
         self._pcm = _PcmBuffer(clock=clock)
         self._procs: dict[str, Any] = {}
         self._stderr: dict[str, StderrTail] = {}
@@ -612,21 +583,12 @@ class YtDlpStream:
         reader.start()
         self._readers[name] = reader
 
-    def _start_video(self) -> None:
-        fps = f"fps=1/{FRAME_EVERY_S:g},scale=640:-2"
-        self._start(
-            "video",
-            ["-an", "-vf", fps, "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", "-"],
-            self._video.feed,
-        )
-
     def open_feed(self, fps: float = 1.0) -> FrameFeed:
         """Start one ``ffmpeg`` that writes ``fps`` frames a second and return the feed it fills.
 
         Each frame gets its picture time (``_FrameStamper``), not the time it leaves the pipe. The
         feed keeps the newest ``BUFFER_S`` seconds. A second call with the same ``fps`` returns
-        the same feed; a different ``fps`` starts its own process. It runs beside the ``frames``
-        reader, which is not changed.
+        the same feed; a different ``fps`` starts its own process.
         """
         if fps <= 0:
             raise StreamError("a frame feed needs a rate above zero")
@@ -680,15 +642,6 @@ class YtDlpStream:
 
         reader = self._reader("audio", "audio", args, sink, on_new_run=self._pcm.reopen)
         self._begin("audio", reader)
-
-    def _exit_error(self, name: str) -> Exception | None:
-        proc = self._procs.get(name)
-        if proc is None or proc.poll() is None:
-            return None
-        tail = self._stderr.get(name)
-        stderr = tail.text(wait_s=1.0) if tail is not None else ""
-        error = classify_error(stderr, self.site)
-        return error if isinstance(error, StreamRefused) else StreamEnded("ffmpeg has stopped")
 
     def audio(self, seconds: float) -> AudioClip | None:
         self._start_audio()
@@ -766,7 +719,6 @@ class YtDlpFrameSource:
         clock: Callable[[], datetime] | None = None,
         sleep: Callable[[float], None] = time.sleep,
         timeout: float = YTDLP_TIMEOUT_S,
-        warmup_s: float = WARMUP_S,
         supervise: bool = True,
     ):
         self.kind = kind
@@ -778,7 +730,6 @@ class YtDlpFrameSource:
             "clock": clock or (lambda: datetime.now(UTC)),
             "sleep": sleep,
             "timeout": timeout,
-            "warmup_s": warmup_s,
             "supervise": supervise,
         }
 

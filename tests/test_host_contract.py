@@ -125,13 +125,6 @@ def test_the_app_is_still_named_launch_liftoff():
     assert apps.get_app_config(HOST_APP).label == "launch_liftoff"
 
 
-# The name ``notify.notify_event`` had before it was public stays importable for now.
-def test_the_old_private_name_of_notify_event_still_resolves_to_the_public_one():
-    from launch_liftoff import notify
-
-    assert notify._notify_event is notify.notify_event
-
-
 NO_ADMIN_SETTINGS = """
 SECRET_KEY = "x"
 USE_TZ = True

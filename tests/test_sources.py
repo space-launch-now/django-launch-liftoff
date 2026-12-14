@@ -248,7 +248,7 @@ def test_ytdlp_never_uses_a_cookie_proxy_login_header_or_user_agent_option():
 
     stream = stream_for(runner, popen)
     stream.live_check()
-    stream._start_video()
+    stream.open_feed(1.0)
     stream._start_audio()
     banned = ("cookie", "proxy", "user", "pass", "login", "header", "agent", "referer", "netrc")
     every_arg = [a for call in [*(c[0] for c in runner.calls), *popen_args] for a in call]
