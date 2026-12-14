@@ -586,7 +586,14 @@ def test_any_http_4xx_but_404_is_a_refusal_and_is_never_tried_again(rig, text):
     assert len(r.procs) == 3
 
 
-@pytest.mark.parametrize("text", ["Server returned 404 Not Found", "HTTP Error 404: Not Found"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Server returned 404 Not Found",
+        "HTTP Error 404: Not Found",
+        "HTTP Error 408: Request Timeout",
+    ],
+)
 def test_a_404_is_not_a_refusal_a_live_segment_can_be_gone_for_a_moment(rig, text):
     r = rig()
     r.proc("feed-1").die(1, f"[https @ 0x1] {text}")
@@ -690,3 +697,31 @@ def test_a_yt_dlp_call_for_a_new_address_does_not_hold_the_address_lock_and_serv
     for t in threads:
         t.join(5.0)
     assert len(calls) == 1 and results == ["https://media.invalid/n1.m3u8"] * 2
+
+
+def test_a_bare_query_and_an_ipv6_zone_are_scrubbed():
+    text = scrub("GET ?expire=1&sig=SECRET failed; peer fe80::1%eth0 gone; [fe80::2%en1]:443 down")
+    for leak in ("SECRET", "expire", "eth0", "en1", "fe80"):
+        assert leak not in text, text
+
+
+def test_a_fault_while_an_end_is_handled_still_ends_in_a_next_try_never_a_stuck_reader(rig):
+    r = rig()
+    reader = r.reader("feed-1")
+    real = r.stream._unregister
+    boom = {"left": 1}
+
+    def failing(name, child):
+        if boom["left"]:
+            boom["left"] -= 1
+            raise RuntimeError("bug with https://cdn.example.invalid/x")
+        real(name, child)
+
+    reader._retire = lambda child: failing("feed-1", child)
+    r.proc("feed-1").die(1, TLS_TEXT)
+    r.check("feed-1")
+    assert reader.child is None and reader._retry_at is not None  # a next try is due
+    assert reader.health().state == STALLED
+    r.at(RESTART_PAUSES_S[0])
+    r.check("feed-1")
+    assert reader.child is not None  # opened again

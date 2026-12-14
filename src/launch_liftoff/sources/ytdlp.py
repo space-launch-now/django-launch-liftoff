@@ -120,10 +120,13 @@ _HTTP_4XX = re.compile(r"(?:server returned|http error)[: ]*(4\d\d|4xx)")
 
 
 def _http_refusal(lowered: str) -> str | None:
-    """The code of an HTTP 4xx in ``lowered`` that is a refusal: every 4xx but 404, because a live
-    segment can be gone for a moment. ``4xx`` is ffmpeg's line for a 4xx it has no name for."""
+    """The code of an HTTP 4xx in ``lowered`` that is a refusal: every 4xx but 404 (a live segment
+    can be gone for a moment) and 408 (a time-out). ``4xx`` is ffmpeg's line for a 4xx it has no
+    name for: in ffmpeg 7.1 a 408, a 410 and a 429-like code all come as that one line, which
+    cannot be told apart, so it stays a refusal. Only text that names 408 (yt-dlp's ``HTTP Error
+    408``) is retried."""
     for code in _HTTP_4XX.findall(lowered):
-        if code != "404":
+        if code not in ("404", "408"):
             return f"http {code}"
     return None
 

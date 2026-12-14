@@ -97,9 +97,10 @@ _IPV6 = re.compile(
     + _H
     + r"(?::"
     + _H
-    + r"){0,6})?)\]?(?::\d+)?(?![\w:])"
+    + r"){0,6})?)\]?(?:%[\w.-]+)?(?::\d+)?(?![\w:])"
 )
 # ``[youtube] AbCdEfGhIjK: Downloading ...``: the id names the video.
+_QUERY = re.compile(r"(?<![\w/])\?[^\s'\"]+")  # a query with no host before it
 _EXTRACTOR_ID = re.compile(r"(\[[A-Za-z0-9:_-]+\]\s+)[\w-]{8,}(?=:)")
 
 
@@ -109,7 +110,7 @@ def scrub(text: str, limit: int = STDERR_SHOWN) -> str:
     ``limit`` characters."""
     line = " ".join((text or "").split())
     line = _EXTRACTOR_ID.sub(r"\1<id>", line)
-    for pattern in (_URL, _IPV6, _IPV4, _HOST):
+    for pattern in (_URL, _IPV6, _IPV4, _HOST, _QUERY):
         line = pattern.sub("<address>", line)
     return line[-limit:]
 
@@ -383,17 +384,24 @@ class Reader:
     def _ended(self, now: datetime, code: Any, *, quiet: float | None = None) -> None:
         """The process is gone (``poll`` reaped it, or ``stop_process`` did). Say why, drop its
         pipes, and open it again or give up."""
-        child = self._child
-        self._settle_tries()
-        text = child.stderr_text(wait_s=1.0) if child is not None else ""
-        self._drop_child()
-        cause = scrub(text)
         what = (
             f"ffmpeg exit {code}"
             if quiet is None
             else f"no data for {quiet:.0f} s, ffmpeg stopped (exit {code})"
         )
-        self._lost(now, what + (f": {cause}" if cause else ""), refused=self._refused(text))
+        try:
+            child = self._child
+            self._settle_tries()
+            text = child.stderr_text(wait_s=1.0) if child is not None else ""
+            self._drop_child()
+            cause = scrub(text)
+            what += f": {cause}" if cause else ""
+            refused = self._refused(text)
+        except Exception as exc:  # noqa: BLE001  never leave no child and no retry time
+            self._child = None  # whatever was dropped half way
+            what += f" (the check of the end failed: {type(exc).__name__})"
+            refused = False
+        self._lost(now, what, refused=refused)
 
     def _lost(self, now: datetime, what: str, *, refused: bool = False) -> None:
         since = self._since or self._last_unit or self._opened_at or now
