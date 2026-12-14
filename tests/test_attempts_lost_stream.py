@@ -152,14 +152,20 @@ def test_another_outcome_breaks_the_run_and_resets_the_count():
     assert not may_start_attempt(spec(), latest(), ended + WAIT)
 
 
-def test_a_kept_replay_row_is_not_counted_and_does_not_break_the_run():
+def test_a_kept_replay_row_is_not_counted():
     ended = NET + timedelta(minutes=1)
-    row(attempt=1, ended_at=ended)
-    row(attempt=2, ended_at=ended)
-    row(attempt=3, ended_at=ended)
+    for n in (1, 2, 3):
+        row(attempt=n, ended_at=ended)
     row(attempt=4, ended_at=ended, replay=True)  # would be the 4th: it is not counted
-    row(attempt=5, outcome="liftoff", ended_at=ended, replay=True)  # does not break the run
     assert may_start_attempt(spec(), LiftoffDetection.objects.get(attempt=3), ended + WAIT)
+
+
+def test_a_kept_replay_row_does_not_break_the_run():
+    ended = NET + timedelta(minutes=1)
+    for n in (1, 2, 3, 4):
+        row(attempt=n, ended_at=ended)  # a run of 4: over the cap
+    row(attempt=5, outcome="net_moved", ended_at=ended, replay=True)  # newest, but a replay
+    assert not may_start_attempt(spec(), LiftoffDetection.objects.get(attempt=4), ended + WAIT)
 
 
 @pytest.mark.parametrize("outcome", ["stream_refused"])
@@ -202,3 +208,12 @@ def test_due_watches_starts_a_lost_stream_again_after_2_minutes(liftoff_settings
     for now, due in ((ended + timedelta(seconds=60), []), (ended + timedelta(seconds=150), [s])):
         monkeypatch.setattr(attempts.timezone, "now", lambda now=now: now)
         assert due_watches([s], now) == due
+
+
+def test_a_host_closed_row_breaks_the_run():
+    ended = NET + timedelta(minutes=1)
+    for n in (1, 2, 3):
+        row(attempt=n, ended_at=ended)
+    row(attempt=4, outcome="host_closed", ended_at=ended)
+    row(attempt=5, ended_at=ended)
+    assert may_start_attempt(spec(), latest(), ended + WAIT)  # a run of 1, not 4
