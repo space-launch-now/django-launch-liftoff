@@ -159,6 +159,80 @@ def test_the_api_imports_without_the_admin_app(tmp_path):
 
 
 def test_the_api_needs_django_setup_first(tmp_path):
-    done = run_python(tmp_path, "import launch_liftoff.api")
+    # The import itself is lazy now; the first read of a model name needs the app registry.
+    done = run_python(tmp_path, "import launch_liftoff.api as api; api.LiftoffEvent")
     assert done.returncode != 0
     assert "AppRegistryNotReady" in done.stderr
+
+
+HEAVY = [
+    "PIL",
+    "numpy",
+    "cv2",
+    "faster_whisper",
+    "yt_dlp",
+    "launch_liftoff.engine.runner",
+    "launch_liftoff.testing",
+    "launch_liftoff.sheet",
+    "launch_liftoff.engine.strip",
+]
+
+# What a host does at start-up: import ``hook`` from the API and register an engine.
+HOST_READY = """
+import django; django.setup()
+{body}
+import sys
+heavy = {heavy!r}
+print(repr(sorted(k for k in sys.modules if any(k == h or k.startswith(h + ".") for h in heavy))))
+"""
+
+
+def loaded_heavy(tmp_path, body):
+    done = run_python(tmp_path, HOST_READY.format(body=body, heavy=HEAVY))
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+def test_importing_the_api_loads_no_heavy_module(tmp_path):
+    assert loaded_heavy(tmp_path, "import launch_liftoff.api") == "[]"
+
+
+def test_the_host_start_up_loads_no_heavy_module(tmp_path):
+    body = (
+        "from launch_liftoff.api import hook\n"
+        "hook.register_engine(hook.MODES, lambda *a, **k: None)\n"
+        "from launch_liftoff import api\n"
+        "api.conf, api.hook, api.statuses"
+    )
+    assert loaded_heavy(tmp_path, body) == "[]"
+
+
+def test_a_heavy_name_loads_its_module_on_first_read(tmp_path):
+    out = loaded_heavy(tmp_path, "from launch_liftoff import api; api.make_runner")
+    assert "launch_liftoff.engine.runner" in out
+
+
+def test_dir_lists_every_public_name():
+    assert set(api.__all__) <= set(dir(api))
+
+
+def test_an_unknown_name_raises_attribute_error_with_the_module_name():
+    with pytest.raises(AttributeError, match="launch_liftoff.api"):
+        api.no_such_name  # noqa: B018
+
+
+def test_star_import_gives_every_public_name():
+    scope: dict = {}
+    exec("from launch_liftoff.api import *", scope)  # noqa: S102
+    assert set(api.__all__) <= set(scope)
+
+
+def test_a_patch_at_the_home_module_is_seen_through_the_api(monkeypatch):
+    from launch_liftoff.engine import runner
+
+    before = api.make_runner
+    sentinel = object()
+    monkeypatch.setattr(runner, "make_runner", sentinel)
+    assert api.make_runner is sentinel
+    monkeypatch.undo()
+    assert api.make_runner is before
