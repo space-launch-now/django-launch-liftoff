@@ -19,6 +19,7 @@ __all__ = [
     "event_notification",
     "finish_and_notify",
     "lag_note",
+    "notify_event",
     "retry_event_notification",
     "retry_notification",
 ]
@@ -83,12 +84,12 @@ def _claim_and_send(
     return True
 
 
-def _svc_of(row: LiftoffDetection) -> dict[str, Any]:
+def svc_of(row: LiftoffDetection) -> dict[str, Any]:
     return ((row.progress or {}).get("extra") or {}).get("svc") or {}
 
 
 def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Notification:
-    svc = _svc_of(row)
+    svc = svc_of(row)
     detail = ""
     if kind == "no_result":
         detail = svc.get("detail") or NO_RESULT_REASONS.get(row.outcome or "", row.outcome or "")
@@ -121,9 +122,9 @@ def finish_and_notify(detection: LiftoffDetection | int, deps: Deps) -> bool:
         return False
     if row.outcome == "stream_refused":
         # The site breaker sends one notice per site per period. This row adds none.
-        site = (_svc_of(row).get("refused") or {}).get("site") or row.stream_kind
+        site = (svc_of(row).get("refused") or {}).get("site") or row.stream_kind
         if site:
-            _notify_refusal(site, row.launch_key, _svc_of(row).get("name", ""), row.attempt, deps)
+            notify_refusal(site, row.launch_key, svc_of(row).get("name", ""), row.attempt, deps)
         LiftoffDetection.objects.filter(pk=pk, notify_claimed_at__isnull=True).update(
             notify_kind="no_result", notify_error="covered by the site breaker notice"
         )
@@ -174,7 +175,7 @@ def _store_hold_signals(
 
 def event_notification(event: LiftoffEvent) -> Notification:
     detection = event.detection
-    svc = _svc_of(detection)
+    svc = svc_of(detection)
     return Notification(
         kind="hold",
         launch_key=detection.launch_key,
@@ -189,7 +190,7 @@ def event_notification(event: LiftoffEvent) -> Notification:
     )
 
 
-def _notify_event(
+def notify_event(
     event_id: int,
     deps: Deps,
     *,
@@ -214,22 +215,25 @@ def _notify_event(
     )
 
 
+_notify_event = notify_event  # the name before it was public; tests and ``services`` still use it
+
+
 def retry_event_notification(event_id: int, deps: Deps) -> bool:
     """A person runs this. Clear the claim and send the hold notice once more, signals kept."""
     LiftoffEvent.objects.filter(pk=event_id).update(
         notify_claimed_at=None, notified_at=None, notify_error=""
     )
-    return _notify_event(event_id, deps)
+    return notify_event(event_id, deps)
 
 
 # --- The site breaker (plan 8.4) ---------------------------------------------------------------
 
 
-def _breaker_active(site: str, now: datetime) -> LiftoffSiteBreaker | None:
+def breaker_active(site: str, now: datetime) -> LiftoffSiteBreaker | None:
     return LiftoffSiteBreaker.objects.filter(site=site, until__gt=now).first()
 
 
-def _trip_breaker(site: str, reason: str, now: datetime) -> bool:
+def trip_breaker(site: str, reason: str, now: datetime) -> bool:
     """Start a breaker period for the site. False when a period is already running."""
     until = now + timedelta(hours=float(conf.get("REFUSAL_BREAKER_H")))
     with transaction.atomic():
@@ -252,7 +256,7 @@ def _trip_breaker(site: str, reason: str, now: datetime) -> bool:
     return True
 
 
-def _notify_refusal(site: str, key: str, name: str, attempt: int, deps: Deps) -> bool:
+def notify_refusal(site: str, key: str, name: str, attempt: int, deps: Deps) -> bool:
     breaker = LiftoffSiteBreaker.objects.filter(site=site).first()
     if breaker is None:
         return False
