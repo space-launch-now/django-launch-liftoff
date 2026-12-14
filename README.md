@@ -254,7 +254,7 @@ the row), so its own `--notify` and `ENABLED` always apply.
 
 ### A new attempt
 
-`attempts.may_start_attempt(spec, row, now=None)` decides whether a launch whose latest row is
+`attempts.may_start_attempt(spec, row, now)` decides whether a launch whose latest row is
 done gets a new attempt (`due_watches` and `watch_launch` ask it). By the outcome of that row:
 
 - `liftoff`: never. `disabled`, `host_closed` and `net_moved`: at once.
@@ -265,19 +265,23 @@ done gets a new attempt (`due_watches` and `watch_launch` ask it). By the outcom
   or after NET, does not leave the launch unwatched. This holds only while `now` is not past
   `window_end + GRACE`. The cap is `STREAM_LOST_MAX_ATTEMPTS` (3) new attempts for one NET: the
   rule counts the unbroken run of live `stream_ended` rows at the newest end of the launch key's
-  history. A row with any other outcome (for example `net_moved`) breaks the run, and a kept
-  replay row is skipped (it neither counts nor breaks the run). A run longer than the cap gives no
-  attempt through this rule, and one INFO line in the `launch_liftoff.attempts` log says so, once
-  for each attempt number.
+  history that watched this NET. A row counts as this NET when its stored NET (`net0`) is within
+  `LONG_DELAY` of the spec's NET and on the same UTC day (the same test that ends a watch
+  `net_moved`). A row with any other outcome (for example `net_moved`), another NET or no stored
+  NET breaks the run, and a kept replay row is skipped (it neither counts nor breaks the run). A
+  run longer than the cap gives no attempt through this rule, and one INFO line in the
+  `launch_liftoff.attempts` log says so, once for each attempt number. A cap of 0 turns the rule
+  off.
 
 `due_watches` still decides when a watch may start (`NET - LEAD` to `window_end + GRACE`, Go for
-Launch, less than `WATCH_START_BEFORE_S` before NET). `now` is the host's clock; if the caller
-passes none, the rule reads the real clock.
+Launch, less than `WATCH_START_BEFORE_S` before NET). `now` is the caller's clock (a required
+argument).
 
 `STREAM_LOST_RETRY_AFTER` (`timedelta`, default 2 minutes) and `STREAM_LOST_MAX_ATTEMPTS`
 (`int`, default 3) are host settings only: they have no admin field and no database column. Set
 them in the host's `LAUNCH_LIFTOFF` dict; they change with a restart. Read them with
-`conf.host_only(name)`.
+`conf.host_only(name)`. A value of the wrong type or a negative one is not an error: the default
+is used and one WARNING with the setting name goes to the log.
 
 ## How a liftoff, a scrub and a hold are decided
 

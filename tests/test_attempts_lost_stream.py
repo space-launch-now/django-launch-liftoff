@@ -1,7 +1,7 @@
 """The attempt rule for a lost stream: a new attempt after a short wait, up to a cap.
 
 No model call and no network call. Each test passes ``now`` to ``may_start_attempt``, so no test
-reads the real clock; the ``due_watches`` test pins the clock the rule falls back to.
+reads the real clock.
 """
 
 import logging
@@ -13,6 +13,7 @@ from launch_liftoff import attempts, conf, services
 from launch_liftoff.attempts import may_start_attempt
 from launch_liftoff.models import LiftoffDetection
 from launch_liftoff.services import due_watches
+from launch_liftoff.timeutil import iso
 from launch_liftoff.types import StreamRef
 from tests.scenario import NET, Rig, timeline
 
@@ -27,7 +28,10 @@ def spec(**over):
     return Rig(timeline()).spec(**{"streams": (YT,), **over})
 
 
-def row(attempt=1, outcome="stream_ended", ended_at=None, replay=False, **over):
+def row(attempt=1, outcome="stream_ended", ended_at=None, replay=False, net0=NET, **over):
+    extra = {"svc": {"net0": iso(net0)}} if net0 is not None else {}
+    if replay:
+        extra["replay"] = True
     fields = {
         "launch_key": "launch-1",
         "attempt": attempt,
@@ -35,7 +39,7 @@ def row(attempt=1, outcome="stream_ended", ended_at=None, replay=False, **over):
         "outcome": outcome,
         "started_at": NET - timedelta(hours=2),
         "ended_at": ended_at or NET - timedelta(hours=1),
-        "progress": {"extra": {"replay": True}} if replay else {},
+        "progress": {"extra": extra},
     }
     fields.update(over)
     return LiftoffDetection.objects.create(**fields)
@@ -161,6 +165,8 @@ def test_a_kept_replay_row_is_not_counted():
 
 
 def test_a_kept_replay_row_does_not_break_the_run():
+    # ``latest`` is passed by hand: ``latest_rows`` already drops replay rows, so a caller never
+    # hands this rule a replay row; the count still has to skip it.
     ended = NET + timedelta(minutes=1)
     for n in (1, 2, 3, 4):
         row(attempt=n, ended_at=ended)  # a run of 4: over the cap
@@ -201,12 +207,11 @@ def test_net_moved_disabled_host_closed_and_liftoff_are_unchanged():
     assert not may_start_attempt(spec(), latest(), now)
 
 
-def test_due_watches_starts_a_lost_stream_again_after_2_minutes(liftoff_settings, monkeypatch):
+def test_due_watches_starts_a_lost_stream_again_after_2_minutes(liftoff_settings):
     s = spec(status=GO)
     ended = NET - timedelta(minutes=5)
     row(ended_at=ended)
     for now, due in ((ended + timedelta(seconds=60), []), (ended + timedelta(seconds=150), [s])):
-        monkeypatch.setattr(attempts.timezone, "now", lambda now=now: now)
         assert due_watches([s], now) == due
 
 
@@ -217,3 +222,82 @@ def test_a_host_closed_row_breaks_the_run():
     row(attempt=4, outcome="host_closed", ended_at=ended)
     row(attempt=5, ended_at=ended)
     assert may_start_attempt(spec(), latest(), ended + WAIT)  # a run of 1, not 4
+
+
+def test_a_net_far_after_the_end_starts_at_once_through_the_old_gap_path():
+    ended = NET - timedelta(hours=1)
+    row(ended_at=ended)
+    assert may_start_attempt(spec(), latest(), ended + timedelta(seconds=1))  # NET is 60 min away
+    row(attempt=2, ended_at=ended)
+    row(attempt=3, ended_at=ended)
+    row(attempt=4, ended_at=ended)  # over the cap, yet the old path still starts it
+    assert may_start_attempt(spec(), latest(), ended + timedelta(seconds=1))
+
+
+def test_a_net_between_the_wait_and_the_gap_waits_2_minutes():
+    ended = NET - timedelta(minutes=10)  # NET is 10 minutes after the end: under the 15 minutes
+    row(ended_at=ended)
+    assert not may_start_attempt(spec(), latest(), ended + timedelta(seconds=119))
+    assert may_start_attempt(spec(), latest(), ended + WAIT)
+
+
+def test_the_count_is_for_this_net_only():
+    # Two lost rows on the old NET, then the NET moves a day with no ``net_moved`` row.
+    old = NET - timedelta(days=1)
+    ended = NET + timedelta(minutes=1)
+    row(attempt=1, ended_at=ended, net0=old)
+    row(attempt=2, ended_at=ended, net0=old)
+    row(attempt=3, ended_at=ended)
+    row(attempt=4, ended_at=ended)
+    assert may_start_attempt(spec(), latest(), ended + WAIT)  # a run of 2 on this NET
+    row(attempt=5, ended_at=ended)
+    row(attempt=6, ended_at=ended)  # a run of 4 on this NET
+    assert not may_start_attempt(spec(), latest(), ended + WAIT)
+
+
+def test_a_small_net_move_still_counts():
+    ended = NET + timedelta(minutes=1)
+    for n in (1, 2, 3, 4):
+        row(attempt=n, ended_at=ended, net0=NET - timedelta(minutes=30))
+    assert not may_start_attempt(spec(), latest(), ended + WAIT)
+
+
+def test_a_row_with_no_stored_net_ends_the_run():
+    ended = NET + timedelta(minutes=1)
+    row(attempt=1, ended_at=ended, net0=None)
+    for n in (2, 3, 4):
+        row(attempt=n, ended_at=ended)
+    assert may_start_attempt(spec(), latest(), ended + WAIT)  # a run of 3
+    row(attempt=5, ended_at=ended)
+    assert not may_start_attempt(spec(), latest(), ended + WAIT)  # a run of 4 stops at attempt 1
+
+
+def test_a_cap_of_0_turns_the_rule_off(settings):
+    settings.LAUNCH_LIFTOFF = {"STREAM_LOST_MAX_ATTEMPTS": 0}
+    ended = NET + timedelta(minutes=1)
+    row(ended_at=ended)
+    assert not may_start_attempt(spec(), latest(), ended + WAIT)
+
+
+@pytest.mark.parametrize(
+    ("name", "bad"),
+    [
+        ("STREAM_LOST_RETRY_AFTER", "2m"),
+        ("STREAM_LOST_RETRY_AFTER", timedelta(seconds=-1)),
+        ("STREAM_LOST_RETRY_AFTER", 120),
+        ("STREAM_LOST_MAX_ATTEMPTS", "3"),
+        ("STREAM_LOST_MAX_ATTEMPTS", -1),
+        ("STREAM_LOST_MAX_ATTEMPTS", True),
+        ("STREAM_LOST_MAX_ATTEMPTS", 2.5),
+    ],
+)
+def test_a_wrong_host_value_uses_the_default_and_warns_once(settings, caplog, name, bad):
+    settings.LAUNCH_LIFTOFF = {name: bad}
+    conf._host_only_warned.clear()
+    with caplog.at_level(logging.WARNING, logger="launch_liftoff.conf"):
+        assert conf.host_only(name) == conf.HOST_ONLY_DEFAULTS[name]
+        assert conf.host_only(name) == conf.HOST_ONLY_DEFAULTS[name]
+    warnings = [r.getMessage() for r in caplog.records]
+    assert len(warnings) == 1
+    assert name in warnings[0]
+    conf._host_only_warned.clear()

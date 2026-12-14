@@ -94,7 +94,7 @@ HOST_ONLY_DEFAULTS: dict[str, Any] = {
     # A lost stream (``stream_ended``) allows a new attempt this long after the row ended, whatever
     # the NET is, while the launch is inside its watch window.
     "STREAM_LOST_RETRY_AFTER": timedelta(minutes=2),
-    # At most this many such new attempts for one NET (the run of ``stream_ended`` rows).
+    # At most this many such new attempts for one NET (the run of ``stream_ended`` rows). 0 = off.
     "STREAM_LOST_MAX_ATTEMPTS": 3,
 }
 
@@ -136,15 +136,37 @@ def host_value(name: str) -> Any:
     return value
 
 
+_host_only_warned: set[str] = set()
+
+
+def _host_only_ok(name: str, value: Any) -> bool:
+    """True when a host-only value has the right type and is not negative."""
+    if name == "STREAM_LOST_RETRY_AFTER":
+        return isinstance(value, timedelta) and value >= timedelta(0)
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def host_only(name: str) -> Any:
     """Return a host-only setting: the host's ``LAUNCH_LIFTOFF`` dict over ``HOST_ONLY_DEFAULTS``.
 
-    No admin row is read, so the value changes with the host settings and a restart.
+    No admin row is read, so the value changes with the host settings and a restart. A value of
+    the wrong type, or a negative one, never raises (this runs inside the tick): the default is
+    used and one WARNING (the setting name only) goes to the log for each name and process.
+    ``STREAM_LOST_MAX_ATTEMPTS`` of 0 turns the lost-stream rule off.
     """
     if name not in HOST_ONLY_DEFAULTS:
         raise KeyError(f"Unknown LAUNCH_LIFTOFF host-only setting: {name}")
     user = getattr(settings, "LAUNCH_LIFTOFF", None) or {}
-    return user[name] if name in user else HOST_ONLY_DEFAULTS[name]
+    if name not in user:
+        return HOST_ONLY_DEFAULTS[name]
+    if _host_only_ok(name, user[name]):
+        return user[name]
+    if name not in _host_only_warned:
+        _host_only_warned.add(name)
+        logging.getLogger(__name__).warning(
+            "LAUNCH_LIFTOFF %s has a wrong value; the default is used", name
+        )
+    return HOST_ONLY_DEFAULTS[name]
 
 
 def prices_to_json(prices: dict[str, dict[str, Any]]) -> dict[str, dict[str, str]]:

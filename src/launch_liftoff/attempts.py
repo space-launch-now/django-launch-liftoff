@@ -14,16 +14,21 @@ from typing import Any
 
 from django.db import transaction
 from django.db.models import Max, Q
-from django.utils import timezone
 
 from launch_liftoff import conf
 from launch_liftoff.context import Acquisition, StepContext
 from launch_liftoff.errors import NotLive, StreamEnded, StreamError, StreamRefused
 from launch_liftoff.live_check import UPCOMING_RECHECK_S, check_live
 from launch_liftoff.models import LiftoffDetection
-from launch_liftoff.notify import breaker_active, is_replay, notify_refusal, trip_breaker
+from launch_liftoff.notify import (
+    breaker_active,
+    is_replay,
+    notify_refusal,
+    svc_of,
+    trip_breaker,
+)
 from launch_liftoff.store import LEASE_MIN_S, open_streams, release_stream
-from launch_liftoff.timeutil import iso, parse_iso
+from launch_liftoff.timeutil import iso, parse_iso, to_utc
 from launch_liftoff.types import (
     RETRYABLE_OUTCOMES,
     Deps,
@@ -54,15 +59,15 @@ STREAM_ENDED = "stream_ended"
 _CAP_LOGGED: set[tuple[str, int]] = set()  # (launch key, attempt) already logged as capped
 
 
-def may_start_attempt(spec: LaunchSpec, row: LiftoffDetection, now: datetime | None = None) -> bool:
+def may_start_attempt(spec: LaunchSpec, row: LiftoffDetection, now: datetime) -> bool:
     """Plan 12: the latest row is done and the spec asks for a new attempt.
 
     A row that ended ``net_moved`` (D22) allows a new attempt at once:
     the gap does not apply to it (P25). A row that ended ``stream_ended`` (a lost stream) also
     allows one ``STREAM_LOST_RETRY_AFTER`` after it ended, whatever the NET is, while ``now`` is
     inside the watch window (up to ``window_end + GRACE``) and the run of lost-stream rows is
-    under ``STREAM_LOST_MAX_ATTEMPTS`` (``_lost_stream_retry``). Every other outcome keeps the gap.
-    ``now`` is the host's clock; without it the rule reads the real clock.
+    under ``STREAM_LOST_MAX_ATTEMPTS`` for this NET (``_lost_stream_retry``; a cap of 0 turns the
+    rule off). Every other outcome keeps the gap. ``now`` is the caller's clock.
     """
     if row.outcome == "liftoff":
         return False
@@ -79,23 +84,24 @@ def may_start_attempt(spec: LaunchSpec, row: LiftoffDetection, now: datetime | N
 
 
 def _lost_stream_retry(
-    spec: LaunchSpec, row: LiftoffDetection, ended: datetime, now: datetime | None
+    spec: LaunchSpec, row: LiftoffDetection, ended: datetime, now: datetime
 ) -> bool:
     """A lost stream: a new attempt after the short wait, inside the window, up to the cap."""
-    now = now or timezone.now()
+    cap = conf.host_only("STREAM_LOST_MAX_ATTEMPTS")
+    if cap <= 0:
+        return False
     if now < ended + conf.host_only("STREAM_LOST_RETRY_AFTER"):
         return False
     if now > spec.window_end + conf.get("GRACE"):
         return False
-    cap = conf.host_only("STREAM_LOST_MAX_ATTEMPTS")
-    run = _lost_stream_run(spec.key)
+    run = _lost_stream_run(spec, cap)
     if run <= cap:
         return True
     if (spec.key, row.attempt) not in _CAP_LOGGED:  # due_watches asks each tick; say it once
         _CAP_LOGGED.add((spec.key, row.attempt))
         logger.info(
             "launch %s: no new attempt after attempt %s: the stream was lost %s times in a row "
-            "(cap %s new attempts)",
+            "for this NET (cap %s new attempts)",
             spec.key,
             row.attempt,
             run,
@@ -104,23 +110,45 @@ def _lost_stream_retry(
     return False
 
 
-def _lost_stream_run(key: str) -> int:
-    """The unbroken run of live ``stream_ended`` rows at the newest end of the key's history.
+def _same_net(spec: LaunchSpec, found: LiftoffDetection) -> bool:
+    """True when the row watched this spec's NET: its stored ``net0`` is within the module's own
+    tolerance for a NET move (``LONG_DELAY``, and the same UTC day: ``runner`` ends a watch
+    ``net_moved`` past either). A row with no stored NET is not the same NET."""
+    stored = svc_of(found).get("net0")
+    if not stored:
+        return False
+    try:
+        net0 = parse_iso(stored)
+    except ValueError:
+        return False
+    return abs(spec.net - net0) <= conf.get("LONG_DELAY") and (
+        to_utc(spec.net).date() == to_utc(net0).date()
+    )
+
+
+def _lost_stream_run(spec: LaunchSpec, cap: int) -> int:
+    """The unbroken run of live ``stream_ended`` rows for this NET at the newest end of the key's
+    history.
 
     A kept replay row is skipped (it neither counts nor breaks the run). Any other live outcome,
-    or a row still watching, ends the run.
+    a row still watching, or a row of another NET (or with none stored) ends the run.
+
+    The read is one bounded slice, newest first, with only the fields used (never
+    ``evidence_sheet``), and no server-side cursor (the database sits behind a pooler in
+    transaction mode). A run longer than the cap gives the same answer, so ``cap + 1`` live rows
+    are enough; the slice adds room for kept replay rows, which it skips.
     """
-    rows = (
-        LiftoffDetection.objects.filter(launch_key=key)
-        .defer("evidence_sheet")
-        .order_by("-attempt")
-        .iterator()
+    limit = max(20, cap + 5)
+    rows = list(
+        LiftoffDetection.objects.filter(launch_key=spec.key)
+        .only("attempt", "outcome", "progress")
+        .order_by("-attempt")[:limit]
     )
     run = 0
     for found in rows:
         if is_replay(found):
             continue
-        if found.outcome != STREAM_ENDED:
+        if found.outcome != STREAM_ENDED or not _same_net(spec, found):
             break
         run += 1
     return run

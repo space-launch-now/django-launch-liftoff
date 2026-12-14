@@ -214,7 +214,7 @@ def due_watches(
             if row.state == LiftoffDetection.State.WATCHING:
                 if row.lease_until is not None and row.lease_until > now:
                     continue
-            elif not may_start_attempt(spec, row):
+            elif not may_start_attempt(spec, row, now):
                 continue
         due.append(spec)
     return due
