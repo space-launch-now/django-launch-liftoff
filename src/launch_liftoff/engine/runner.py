@@ -78,7 +78,7 @@ from launch_liftoff.engine.persist import WatchRow
 from launch_liftoff.engine.pulses import Event, Pulse, Sequencer
 from launch_liftoff.engine.registry import WitnessFactory, WitnessRegistry
 from launch_liftoff.engine.spend import SpendMeter
-from launch_liftoff.engine.statuses import IN_FLIGHT
+from launch_liftoff.engine.statuses import IN_FLIGHT, launch_status_name
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
 from launch_liftoff.engine.trees import countdown, hold, prelaunch, signals
 from launch_liftoff.engine.witness import ERROR_KIND, WitnessGroup
@@ -593,7 +593,10 @@ class _Watch:
         if spec is None:
             return _Ending("host_closed", "the host dropped the launch")
         if not spec.open:
-            return _Ending("host_closed", "the host closed the launch")
+            # A host that has no "open" for a launch in flight (it flew) still lets the limit after
+            # In Flight run (Tasks#1950): the watch ends by a call or by that limit, not here.
+            if launch_status_name(spec.status) != IN_FLIGHT:
+                return _Ending("host_closed", "the host closed the launch")
         ending = self._check_limits(spec, now)
         if ending is not None:
             return ending

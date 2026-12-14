@@ -221,7 +221,10 @@ class Harness:
     """A simulated clock, a ``FakeStream`` and scripted looks. ``statuses`` is a list of
     ``(offset, status)``: from that time on the launch record shows the status."""
 
-    def __init__(self, start_s, statuses=(), looks=(), step_s=1.0, params=None):
+    def __init__(
+        self, start_s, statuses=(), looks=(), step_s=1.0, params=None, in_flight_open=True
+    ):
+        self.in_flight_open = in_flight_open  # False: the host calls an In Flight launch not open
         self.now = sec(start_s)
         self.statuses = sorted(statuses)
         self.looks = list(looks)
@@ -251,7 +254,7 @@ class Harness:
             net=NET,
             window_start=NET,
             window_end=NET + timedelta(hours=1),
-            open=True,
+            open=self.in_flight_open or status != "In Flight",
             streams=(REF,),
             status=status,
         )
@@ -460,3 +463,123 @@ def test_a_restart_reads_the_saved_in_flight_time_and_ignores_a_bad_one():
     assert _Watch._saved_in_flight({"in_flight_at": "not a time"}) is None
     assert _Watch._saved_in_flight({"in_flight_at": 5}) is None
     assert _Watch._saved_in_flight({}) is None
+
+
+# --- Tasks#1950: the host calls an In Flight launch not open; the limit still runs ----------------
+
+
+def host_harness(*args, **kwargs):
+    return Harness(*args, in_flight_open=False, **kwargs)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_not_open_in_flight_launch_keeps_the_watch_and_a_call_inside_the_limit_is_made():
+    t = -5
+    harness = host_harness(
+        -60, statuses=[(t, "In Flight")], looks=[(t + 19, True), (t + 20, True)], step_s=0.5
+    )
+
+    result = harness.run()
+
+    assert result.outcome == "liftoff"
+    assert [n.kind for n in harness.sent] == ["liftoff"]
+    end = harness.end()
+    assert (end["reason"], end["called"], end["in_flight_gap_s"]) == ("liftoff", True, 20.0)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_not_open_in_flight_launch_with_no_call_ends_timeout_at_the_limit_and_sends_once():
+    t = -5
+    harness = host_harness(-60, statuses=[(t, "In Flight")], step_s=0.1)
+
+    result = harness.run()
+
+    row = harness.row()
+    assert result.outcome == "timeout"
+    assert (row.state, row.outcome) == ("done", "timeout")
+    assert row.ended_at == sec(t + 60.0)
+    assert [n.kind for n in harness.sent] == ["no_result"]
+    assert harness.end() == {
+        "reason": "in_flight_limit",
+        "status": "In Flight",
+        "at": iso(sec(t + 60.0)),
+        "called": False,
+    }
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_not_open_launch_that_is_not_in_flight_still_ends_host_closed():
+    class Closed(Harness):
+        def spec(self):
+            return replace(super().spec(), open=False)
+
+    harness = Closed(-60, statuses=[(-5, "Go for Launch")])
+
+    result = harness.run()
+
+    assert result.outcome == "host_closed"
+    assert harness.instances == []
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+@pytest.mark.parametrize("status", ["Success", "Failure", "Partial Failure", "TBD", "TBC"])
+def test_an_end_status_after_a_not_open_in_flight_ends_the_watch_host_closed(status):
+    t = -5
+    harness = host_harness(-60, statuses=[(t, "In Flight"), (t + 30, status)])
+
+    result = harness.run()
+
+    assert result.outcome == "host_closed"
+    assert harness.row().ended_at == sec(t + 30)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_launch_that_is_gone_after_in_flight_ends_host_closed():
+    t = -5
+
+    class Gone(Harness):
+        def spec(self):
+            return None if self.now >= sec(t + 10) else super().spec()
+
+    harness = Gone(-60, statuses=[(t, "In Flight")], in_flight_open=False)
+
+    result = harness.run()
+
+    assert result.outcome == "host_closed"
+    assert harness.row().ended_at == sec(t + 10)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("liftoff_settings")
+def test_a_watcher_that_starts_on_an_in_flight_launch_starts_no_watch():
+    harness = host_harness(-4, statuses=[(-5, "In Flight")])
+
+    result = harness.run()
+
+    assert result.outcome == "host_closed"
+    assert harness.instances == []  # no witness, no stream
+    assert harness.sent == []
+    assert not LiftoffDetection.objects.filter(state="watching").exists()
+
+
+@pytest.mark.django_db
+def test_due_watches_never_lists_an_in_flight_launch_even_inside_the_start_lead():
+    from launch_liftoff.services import due_watches
+
+    in_flight = LaunchSpec(
+        key="launch-1",
+        name="Test Launch",
+        net=NET,
+        window_start=NET,
+        window_end=NET + timedelta(hours=1),
+        open=False,
+        streams=(REF,),
+        status="In Flight",
+    )
+    assert due_watches([in_flight], sec(-4), engine="modes") == []
+    assert due_watches([replace(in_flight, open=True)], sec(-4), engine="modes") == []
