@@ -239,7 +239,9 @@ class OneFrameFeed:
 def test_every_model_call_of_the_real_witnesses_goes_through_the_counted_backend(monkeypatch):
     frames = [stub_frame(NET + timedelta(seconds=i)) for i in range(4)]
     stream = SimpleNamespace(
-        live_check=lambda: None, open_feed=lambda: OneFrameFeed(frames), audio=lambda s: None
+        live_check=lambda: None,
+        open_feed=lambda fps=1.0: OneFrameFeed(frames),
+        audio=lambda s: None,
     )
     calls = _ModelCalls()
     vision = _CountedVision(ScriptedVision(), calls)

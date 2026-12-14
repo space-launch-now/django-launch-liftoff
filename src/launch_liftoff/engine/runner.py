@@ -54,6 +54,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import re
+import subprocess
 import threading
 import time
 from collections import deque
@@ -89,12 +90,12 @@ from launch_liftoff.engine.witnesses.look import LOOK_ERROR, LOOK_KIND, LookWitn
 from launch_liftoff.engine.witnesses.record import RecordSampler
 from launch_liftoff.engine.witnesses.speech import SPEECH, speech_factory
 from launch_liftoff.engine.witnesses.tick import Ticker
-from launch_liftoff.engine.witnesses.wires import light_factory, motion_factory
-from launch_liftoff.errors import BudgetExceeded
+from launch_liftoff.engine.witnesses.wires import FPS, light_factory, motion_factory
+from launch_liftoff.errors import BudgetExceeded, NotLive, StreamError, StreamRefused
 from launch_liftoff.scorer import score_detection
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
 from launch_liftoff.truth import TruthTracker
-from launch_liftoff.types import Deps, LaunchSpec, LiveStream, WatchResult
+from launch_liftoff.types import Deps, Frame, LaunchSpec, LiveStream, WatchResult
 
 __all__ = [
     "CHECKPOINT_EVERY_S",
@@ -147,7 +148,12 @@ SCORE_RULE = "d37-v1"  # the rule version of the scorer (D37)
 STREAM_LOST_OUTCOME = "stream_ended"  # the outcome of the old engine for a stream that ends
 DECIDER_NAME = "modes"  # the name of the decider whose calls go to the notifier (T2 ``decider``)
 MODEL_CALLS_KEY = "model_calls"  # ``progress["extra"]["engine"]`` holds the model calls so far
-_WIRE_KEEP = 120  # pulses kept for each wire: about two minutes at one pulse a second
+_WIRE_KEEP = (
+    240  # pulses kept for each wire: two minutes at two pulses a second, the most one gives
+)
+# Frames a second of the feed the light and motion wires read: the rate they were tuned at. The
+# look keeps its own feed at the look rate (Tasks#1951).
+WIRE_FEED_FPS = FPS
 
 
 def outcome_for_end(reason: str) -> str:
@@ -283,6 +289,47 @@ def _wires_installed() -> bool:
     return all(importlib.util.find_spec(name) is not None for name in ("numpy", "cv2"))
 
 
+def _log_first_frame(label: str, feed: FrameFeedLike) -> None:
+    """Log once, at info level, the time of the first frame of ``feed``: the next live watch then
+    shows the offset between the look feed and the wire feed."""
+    remove: list[Callable[[], None]] = []
+
+    def seen(frame: Frame) -> None:
+        if remove:
+            remove.pop()()
+            logger.info("first frame of the %s feed at %s", label, iso(frame.taken_at))
+
+    remove.append(feed.subscribe(seen))
+
+
+def _open_wire_feed(open_feed: Callable[..., FrameFeedLike]) -> FrameFeedLike | None:
+    """The feed of the light and motion wires, at ``WIRE_FEED_FPS``; None (with one warning)
+    when it cannot open. The stream closes it with its other feeds. The watch goes on with the
+    looks and the wires send nothing.
+
+    Only the faults ``open_feed`` can raise are caught. A stream error (``StreamError``,
+    ``StreamRefused``, ``NotLive``) is logged with its text. An ``OSError`` or a subprocess error
+    can carry a media address in its text, so only its type is logged. Anything else is a bug and
+    propagates."""
+    try:
+        feed = open_feed(WIRE_FEED_FPS)
+    except (StreamError, StreamRefused, NotLive) as exc:
+        logger.warning(
+            "the wire feed did not open (%s: %s); the light and motion wires do not run",
+            type(exc).__name__,
+            str(exc)[:200],
+        )
+        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(
+            "the wire feed did not open (%s); the light and motion wires do not run",
+            type(exc).__name__,
+        )
+        return None
+    _log_first_frame("wire", feed)
+    return feed
+
+
 def default_witnesses(ctx: WitnessContext) -> Witnesses:
     """The witnesses of the real engine, built for one stream.
 
@@ -305,6 +352,7 @@ def default_witnesses(ctx: WitnessContext) -> Witnesses:
         )
     else:
         feed = open_feed()
+        _log_first_frame("look", feed)
         look = partial(LookWitness, feed, ctx.deps.vision, ctx.meter, ctx.params, now=ctx.clock)
         factories["look"] = look
         factories["look_slow"] = partial(look, slow=True)
@@ -319,8 +367,10 @@ def default_witnesses(ctx: WitnessContext) -> Witnesses:
             on_reply=_charge(ctx.meter),
         )
         if _wires_installed():
-            factories[LIGHT] = light_factory(feed, now=ctx.clock)
-            factories[MOTION] = motion_factory(feed, now=ctx.clock)
+            wire_feed = _open_wire_feed(open_feed)
+            if wire_feed is not None:
+                factories[LIGHT] = light_factory(wire_feed, now=ctx.clock)
+                factories[MOTION] = motion_factory(wire_feed, now=ctx.clock)
         else:
             logger.warning(
                 "the extra 'wires' (numpy, opencv-python-headless) is not installed; "
