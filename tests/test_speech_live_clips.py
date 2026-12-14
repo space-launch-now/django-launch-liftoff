@@ -583,13 +583,15 @@ def _pcm(first, count):
 
 
 def test_audio_that_comes_in_chunks_of_odd_length_keeps_whole_samples():
-    buffer = ytdlp._PcmBuffer(clock=lambda: NET)
+    now = {"t": 0.0}
+    buffer = ytdlp._PcmBuffer(clock=lambda: NET + timedelta(seconds=now["t"]))
     everything = _pcm(0, 40000)
     at = 0
     for size in [7, 4001, 1, 12345, 3, 9999, 20]:  # odd sizes: a sample splits across chunks
         buffer.feed(everything[at : at + size])
         at += size
     buffer.feed(everything[at:] + b"\x7f")  # and the first byte of a sample that is not whole yet
+    now["t"] += 3.0  # the time of the run has settled
     pcm, _ = buffer.tail(1.0)
     samples = np.frombuffer(pcm, dtype="<i2")
     assert len(samples) == 16000
@@ -602,6 +604,7 @@ def test_the_start_of_a_clip_is_right_when_the_start_of_the_run_was_trimmed_away
     for k in range(5):  # five lumps of 2 s; the buffer keeps the last 4 s
         now["t"] = 2.0 * (k + 1)
         buffer.feed(_pcm(k * 2 * RATE, 2 * RATE))
+    now["t"] += 3.0  # the time of the run has settled
     pcm, started = buffer.tail(30.0)
     assert len(pcm) == 4 * RATE * 2
     assert (started - NET).total_seconds() == pytest.approx(6.0)  # samples 6 s to 10 s
@@ -679,6 +682,7 @@ def test_audio_at_the_start_of_a_new_run_is_a_clip_of_that_run_only():
     for k in range(20):  # real time for 20 s
         now["t"] = k + 1.0
         buffer.feed(_pcm(k * RATE, RATE))
+    now["t"] += 3.0  # the time of the run has settled
     buffer.tail(5.0)
     now["t"] += 40.0  # a stall of 40 s, and then audio in real time again, 40 s late
     for k in range(20, 36):
@@ -696,6 +700,7 @@ def test_a_catch_up_that_is_still_under_way_is_not_a_new_run():
     for k in range(20):
         now["t"] = k + 1.0
         buffer.feed(_pcm(k * RATE, RATE))
+    now["t"] += 3.0  # the time of the run has settled
     buffer.tail(5.0)
     now["t"] += 60.0  # a stall of 60 s, and then 1 s lumps each 0.5 s: the lag falls by 0.5 s/lump
     for k in range(20, 100):
@@ -772,3 +777,97 @@ def test_the_relations_between_the_constants_hold():
     assert speech.MAX_CLIP_S <= ytdlp.AUDIO_BUFFER_S
     assert ytdlp.AUDIO_MAX_LAG_S + ytdlp.AUDIO_SETTLE_S <= ytdlp.AUDIO_BUFFER_S
     assert ytdlp.AUDIO_REACH_BACK_S == speech.OVERLAP_S
+
+
+# --- Round 5: the time of a word is the time of its audio on the wall clock ----------------------
+
+
+def assert_on_the_wall_clock(watch, live_offset=0.0, tolerance=1.0, early_ok=None):
+    """The time of each stored word is within ``tolerance`` s of the wall time of its audio.
+
+    Stream second ``s`` is live at wall second ``s + live_offset`` (the lump that ends it comes at
+    that time at the soonest; the ``Sim`` has no extra delay), and its word starts 0.1 s into it.
+    ``early_ok`` is ``(second, s)``: the words of the stream seconds before ``second`` may be up
+    to ``s`` seconds early (the settle time of a skip is on the old time line).
+    """
+    for word in watch.witness._words:
+        second = second_of(word.text)
+        error = (word.start - NET).total_seconds() - (second + 0.1 + live_offset)
+        low = -tolerance
+        if early_ok and second < early_ok[0]:
+            low = -early_ok[1] - tolerance
+        assert low <= error <= tolerance, (word.text, round(error, 2))
+
+
+@pytest.mark.parametrize("lump_s", [0.12, 2.0])
+def test_in_steady_state_the_words_are_on_the_wall_clock(lump_s):
+    watch = Watch(Sim(lump_s))
+    watch.run(5.8, 80.0)
+    assert_on_the_wall_clock(watch)
+
+
+def _burst(burst_s):
+    """15 s of audio in ``burst_s`` s, then real time. Stream second ``s`` is live at
+    ``s + burst_s - 15``."""
+
+    def delivery(k):
+        return burst_s * (k + 1) / 15 if k < 15 else burst_s + (k - 14) * 1.0
+
+    return delivery
+
+
+@pytest.mark.parametrize("first_listen_s", [0.0, 0.25, 1.0, 3.0])
+@pytest.mark.parametrize("burst_s", [0.3, 1.5])
+def test_a_start_up_burst_does_not_put_the_words_ahead_of_the_wall_clock(burst_s, first_listen_s):
+    sim = Sim(1.0, delivery=_burst(burst_s))
+    watch = Watch(sim)
+    first = _burst(burst_s)(0)
+    for offset in (0.0, 0.25, 1.0, 3.0):
+        if offset <= first_listen_s:
+            watch.listen(first + offset)
+    watch.run(5.0, 120.0, first_s=first + first_listen_s + 5.0)
+    assert_each_second_once(watch)
+    assert_on_the_wall_clock(watch, live_offset=burst_s - 15.0, tolerance=2.0)
+
+
+def test_a_hold_stall_with_a_fast_catch_up_keeps_the_words_on_the_wall_clock():
+    watch = Watch(Sim(1.0, stall=(100.0, 140.0), mode="hold"))
+    watch.run(5.0, 200.0)
+    assert_on_the_wall_clock(watch)
+
+
+def test_a_skip_puts_the_words_on_the_wall_clock_again_after_the_settle_time():
+    stall = (100.0, 140.0)
+    watch = Watch(Sim(1.0, stall=stall, mode="skip"))
+    watch.run(5.0, stall[1] + 30.0)
+    # the words of the settle time are on the old time line: early by the lag, 40 s here
+    assert_on_the_wall_clock(watch, early_ok=(stall[1] + 12, 40.0))
+    late = [w for w in watch.witness._words if second_of(w.text) >= stall[1] + 12]
+    assert late  # and the later ones are on the wall clock to within a second
+
+
+def _two_stalls():
+    """Lumps of 1 s. A stall from 100 s to 130 s; a catch-up of one lump each 0.5 s; a second
+    stall from 135 s to 147 s while the first lag is still over the limit. All audio arrives."""
+    prev, times = -1.0, []
+    for k in range(500):
+        at = k + 1.0
+        if 100.0 < at < 130.0:
+            at = 130.0
+        at = max(at, prev + 0.5 if prev >= 130.0 else prev)
+        if 135.0 < at < 147.0:
+            at = 147.0
+        times.append(at)
+        prev = at
+    return lambda k: times[k]
+
+
+def test_a_second_stall_in_the_middle_of_a_catch_up_is_not_a_new_run(caplog):
+    sim = Sim(1.0, delivery=_two_stalls())
+    watch = Watch(sim)
+    with caplog.at_level(logging.WARNING, logger=speech.__name__):
+        watch.run(5.0, 260.0)
+    assert not [r for r in caplog.records if "lost" in r.getMessage()]
+    assert sim.stream._pcm.runs == 1
+    assert_no_gap(watch)
+    assert_on_the_wall_clock(watch)

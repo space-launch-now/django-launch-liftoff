@@ -179,8 +179,8 @@ def info(**over):
     return result(json.dumps(data))
 
 
-def stream_for(runner, popen=None, kind="youtube"):
-    source = YtDlpFrameSource(kind, runner=runner, popen=popen, sleep=lambda s: None)
+def stream_for(runner, popen=None, kind="youtube", clock=None):
+    source = YtDlpFrameSource(kind, runner=runner, popen=popen, sleep=lambda s: None, clock=clock)
     return source.open(StreamRef(kind, "https://example.invalid/watch"))
 
 
@@ -337,11 +337,13 @@ def test_audio_is_the_tail_of_the_pcm_buffer_as_wav():
         procs["audio" if "s16le" in args else "video"] = proc
         return proc
 
-    stream = stream_for(Runner(info()), popen)
+    now = {"t": 0.0}  # the clock moves 1 s at each call: the time of the audio settles
+    stream = stream_for(Runner(info()), popen, clock=lambda: START + timedelta(seconds=now["t"]))
     stream.live_check()
     deadline = 0
     clip = None
     while clip is None and deadline < 200:
+        now["t"] += 1.0
         clip = stream.audio(2.0)
         deadline += 1
     assert clip is not None
