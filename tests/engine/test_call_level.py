@@ -12,6 +12,7 @@ from datetime import timedelta
 
 import pytest
 
+from launch_liftoff.engine.feeds import STALLED, FeedHealth, FrameFeed
 from launch_liftoff.engine.pulses import Pulse
 from launch_liftoff.engine.runner import WitnessContext, Witnesses
 from launch_liftoff.engine.witness import Witness
@@ -56,7 +57,11 @@ class ScriptedWire(Witness):
                 return
             self._emitted += 1
             if frame > self._born:
-                self._emit(Pulse(self.name, self.name, {"on": on}, frame, frame))
+                if isinstance(on, str):  # a blind pulse: "stalled" or "ended" (Tasks#1960)
+                    value = {"state": on, "since": iso(frame)}
+                    self._emit(Pulse(self.name, f"{self.name}.blind", value, frame, frame))
+                else:
+                    self._emit(Pulse(self.name, self.name, {"on": on}, frame, frame))
 
 
 class WireHarness(Harness):
@@ -185,3 +190,98 @@ def test_the_end_record_is_kept_beside_the_calls():
     assert engine["end"]["reason"] == "liftoff"
     assert engine["end"]["called"] is True
     assert len(engine["calls"]) == 1
+
+
+# --- blind wires and dead feeds (Tasks#1960) ---------------------------------------------------
+
+BLIND = {"light": [(-1, False), (0.5, "stalled")], "motion": [(-1, False), (0.5, "stalled")]}
+
+
+def test_a_call_made_while_the_wires_are_blind_stores_null_not_the_old_state():
+    # Mutation: ``_WireLog.at`` ignores the blind spans: it stores False for both wires.
+    harness = WireHarness(-60, rows=LIFTOFF, wires=BLIND)
+
+    result = harness.run()
+
+    assert result.outcome == "liftoff"
+    assert harness.calls()[0]["wires"] == {"light": None, "motion": None}
+
+
+def test_the_notice_and_the_call_name_the_blind_wires():
+    # Mutation: ``_with_feeds_note`` returns the call as it is: the signals stay ``("look",)``.
+    harness = WireHarness(-60, rows=LIFTOFF, wires=BLIND)
+
+    harness.run()
+
+    assert list(harness.sent[0].signals) == ["look", "feeds:light_stalled+motion_stalled"]
+    assert harness.row().progress["signals"] == list(harness.sent[0].signals)
+
+
+def test_a_wire_that_is_fine_again_before_the_call_is_read_and_named_no_more():
+    # Mutation: a blind span that never closes: wires null and the signal stays.
+    harness = WireHarness(
+        -60,
+        rows=LIFTOFF,
+        wires={"light": [(-2, False), (-1, "ended"), (0, True)], "motion": [(0.5, False)]},
+    )
+
+    harness.run()
+
+    assert harness.calls()[0]["wires"] == {"light": True, "motion": False}
+    assert list(harness.sent[0].signals) == ["look"]
+
+
+def test_the_state_before_the_feed_went_blind_is_kept_for_a_call_before_it():
+    # The wire goes blind at 2.5 s, after the call time (2 s): the call still reads its state.
+    harness = WireHarness(
+        -60, rows=LIFTOFF, wires={"light": [(-1, True), (2.5, "stalled")], "motion": []}
+    )
+
+    harness.run()
+
+    assert harness.calls()[0]["wires"] == {"light": True, "motion": None}
+    assert list(harness.sent[0].signals) == ["look"]  # blind only after the call time
+
+
+class FeedHarness(WireHarness):
+    """The same, with a look feed whose health the test sets, and the audio callback kept."""
+
+    def __init__(self, *args, feed=None, audio_ends_at_sleep=None, **kw):
+        super().__init__(*args, **kw)
+        self.feed, self.ctx, self._audio_at = feed, None, audio_ends_at_sleep
+
+    def witnesses(self, ctx):
+        self.ctx = ctx
+        found = super().witnesses(ctx)
+        return Witnesses(found.factories, self.feed)
+
+    def sleep(self, seconds):
+        super().sleep(seconds)
+        if self._audio_at is not None and self.sleeps == self._audio_at and self.ctx is not None:
+            self.ctx.on_audio_end("the audio ended: no more data")
+
+
+def test_a_stalled_look_feed_is_named_on_the_call():
+    feed = FrameFeed()
+    feed.set_health(FeedHealth(STALLED, sec(-30), "no frame"))
+    harness = FeedHarness(-60, rows=LIFTOFF, feed=feed)
+
+    harness.run()
+
+    assert list(harness.sent[0].signals) == ["look", "feeds:look_stalled"]
+
+
+def test_audio_that_ended_for_good_is_named_on_the_call():
+    harness = FeedHarness(-60, rows=LIFTOFF, audio_ends_at_sleep=3)
+
+    harness.run()
+
+    assert list(harness.sent[0].signals) == ["look", "feeds:audio_ended"]
+
+
+def test_healthy_feeds_add_no_note():
+    harness = FeedHarness(-60, rows=LIFTOFF, feed=FrameFeed())
+
+    harness.run()
+
+    assert list(harness.sent[0].signals) == ["look"]
