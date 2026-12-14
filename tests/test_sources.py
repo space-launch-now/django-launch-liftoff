@@ -2,6 +2,9 @@
 
 import io
 import json
+import subprocess
+import sys
+import time
 import wave
 from datetime import timedelta
 from types import SimpleNamespace
@@ -17,7 +20,10 @@ from launch_liftoff.sources.file import (
     parse_frame_time,
 )
 from launch_liftoff.sources.ytdlp import (
+    STDERR_TAIL_BYTES,
     YtDlpFrameSource,
+    _JpegCutter,
+    _read_some,
     classify_error,
     live_check_from_info,
     media_url,
@@ -342,3 +348,119 @@ def test_audio_is_the_tail_of_the_pcm_buffer_as_wav():
     assert clip.duration_s == pytest.approx(2.0, abs=0.05)
     with wave.open(io.BytesIO(clip.data)) as wav:
         assert (wav.getnchannels(), wav.getframerate(), wav.getnframes()) == (1, 16000, 32000)
+
+
+# --- A real child process: the pipe read returns what is there, stderr cannot block ----------
+
+
+def _child(script: str):
+    """A ``popen`` fake that ignores the ffmpeg arguments and runs a small Python child with
+    the same pipes ``YtDlpStream`` asks for."""
+
+    def popen(args, **kw):
+        return subprocess.Popen([sys.executable, "-u", "-c", script], **kw)  # noqa: S603
+
+    return popen
+
+
+def _wait_for(check, seconds=10.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.02)
+    return None
+
+
+def test_audio_reaches_the_buffer_when_the_child_writes_it_not_after_64_kib():
+    """4000 bytes are far under 64 KiB, and the child writes no more. The old read waited for
+    the rest; the audio must be there at once."""
+    script = (
+        "import sys,time; sys.stdout.buffer.write(b'\\x01\\x00'*2000); "
+        "sys.stdout.flush(); time.sleep(60)"
+    )
+    stream = stream_for(Runner(info()), _child(script))
+    stream.live_check()
+    try:
+        clip = _wait_for(lambda: stream.audio(0.1))
+        assert clip is not None
+    finally:
+        stream.close()
+
+
+def test_a_child_that_floods_stderr_is_not_blocked_by_it():
+    """1 MiB on stderr (far over any pipe buffer) before the first frame. Nobody reading stderr
+    would stop the child there and no frame would come."""
+    script = (
+        "import sys; sys.stderr.write('x'*(1<<20)); sys.stderr.flush(); "
+        "sys.stdout.buffer.write(b'\\xff\\xd8abc\\xff\\xd9'); sys.stdout.flush()"
+    )
+    stream = stream_for(Runner(info()), _child(script))
+    stream.live_check()
+    try:
+        feed = stream.open_feed(1.0)
+        assert _wait_for(lambda: feed.latest(1, 0.0)) is not None
+    finally:
+        stream.close()
+
+
+def test_only_a_bounded_tail_of_stderr_is_kept_and_it_still_classifies_a_refusal():
+    script = (
+        "import sys; sys.stderr.write('x'*(1<<20) + 'Server returned 403 Forbidden'); "
+        "sys.stderr.flush(); sys.exit(1)"
+    )
+    stream = stream_for(Runner(info()), _child(script))
+    stream.live_check()
+    try:
+        with pytest.raises(StreamRefused):
+            stream.frames(1, 5.0)
+        tails = [t.text() for t in stream._stderr.values()]
+        assert all(len(t) <= STDERR_TAIL_BYTES for t in tails) and "403 Forbidden" in tails[0]
+    finally:
+        stream.close()
+
+
+def test_close_leaves_no_live_stderr_drain_thread():
+    script = "import sys,time; sys.stderr.write('warn'); sys.stderr.flush(); time.sleep(60)"
+    stream = stream_for(Runner(info()), _child(script))
+    stream.live_check()
+    stream.open_feed(1.0)
+    drains = [t.thread for t in stream._stderr.values()]
+    assert drains
+    stream.close()
+    assert not any(thread.is_alive() for thread in drains)
+
+
+def test_read_some_falls_back_to_read_for_a_stream_without_read1():
+    class Bare:
+        def read(self, size):
+            return b"abc"
+
+    assert _read_some(Bare()) == b"abc"
+
+
+# --- The JPEG cutter finds frames wherever the pipe splits the bytes -----------------------
+
+
+def _stream_of_three_frames() -> tuple[bytes, list[bytes]]:
+    frames = [b"\xff\xd8" + bytes([i]) * 5 + b"\xff\xd9" for i in (1, 2, 3)]
+    junk = [b"\xff", b"\x00\xff", b""]  # bytes between frames, one ending on 0xFF
+    data = b"".join(j + f for j, f in zip(junk, frames, strict=True))
+    return data, frames
+
+
+def _cut(chunks: list[bytes]) -> list[bytes]:
+    out: list[bytes] = []
+    cutter = _JpegCutter(lambda: NET, lambda frame: out.append(frame.jpeg))
+    for chunk in chunks:
+        cutter.feed(chunk)
+    return out
+
+
+def test_the_cutter_gives_the_same_frames_at_every_split_of_the_bytes():
+    data, frames = _stream_of_three_frames()
+    assert _cut([data]) == frames
+    for at in range(1, len(data)):
+        assert _cut([data[:at], data[at:]]) == frames, f"split at byte {at}"
+    assert _cut([data[i : i + 1] for i in range(len(data))]) == frames
