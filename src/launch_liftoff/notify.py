@@ -296,9 +296,6 @@ def notify_event(
     )
 
 
-_notify_event = notify_event  # the name before it was public; tests and ``services`` still use it
-
-
 def retry_event_notification(event_id: int, deps: Deps) -> bool:
     """A person runs this. Clear the claim and send the hold notice once more, signals kept."""
     LiftoffEvent.objects.filter(pk=event_id).update(

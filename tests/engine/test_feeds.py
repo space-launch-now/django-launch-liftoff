@@ -303,19 +303,6 @@ def test_the_file_feed_tells_subscribers_only_what_became_visible():
     assert len(seen) == 5
 
 
-def test_the_old_frames_path_is_unchanged_beside_a_feed():
-    jpegs = [stub_jpeg(str(i)) for i in range(4)]
-    video, feed_proc = FakeProc(b"".join(jpegs)), FakeProc(b"")
-    stream, started = ytdlp_stream([video, feed_proc])
-    stream.live_check()
-    video.stdout.gate.set()
-    assert len(stream.frames(3, 0.0)) == 3
-    stream.open_feed(1.0)
-    assert "fps=1/5,scale=640:-2" in started[0]
-    assert "fps=1,scale=640:-2" in started[1]
-    stream.close()
-
-
 def test_a_failing_file_subscriber_does_not_skip_frames_or_other_subscribers():
     clock = {"t": NET + timedelta(seconds=2)}
     feed = file_feed(clock)

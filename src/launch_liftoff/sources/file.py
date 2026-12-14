@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from launch_liftoff.engine.feeds import Subscribers, pick_spaced
-from launch_liftoff.errors import StreamEnded, StreamError
+from launch_liftoff.errors import StreamError
 from launch_liftoff.types import AudioClip, Frame, LiveCheck, LiveStream, StreamRef
 
 _NAME = re.compile(r"^(\d{8}T\d{6})(\.\d{1,6})?Z$")
@@ -137,21 +137,6 @@ class FileStream:
             position_s=(now - first).total_seconds(),
             newest_frame_age_s=age,
         )
-
-    def frames(self, count: int, step_s: float) -> list[Frame]:
-        visible = self._visible()
-        if not visible:
-            raise StreamError("no frame is visible yet")
-        if self._clock() > self._frames[-1].taken_at + timedelta(seconds=60):
-            raise StreamEnded("the recording has no more frames")
-        picked = [visible[-1]]
-        for frame in reversed(visible[:-1]):
-            if len(picked) >= count:
-                break
-            if (picked[-1].taken_at - frame.taken_at).total_seconds() >= step_s - 0.5:
-                picked.append(frame)
-        picked.reverse()
-        return picked
 
     def open_feed(self, fps: float = 1.0) -> FileFeed:
         """A feed over the recording on the simulated clock, with no look-ahead."""

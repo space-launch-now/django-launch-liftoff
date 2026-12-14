@@ -27,11 +27,9 @@ __all__ = [
     "Clock",
     "ClockReading",
     "Confidence",
-    "Decision",
     "Deps",
     "Frame",
     "FrameSource",
-    "HoldOpened",
     "LaunchSpec",
     "LiftoffError",
     "LiveCheck",
@@ -41,7 +39,6 @@ __all__ = [
     "NotificationKind",
     "NotLive",
     "Notifier",
-    "Observation",
     "Progress",
     "Segment",
     "SpeechCall",
@@ -71,8 +68,6 @@ NotificationKind = Literal["liftoff", "scrub", "hold", "no_result"]
 # The Render vocabulary (plan section 14). When unsure the model answers "ignition".
 TileState = Literal["none", "pad", "ignition", "rising", "flying"]
 TILE_STATES: tuple[str, ...] = ("none", "pad", "ignition", "rising", "flying")
-AIRBORNE_STATES: tuple[str, ...] = ("rising", "flying")
-PRE_LIFTOFF_STATES: tuple[str, ...] = ("pad", "ignition")
 
 # Detection outcomes (plan section 5). The models module builds its choices from these.
 OUTCOMES: tuple[str, ...] = (
@@ -248,10 +243,6 @@ Notifier = Callable[[Notification], None]  # raises on failure; the host decides
 class LiveStream(Protocol):
     def live_check(self) -> LiveCheck: ...
 
-    def frames(self, count: int, step_s: float) -> list[Frame]:
-        """The newest ``count`` frames, ``step_s`` apart."""
-        ...
-
     def audio(self, seconds: float) -> AudioClip | None:
         """The newest audio, or None when the host has no audio path."""
         ...
@@ -351,27 +342,6 @@ class SpeechCall:
     resumed_at: datetime | None = None
 
 
-@dataclass(frozen=True)
-class Observation:
-    """Everything one step saw. ``evaluate`` takes this; it does no I/O.
-
-    ``tiles`` come from the fast model, oldest first. ``strong_reads`` holds the strong
-    model's reads of a sheet, one entry per look, taken this step (rule 4: the second look
-    is one step later, so the first look lives in ``Progress.candidate``). ``speech`` is the
-    strong model's read of the transcript, when this step made one.
-    ``frame_times`` are the wall times of every frame taken this step.
-    """
-
-    observed_at: datetime
-    mode: Mode
-    tiles: tuple[TileReading, ...] = ()
-    strong_reads: tuple[tuple[TileReading, ...], ...] = ()
-    speech: SpeechCall | None = None
-    stream_ended: bool = False
-    frame_times: tuple[datetime, ...] = ()
-    lag_s: float | None = None
-
-
 @dataclass
 class Progress:
     """The watch's working state. It is JSON in ``LiftoffDetection.progress``.
@@ -436,43 +406,6 @@ class Progress:
         data = data or {}
         known = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in data.items() if k in known})
-
-
-@dataclass(frozen=True)
-class HoldOpened:
-    """A hold the rules just saw (plan 9.1 S2, with the 2026-12-11 changes).
-
-    A hold comes from speech or from on-screen text. ``clock_text`` is the last clock value
-    seen on screen, kept as evidence (it can be empty). ``quote`` is the words that called it.
-    """
-
-    clock_text: str
-    first_seen_at: datetime
-    quote: str = ""
-
-
-@dataclass(frozen=True)
-class Decision:
-    """What ``evaluate`` returns. Part C applies it to the rows.
-
-    ``done`` with an ``outcome`` ends the watch. ``hold_opened`` asks for one
-    ``LiftoffEvent``; ``hold_resolved`` closes the open one. A hold never sets ``done``.
-    ``want_strong_look`` asks the next step to read the sheet with the strong model.
-    ``evidence`` is one entry for the row's rolling evidence list.
-    """
-
-    progress: Progress
-    done: bool = False
-    outcome: str | None = None
-    confidence: Confidence | None = None
-    event_seen_at: datetime | None = None
-    signals: tuple[str, ...] = ()
-    hold_opened: HoldOpened | None = None
-    hold_resolved: bool = False
-    want_strong_look: bool = False
-    want_transcript_check: bool = False
-    next_mode: Mode = "far"
-    evidence: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@ from launch_liftoff.errors import StreamRefused
 from launch_liftoff.models import LiftoffAdminSettings, LiftoffDetection, LiftoffSiteBreaker
 from launch_liftoff.notify import finish_and_notify
 from launch_liftoff.services import disable_launch, enable_launch, retry_notification
-from launch_liftoff.testing import FakeFrameSource, FakeStream, stub_frame
+from launch_liftoff.testing import FakeFrameSource, FakeStream
 from launch_liftoff.types import Deps, LiveCheck, StreamRef
 from tests.engine.test_runner import LIVE, REF, Harness, looks, sec
 from tests.helpers import NET
@@ -94,12 +94,11 @@ def test_a_stream_that_is_not_live_ends_the_watch_and_reads_no_frame(live, check
     assert result.outcome == outcome
     assert harness.row().outcome == outcome
     assert [n.kind for n in harness.sent] == kinds
-    assert harness.stream.frames_calls == []
 
 
 def test_not_live_tries_the_next_stream_in_the_list(live):
     replay = FakeFrameSource([FakeStream(live_checks=[LiveCheck(live=False, status="replay")])])
-    on_x = FakeStream(live_checks=[good()], frames_script=[[stub_frame(sec(-60), "pad")]])
+    on_x = FakeStream(live_checks=[good()])
     x_source = FakeFrameSource([on_x], kind="x")
     harness = with_sources(Harness(-60, stop_after=3), replay, x_source, streams=(REF, X_REF))
 
@@ -180,7 +179,7 @@ def test_one_no_result_per_site_per_breaker_period(live):
 
 def test_after_a_refusal_the_watch_goes_to_a_stream_on_another_site(live):
     youtube = refused_source()
-    on_x = FakeStream(live_checks=[good()], frames_script=[[stub_frame(sec(-60), "pad")]])
+    on_x = FakeStream(live_checks=[good()])
     harness = with_sources(
         Harness(-60, stop_after=3),
         youtube,
@@ -274,7 +273,6 @@ def test_notify_off_runs_the_live_check_and_writes_no_row_and_reads_no_frame(liv
 
     assert harness.stream.live_check_calls >= 1  # the check ran: it is not a plain refusal
     assert result.outcome is None  # a live stream is no result; the watch does not go on
-    assert harness.stream.frames_calls == []
     assert harness.instances == []  # no witness started
     assert LiftoffDetection.objects.count() == 0
     assert harness.sent == []
