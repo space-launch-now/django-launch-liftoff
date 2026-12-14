@@ -22,6 +22,7 @@ from launch_liftoff.engine.witness import WitnessGroup
 from launch_liftoff.engine.witnesses import speech
 from launch_liftoff.engine.witnesses.speech import (
     AUDIO_ERROR_KIND,
+    CLIP_S,
     COUNTDOWN_KIND,
     SPEECH,
     SpeechWitness,
@@ -180,23 +181,16 @@ def kinds(out):
     return [p.kind for p in out]
 
 
-def test_the_clip_length_is_the_speech_chunk_of_the_params():
+def test_each_listen_asks_for_the_clip_length_whatever_the_speech_chunk():
     script = Script()
     witness, out, _ = make(script, params=EngineParams(speech_chunk_s=8.0))
     step(witness, out)
-    assert script.asked == [8.0]
+    assert script.asked == [CLIP_S]
 
 
-def test_the_default_clip_length_is_five_seconds():
+def test_an_explicit_clip_s_wins_over_the_default():
     script = Script()
-    witness, out, _ = make(script)
-    step(witness, out)
-    assert script.asked == [5.0]
-
-
-def test_an_explicit_clip_s_wins_over_the_params():
-    script = Script()
-    witness, out, _ = make(script, params=EngineParams(speech_chunk_s=8.0), clip_s=12.0)
+    witness, out, _ = make(script, clip_s=12.0)
     step(witness, out)
     assert script.asked == [12.0]
 
@@ -396,7 +390,7 @@ def test_a_word_that_ends_earlier_but_is_listed_last_does_not_bring_back_the_wor
     witness, out, clock = make(Script(chunk, chunk, chunk), RecordedVision([]))
     for _ in range(3):
         step(witness, out, clock, 5)
-    assert [w.text for w in witness._words] == ["another", "window", "tomorrow", "you"]
+    assert [w.text for w in witness._words] == ["you", "another", "window", "tomorrow"]  # by time
 
 
 def test_the_witness_runs_on_a_group_and_stops():

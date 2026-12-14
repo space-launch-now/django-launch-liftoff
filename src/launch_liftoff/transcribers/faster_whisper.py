@@ -7,10 +7,16 @@ times to the start of the clip, and drops a word that an earlier window gave. Th
 answer count from the start of the clip, as the ``Transcriber`` protocol says; the caller adds
 ``clip.started_at``.
 
-The transcriber remembers the windows it has done (Tasks#1894). The witness asks for the newest
-30 s each 5 s, so most of each clip is audio that an earlier call saw: a later call keeps the
+The transcriber remembers the windows it has done (Tasks#1894). The speech witness asks for
+more audio than one step (``CLIP_S`` at least, and the time since its last listen plus
+``OVERLAP_S``), so most of each clip is audio that an earlier call saw: a later call keeps the
 words of the finished windows and gives the model only the windows that reach new audio. The
-window grid is fixed at the first clip, so a window holds the same audio in every call.
+window grid is fixed at the first clip, so a window holds the same audio in every call. A clip
+shorter than one window that starts after a grid point would give the model only the part after
+the next grid point, so the caller must not ask for clips of the length of its listen period
+(Tasks#1946). A window that the clip cuts short is done again at the next call: its words come
+with their end at the cut, and again with their true end when the window is whole. The caller
+treats two words that hold the same time as one word.
 
 The model gets a float32 numpy array (PCM / 32768) and never a file, so ``av`` does not run
 (faster-whisper 1.2.1 calls ``av.open(..., metadata_errors=...)``, which ``av`` 19 refuses).
@@ -53,6 +59,8 @@ MODEL_RATE = 16000
 # A kept word that ends this long before a clip starts can no longer match a repeat.
 _KEEP_BEFORE_S = 1.0
 _EPS = 1e-6
+# A clip that starts this much after the end of the last one is not a continuation of it.
+_GAP_S = 0.5
 # The audio that must be in both clips for the second to continue the first.
 _PROBE_S = 1.0
 
@@ -108,13 +116,19 @@ class _RunMemory:
         self._prev = pcm
 
     def _continues(self, offset: float, pcm: bytes) -> bool:
-        """False when the clip overlaps the last one in time but does not hold its audio.
+        """False when the clip is not a continuation of the last one.
+
+        That is so when it starts after the end of the last one (the head of the clip would fall
+        between two grid points and go unheard: a new run starts at the clip), and when it
+        overlaps the last one in time but does not hold its audio.
 
         One transcriber may serve several streams (``Deps.transcriber`` is shared). Wall time
         alone cannot tell them apart, so the first second of the clip must be found in the last
         clip's samples. A clip with less than a second of overlap has nothing to check.
         """
         previous_s = len(self._prev) / 2 / MODEL_RATE
+        if offset > self.last_offset + previous_s + _GAP_S:
+            return False
         if offset + _PROBE_S > self.last_offset + previous_s:
             return True
         probe = pcm[: int(_PROBE_S * MODEL_RATE) * 2]
