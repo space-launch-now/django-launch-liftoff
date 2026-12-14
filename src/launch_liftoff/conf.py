@@ -54,7 +54,7 @@ DEFAULTS: dict[str, Any] = {
     # Days to keep a confirming sheet.
     "EVIDENCE_DAYS": 30,
     # The engine switch and the engine numbers (build plan section 3.5).
-    "ENGINE": "rules",
+    "ENGINE": "modes",
     "COUNTDOWN_OPENS_S": 30.0,
     "NET_MOVE_EXIT_S": 30.0,
     "CLIMB_BEFORE_S": 120.0,

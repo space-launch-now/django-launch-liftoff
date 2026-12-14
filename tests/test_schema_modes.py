@@ -127,7 +127,7 @@ UNIQUE = {
 # The 21 new settings columns: name -> (field class, default). The first one is a choice of
 # two words; the 20 others are numbers.
 SETTINGS = {
-    "engine": ("CharField", "rules"),
+    "engine": ("CharField", "modes"),
     "countdown_opens_s": ("FloatField", 30.0),
     "net_move_exit_s": ("FloatField", 30.0),
     "climb_before_s": ("FloatField", 120.0),
@@ -359,7 +359,8 @@ def test_there_is_one_new_migration_after_0002():
     names = sorted(n for app, n in executor.loader.disk_migrations if app == "launch_liftoff")
     assert names[:3] == ["0001_initial", "0002_liftoffadminsettings", names[2]]
     assert names[2].startswith("0003_")
-    assert len(names) == 3
+    assert names[3].startswith("0004_")  # the engine default and a help text: no column changes
+    assert len(names) == 4
 
 
 @pytest.mark.django_db(transaction=True)
@@ -380,7 +381,10 @@ def test_the_migration_keeps_a_settings_row_and_gives_it_the_defaults():
         row = LiftoffAdminSettings.objects.get(pk=1)
         assert (row.step_far, row.enabled, row.notify) == (42.0, True, "log")
         for name, (_, default) in SETTINGS.items():
-            assert getattr(row, name) == default, name
+            # An existing row keeps the "rules" that 0003 gave it: 0004 only alters the field
+            # default and does not touch a row.
+            expected = "rules" if name == "engine" else default
+            assert getattr(row, name) == expected, name
         assert liftoff_models.LiftoffDetection.objects.filter(launch_key="k").count() == 1
         assert LiftoffWitnessEvent.objects.count() == 0
     finally:

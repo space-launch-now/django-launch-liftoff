@@ -189,7 +189,7 @@ of model names, each with an `input` and an `output` price of zero or more.
 | `MAX_COST_USD` | `1.00` | yes | Model cost cap for one watch, in US dollars. |
 | `TRANSCRIBER` | `"faster_whisper"` | yes | Name of the transcriber. |
 | `PRICES` | Haiku and Sonnet | yes | USD per million tokens, by model name. Stored as JSON with each price as a string, for example `{"model": {"input": "0.10", "output": "0.50"}}`. |
-| `ENGINE` | `rules` | yes | `rules` or `modes`: which engine decides a new watch. A `modes` watch needs the runner registered (`register_modes_engine`). |
+| `ENGINE` | `modes` | yes | `modes` or `rules`: which engine decides a new watch. A `modes` watch needs the runner registered (`register_modes_engine`). Set `"ENGINE": "rules"` in the dict, or pick Rules in the admin form, for the old loop. |
 | `COUNTDOWN_OPENS_S` | 30 seconds | yes | `PRE_LAUNCH` turns to `COUNTDOWN` when NET is this near. |
 | `NET_MOVE_EXIT_S` | 30 seconds | yes | `COUNTDOWN` turns to `PRE_LAUNCH` when NET moves more than this. |
 | `CLIMB_BEFORE_S` | 120 seconds | yes | A climb counts from this long before NET. |
@@ -206,7 +206,7 @@ of model names, each with an `input` and an `output` price of zero or more.
 | `MAX_LOOKS_IN_FLIGHT` | 4 looks | yes | Looks that may be in flight at once. |
 | `IN_FLIGHT_LIMIT_S` | 60 seconds | yes | The loop runs this long after In Flight with no liftoff call. |
 | `PRELAUNCH_LIVE_CHECK_EVERY_S` | 30 seconds | yes | Time between live checks in `PRE_LAUNCH`. |
-| `SPEECH_CHUNK_S` | 5 seconds | yes | Length of one speech chunk. |
+| `SPEECH_CHUNK_S` | 5 seconds | yes | Time between two listens of the speech witness. A value below 1 acts as 1. |
 | `PRELAUNCH_NET_MOVE_END_S` | 300 seconds | yes | In `PRE_LAUNCH` a NET move beyond this ends the watch. |
 | `EVENT_LOG_DAYS` | 90 days | yes | Days to keep the event log. Not read by an engine yet. |
 | `TRUTH_TAIL_S` | 600 seconds | yes | The truth tracker goes on this long after a liftoff call. Not read by an engine yet. |
@@ -214,8 +214,9 @@ of model names, each with an `input` and an `output` price of zero or more.
 `ENGINE` and the numbers after it sit in the **Engine** group of the form. `watch_launch` and
 `due_watches` read `ENGINE` when the caller gives no `engine`; a caller that names one wins. The
 numbers become the `EngineParams` of a `modes` watch once, when the watch starts, so a change
-applies to the next watch and not to one in progress. The default engine is `rules`: with an
-untouched row nothing changes. `EVENT_LOG_DAYS` and `TRUTH_TAIL_S` are stored but no engine reads them yet.
+applies to the next watch and not to one in progress. The default engine is `modes`. A host that
+must keep the old loop sets `"ENGINE": "rules"` in its `LAUNCH_LIFTOFF` dict before the row is made, or
+changes the row in the admin; a row that already exists keeps its value. `EVENT_LOG_DAYS` and `TRUTH_TAIL_S` are stored but no engine reads them yet.
 
 The Anthropic key and the webhook URL stay in the host's secret store; the admin never holds a
 secret or a prompt.
@@ -308,7 +309,7 @@ python manage.py liftoff_replay RECORDING_DIR --net 2026-12-20T14:00:00Z --engin
     --backend launch_liftoff.backends.claude_cli.ClaudeCliVision --events-out run1.jsonl
 ```
 
-`--engine modes` runs the recording through `run_modes_watch` (the default is `--engine rules`,
+`--engine modes` runs the recording through `run_modes_watch` (the command's own default stays `--engine rules`,
 the path above, unchanged). The frames come from the file feed of `sources.file`: a frame is
 visible only at or before the simulated now, and the clock moves only by the runner's own
 sleeps, one second at a time, so the run sleeps no real time. After each second the command
@@ -341,8 +342,8 @@ Only the look witnesses run in a replay (`look`, and the slow `look_slow` of `HO
 
 `watch_launch(..., engine=None)` picks the detector for one watch.
 
-- `None` or `"rules"`: the loop described above. This is the default.
-- `"modes"`: the runner that the new engine registers with
+- `"rules"`: the loop described above. Pass it, or set `ENGINE` to `rules`, to use it.
+- `None` or `"modes"` (the default): the runner that the new engine registers with
   `launch_liftoff.engine.hook.register_engine("modes", runner)`. It gets the same `spec_for`,
   `deps`, `clock`, `sleep` and `stop` as keyword arguments (after the first two), and its
   `WatchResult` is returned. Until a runner is registered, `"modes"` raises `LiftoffError`
