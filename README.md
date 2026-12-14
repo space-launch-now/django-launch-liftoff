@@ -54,7 +54,7 @@ python manage.py migrate launch_liftoff
 | `backends.anthropic.AnthropicVision` | Vision backend (extra `[anthropic]`). |
 | `backends.claude_cli.ClaudeCliVision` | Development backend on the `claude` command: one process for each call, about 7.5 s a look. |
 | `backends.claude_cli.ClaudeCliPool` | Backend on the `claude` command with long-lived processes: about 1 s a look (see below). |
-| `sources.ytdlp.YtDlpFrameSource` | Reads a YouTube or X live stream with `yt-dlp` and `ffmpeg` (extra `[ytdlp]`). No cookie, proxy, login, header or user-agent option exists. Each `ffmpeg` (the two frame feeds and the audio) is watched: an end or a stall of 15 s is logged with its cause (no address), an ended one is opened again up to 3 times in a row, and the watch ends with the cause when the look feed cannot be brought back. |
+| `sources.ytdlp.YtDlpFrameSource` | Reads a YouTube or X live stream with `yt-dlp` and `ffmpeg` (extra `[ytdlp]`). No cookie, proxy, login, header or user-agent option exists. Each `ffmpeg` (the two frame feeds and the audio) is watched: an end or a stall of 15 s is logged with its cause (no address), an ended one is opened again up to 5 times in a row (pauses of 2, 5, 10, 20 and 30 s; a process must run 60 s to give the tries back), and the watch ends with the cause when the look feed cannot be brought back. |
 | `sources.file.FileFrameSource` | For tests and replays: a directory of JPEGs named by wall time, on a simulated clock. |
 | `live_check` | The live test of plan 8.3: the source says live, time moves, the start time fits, the newest frame is fresh. |
 | `services` | `due_watches`, `watch_launch`, `retry_notification`, `retry_event_notification`, `disable_launch`, `enable_launch`, `purge_evidence`, `streams_from_vid_urls`. |

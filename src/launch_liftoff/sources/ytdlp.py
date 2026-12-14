@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import threading
 import time
@@ -113,10 +114,27 @@ def run_command(args: Sequence[str], timeout: float) -> Any:
     )
 
 
+# What the server said, in the forms of ffmpeg ("Server returned 403 Forbidden (access denied)",
+# "Server returned 4XX Client Error, but not one of 40{0,1,3,4}") and of yt-dlp ("HTTP Error 429").
+_HTTP_4XX = re.compile(r"(?:server returned|http error)[: ]*(4\d\d|4xx)")
+
+
+def _http_refusal(lowered: str) -> str | None:
+    """The code of an HTTP 4xx in ``lowered`` that is a refusal: every 4xx but 404, because a live
+    segment can be gone for a moment. ``4xx`` is ffmpeg's line for a 4xx it has no name for."""
+    for code in _HTTP_4XX.findall(lowered):
+        if code != "404":
+            return f"http {code}"
+    return None
+
+
 def classify_error(stderr: str, site: str) -> Exception:
     """Map yt-dlp or ffmpeg error text to an error. A refusal is never retried by the module."""
     text = (stderr or "").strip()
     lowered = text.lower()
+    code = _http_refusal(lowered)
+    if code is not None:
+        return StreamRefused(f"{site} refused the stream: {code}", site=site, reason=code)
     for marker in _REFUSAL_MARKERS:
         if marker in lowered:
             return StreamRefused(f"{site} refused the stream: {marker}", site=site, reason=marker)
@@ -262,6 +280,7 @@ class _PcmBuffer:
         self._fed = 0  # bytes fed in all (whole samples)
         self._time = _run_time(AUDIO_RATE * 2)  # a unit is one byte
         self._handed: int | None = None  # the byte index after the newest clip
+        self._reopened = False  # a new ffmpeg has started and has given no chunk yet
 
     @property
     def runs(self) -> int:
@@ -276,6 +295,9 @@ class _PcmBuffer:
             self._carry, chunk = chunk[whole:], chunk[:whole]
             if not chunk:
                 return
+            if self._reopened:
+                self._reopened = False
+                self._time.start_run(max(self._fed, self._first), self._fed, now)
             self._data += chunk
             self._fed += whole
             if len(self._data) > self._keep:
@@ -286,13 +308,14 @@ class _PcmBuffer:
                 self._new_run(now)
 
     def reopen(self) -> None:
-        """The ``ffmpeg`` ended and a new one starts: a new run begins at the next sample, whose
-        time is guessed again. An odd byte of the old process is dropped. A clip never crosses the
-        start of a run, so nothing of the old run is handed out as new."""
-        now = self._clock()
+        """The ``ffmpeg`` ended and a new one starts: a new run begins at the first chunk it gives,
+        not now (its first audio comes seconds after the open, and the run time only moves down,
+        so a run started at the open would stamp every clip early). Until that chunk, ``tail``
+        gives nothing. An odd byte of the old process is dropped. A clip never crosses the start
+        of a run, so nothing of the old run is handed out as new."""
         with self._lock:
             self._carry = b""
-            self._time.start_run(max(self._fed, self._first), self._fed, now)
+            self._reopened = True
 
     def _new_run(self, now: datetime) -> None:
         start = self._time.start if self._handed is None else max(self._handed, self._time.start)
@@ -307,7 +330,12 @@ class _PcmBuffer:
         """
         size = int(seconds * AUDIO_RATE) * 2
         with self._lock:
-            if not size or self._time.time is None or self._fed == self._time.start:
+            if (
+                self._reopened
+                or not size
+                or self._time.time is None
+                or self._fed == self._time.start
+            ):
                 return b"", None
             if not self._time.settled(self._clock()):
                 return b"", None  # the guess is still moving: wait for it to settle
@@ -431,7 +459,8 @@ class YtDlpStream:
         self._timeout, self._warmup_s = timeout, warmup_s
         self._supervise = supervise
         self._url: str | None = None
-        self._url_lock = threading.Lock()
+        self._url_lock = threading.Lock()  # only ever held for a read or a write of ``_url``
+        self._resolve_lock = threading.Lock()  # one ``yt-dlp`` call for an address at a time
         self._reg_lock = threading.Lock()  # the lists of processes and threads below
         self._readers: dict[str, Reader] = {}
         self._video = _JpegBuffer(clock)
@@ -480,18 +509,27 @@ class YtDlpStream:
 
     def _media_url(self) -> str:
         """The media address: one ``yt-dlp`` call, the first time that anyone asks."""
-        with self._url_lock:
-            if self._url is None:
-                self._url = media_url(self._info())
-            return self._url
+        return self._resolve(None)
 
     def _new_media_url(self, failed: str) -> str:
-        """A new address after ``failed`` did not work: one new ``yt-dlp`` call, unless another
-        reader has made it already."""
-        with self._url_lock:
-            if self._url == failed:
-                self._url = media_url(self._info())
-            return self._url or ""
+        """A new address after ``failed`` did not work: one new ``yt-dlp`` call, which also
+        serves a second reader that asks while it runs."""
+        return self._resolve(failed)
+
+    def _resolve(self, failed: str | None) -> str:
+        """The address, asked for again only when it is still ``failed``. The ``yt-dlp`` call (up
+        to 60 s) runs under ``_resolve_lock`` and outside ``_url_lock``, so ``live_check`` and the
+        other readers are never held up by it; a reader that waits on ``_resolve_lock`` finds the
+        new address when its turn comes and makes no second call."""
+        with self._resolve_lock:
+            with self._url_lock:
+                current = self._url
+            if current is not None and current != failed:
+                return current
+            url = media_url(self._info())
+            with self._url_lock:
+                self._url = url
+            return url
 
     # --- ffmpeg ---------------------------------------------------------------------------
 

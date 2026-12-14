@@ -12,10 +12,13 @@ ends). ``check`` does this:
 
 * **ended**: the process has exited (or its pipe has closed). It is reaped in that call, one
   WARNING line gives the exit code and the stderr tail (no address), and the reader opens it again:
-  the same address first, a new ``yt-dlp`` call from the second try on, ``RESTART_PAUSES_S`` apart,
-  at most ``RESTART_MAX`` tries in a row (a try that gives a unit resets the count). A refusal in
-  the stderr (HTTP 403 or 429, a sign-in) is never tried again. When the tries are used up the
-  reader is ``ended`` for good, and ``on_give_up`` runs (the feed ends).
+  the same address first, a new ``yt-dlp`` call from the second try on, ``RESTART_PAUSES_S`` apart
+  (2, 5, 10, 20 and 30 s), at most ``RESTART_MAX`` (5) tries in a row. The count goes back to 0
+  only when a process has given units for ``GOOD_RUN_S`` (60 s) from its open: a process that
+  dies sooner is the next try, so a flapping feed gives up after its tries and opens at most once
+  a minute. A refusal in the stderr (any HTTP 4xx but 404, a sign-in) is never tried again. When
+  the tries are used up (about 70 s of pauses, plus the time each process lives) the reader is
+  ``ended`` for good, and ``on_give_up`` runs (the feed ends).
 * **stalled**: the process is alive and no new unit (a frame for a feed, a lump of audio) came for
   ``STALL_S`` seconds (``STALL_FIRST_S`` before the first unit of a process). One WARNING line says
   so, and ``health`` says ``stalled`` since the time of the last unit. When a unit comes, one INFO
@@ -62,8 +65,10 @@ log = logging.getLogger(__name__)
 STALL_S = 15.0  # three group rhythms, 5 s above a double group: a normal feed never reaches it
 STALL_FIRST_S = 30.0  # before the first unit of a process: more than twice the slowest start
 STALL_RESTART_S = 45.0  # 12 s above the longest stall that healed itself: stop and open again
-RESTART_MAX = 3  # tries to open it again in a row, with no unit in between
-RESTART_PAUSES_S = (2.0, 5.0, 10.0)  # the pause before try 1, 2 and 3
+# A network gap of half a minute must not end a liftoff watch: 5 tries, 67 s of pauses in all.
+RESTART_MAX = 5  # tries to open it again in a row, until a process has run GOOD_RUN_S
+RESTART_PAUSES_S = (2.0, 5.0, 10.0, 20.0, 30.0)  # the pause before try 1 to 5
+GOOD_RUN_S = 60.0  # a process that gave units this long from its open gives the tries back
 TICK_S = 1.0  # how often a quiet reader is checked: an end or a stall is seen within this
 STOP_WAIT_S = 1.0  # how long a stopped process gets to end, before it is killed
 STDERR_SHOWN = 200  # characters of the stderr tail that a log line shows
@@ -71,16 +76,40 @@ STDERR_SHOWN = 200  # characters of the stderr tail that a log line shows
 READ_SIZE = 65536
 STDERR_TAIL_BYTES = 4096
 
+_REST = r"(?:[/?#][^\s'\"]*)?"  # a path, a query or a fragment: it goes with its host
 _URL = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
-_IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
-_HOST = re.compile(r"\b(?=[\w.-]*[A-Za-z])[\w-]+(?:\.[\w-]+)+(?::\d+)?\b")
+_IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?" + _REST)
+_HOST = re.compile(r"\b(?=[\w.-]*[A-Za-z])[\w-]+(?:\.[\w-]+)+(?::\d+)?" + _REST)
+_H = r"[0-9A-Fa-f]{1,4}"
+# An IPv6 address has 8 groups, or a ``::``; a time such as 12:30:15 has neither.
+_IPV6 = re.compile(
+    r"(?<![\w:])\[?(?:(?:"
+    + _H
+    + r":){7}"
+    + _H
+    + r"|(?:"
+    + _H
+    + r":){1,7}:(?:"
+    + _H
+    + r"(?::"
+    + _H
+    + r"){0,6})?|::(?:"
+    + _H
+    + r"(?::"
+    + _H
+    + r"){0,6})?)\]?(?::\d+)?(?![\w:])"
+)
+# ``[youtube] AbCdEfGhIjK: Downloading ...``: the id names the video.
+_EXTRACTOR_ID = re.compile(r"(\[[A-Za-z0-9:_-]+\]\s+)[\w-]{8,}(?=:)")
 
 
 def scrub(text: str, limit: int = STDERR_SHOWN) -> str:
-    """One line of ``text`` for a log, with every address (a URL, an IP, a host name) replaced by
-    ``<address>``, cut to the last ``limit`` characters."""
+    """One line of ``text`` for a log, with every address (a URL, an IP, a host name, with its
+    path and query) replaced by ``<address>`` and a video id by ``<id>``, cut to the last
+    ``limit`` characters."""
     line = " ".join((text or "").split())
-    for pattern in (_URL, _IPV4, _HOST):
+    line = _EXTRACTOR_ID.sub(r"\1<id>", line)
+    for pattern in (_URL, _IPV6, _IPV4, _HOST):
         line = pattern.sub("<address>", line)
     return line[-limit:]
 
@@ -303,6 +332,7 @@ class Reader:
                     self._try_again()
                 return
             self._recover_if_units()
+            self._settle_tries()
             code = child.proc.poll()
             if code is None and not child.thread.is_alive():  # stdout closed, process not yet gone
                 code = stop_process(child.proc)
@@ -315,14 +345,28 @@ class Reader:
     # -- the three states ----------------------------------------------------------------------
 
     def _recover_if_units(self) -> bool:
-        """A unit came since the episode began: one INFO line, the tries start again."""
+        """A unit came since the episode began: one INFO line. The tries are not given back yet:
+        ``_settle_tries`` does that after ``GOOD_RUN_S``."""
         last = self._last_unit
         if self._since is None or not self._got_unit or last is None or last <= self._since:
             return False
         log.info("%s recovered after %.0f s", self.label, (last - self._since).total_seconds())
-        self._since, self._tries = None, 0
+        self._since = None
         self._set(FeedHealth(OK))
         return True
+
+    def _settle_tries(self) -> None:
+        """The tries go back to 0 when the process has given units for ``GOOD_RUN_S`` from its
+        open. A process that gave one unit and died is the next try (Tasks#1956 review)."""
+        last, opened = self._last_unit, self._opened_at
+        if (
+            self._tries
+            and self._got_unit
+            and last is not None
+            and opened is not None
+            and (last - opened).total_seconds() >= GOOD_RUN_S
+        ):
+            self._tries = 0
 
     def _watch_units(self, now: datetime, child: Child) -> None:
         got, last = self._got_unit, self._last_unit
@@ -340,6 +384,7 @@ class Reader:
         """The process is gone (``poll`` reaped it, or ``stop_process`` did). Say why, drop its
         pipes, and open it again or give up."""
         child = self._child
+        self._settle_tries()
         text = child.stderr_text(wait_s=1.0) if child is not None else ""
         self._drop_child()
         cause = scrub(text)
@@ -389,8 +434,12 @@ class Reader:
         except (OSError, subprocess.SubprocessError) as exc:
             # The text of these can hold the address: the type only.
             self._lost(self._clock(), f"opening it again failed: {type(exc).__name__}")
+        except Exception as exc:  # noqa: BLE001  any other fault is one more lost try, never a hang
+            self._lost(self._clock(), f"opening it again failed: {type(exc).__name__}")
 
     def _open(self, *, first: bool) -> None:
+        if self._closed:  # no ffmpeg starts after ``close``
+            return
         if first:
             self._url = self._address()
         elif self._tries >= 2:

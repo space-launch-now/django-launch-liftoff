@@ -22,7 +22,13 @@ from launch_liftoff.engine.feeds import ENDED, OK, STALLED
 from launch_liftoff.errors import StreamEnded
 from launch_liftoff.sources import reader as reader_mod
 from launch_liftoff.sources import ytdlp
-from launch_liftoff.sources.reader import RESTART_MAX, RESTART_PAUSES_S, STALL_RESTART_S, scrub
+from launch_liftoff.sources.reader import (
+    GOOD_RUN_S,
+    RESTART_MAX,
+    RESTART_PAUSES_S,
+    STALL_RESTART_S,
+    scrub,
+)
 from launch_liftoff.sources.ytdlp import YtDlpFrameSource
 from launch_liftoff.types import StreamRef
 from tests.scenario import NET
@@ -318,8 +324,10 @@ def test_the_tries_are_capped_paused_and_use_a_new_address_from_the_second_on(ri
     feed = r.feeds[1.0]
     assert feed.ended and feed.health().reason == health.reason
     urls = [a[a.index("-i") + 1] for a in r.argv if "fps=1,scale=640:-2" in a]
-    # the first process and try 1 use one address; try 2 and 3 ask yt-dlp again
-    assert urls == [f"https://media.invalid/v{n}.m3u8" for n in (1, 1, 2, 3)]
+    # the first process and try 1 use one address; tries 2 to 5 ask yt-dlp again each time
+    assert urls == ["https://media.invalid/v1.m3u8"] + [
+        f"https://media.invalid/v{n}.m3u8" for n in (1, *range(2, RESTART_MAX + 1))
+    ]
     assert len(r.live_procs()) == 2  # the other two readers; the dead feed has none
     assert len(lines(caplog, logging.WARNING)) == RESTART_MAX + 1
     assert_no_secret(caplog)
@@ -328,22 +336,49 @@ def test_the_tries_are_capped_paused_and_use_a_new_address_from_the_second_on(ri
     assert len(r.procs) == 3 + RESTART_MAX  # nothing starts after the end
 
 
-def test_a_unit_after_a_try_gives_the_tries_back(rig):
+def test_a_process_that_ran_a_minute_gives_the_tries_back(rig):
     r = rig()
     name = "audio"
     now = 0.0
-    for _ in range(RESTART_MAX + 2):  # more drops than the cap, each with audio in between
+    for _ in range(RESTART_MAX + 2):  # more drops than the cap, each after a good run
         r.at(now)
         r.proc(name).die(1, TLS_TEXT)
         r.check(name)
-        now += RESTART_PAUSES_S[0]
+        now += RESTART_PAUSES_S[0]  # always try 1: the count went back
         r.at(now)
         r.check(name)  # the new process
         r.unit(name, now + 1.0)
-        r.check(name)  # recovered: the count starts again
-        now += 100.0
+        r.check(name)
+        r.unit(name, now + GOOD_RUN_S + 1.0)  # units for a minute from the open
+        r.check(name)
+        now += GOOD_RUN_S + 40.0
     assert r.reader(name).health().state == OK
     assert r.ytdlp_calls == 1  # every try used the first address
+
+
+def test_a_feed_that_gives_a_unit_and_dies_again_and_again_gives_up_after_the_tries(rig, caplog):
+    r = rig()
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    name = "feed-1"
+    now = 0.0
+    r.unit(name, now)
+    for attempt in range(RESTART_MAX):
+        r.proc(name).die(1, TLS_TEXT)
+        r.at(now)
+        r.check(name)  # the end
+        now += RESTART_PAUSES_S[attempt]
+        r.at(now)
+        r.check(name)  # the new process
+        r.unit(name, now + 1.0)  # one frame, then it dies: a recovery that is not a good run
+        r.check(name)
+    r.proc(name).die(1, TLS_TEXT)
+    r.check(name)
+    assert r.reader(name).health().state == ENDED
+    assert len(r.procs) == 3 + RESTART_MAX  # one open for each try: never more
+    assert "gave up after" in r.reader(name).health().reason
+    r.at(now + 1000)
+    r.check(name)
+    assert len(r.procs) == 3 + RESTART_MAX
 
 
 def test_a_refusal_in_the_stderr_is_never_tried_again(rig, caplog):
@@ -407,11 +442,13 @@ def test_audio_gives_no_clip_while_it_is_stalled_or_reopening_and_raises_when_it
     assert clip.duration_s <= 3.0 + 1e-6  # only the new run: no sample of the old one again
     assert r.stream._pcm.runs == 2
 
-    for _ in range(RESTART_MAX + 1):  # now it fails for good
-        r.proc("audio").die(1, TLS_TEXT)
+    for _ in range(RESTART_MAX + 1):  # now every new process dies at once, until it gives up
+        if r.reader("audio").child is not None:
+            r.proc("audio").die(1, TLS_TEXT)
         r.check("audio")
-        r.at(r.clock["s"] + 20.0)
+        r.at(r.clock["s"] + 40.0)
         r.check("audio")
+    assert r.reader("audio").health().state == ENDED
     with pytest.raises(StreamEnded, match="the audio ended"):
         r.stream.audio(5.0)
 
@@ -523,3 +560,133 @@ def test_a_stamper_starts_a_new_run_at_the_first_frame_after_a_new_process():
     assert stamp >= NET + timedelta(seconds=99)  # on the new run, not 1 s after the old line
     now["s"] = 101.0
     assert stamper() > stamp
+
+
+# --- fixes of the code review ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Server returned 401 Unauthorized (authorization failed)",
+        "Server returned 403 Forbidden (access denied)",
+        "Server returned 429 Too Many Requests",
+        "Server returned 4XX Client Error, but not one of 40{0,1,3,4}",  # a 410 comes as this
+        "Server returned 400 Bad Request",
+        "HTTP Error 410: Gone",
+        "HTTP error 429",
+    ],
+)
+def test_any_http_4xx_but_404_is_a_refusal_and_is_never_tried_again(rig, text):
+    r = rig()
+    r.proc("feed-1").die(1, f"[https @ 0x1] {text}")
+    r.check("feed-1")
+    health = r.reader("feed-1").health()
+    assert health.state == ENDED and "refused by the site" in health.reason
+    assert len(r.procs) == 3
+
+
+@pytest.mark.parametrize("text", ["Server returned 404 Not Found", "HTTP Error 404: Not Found"])
+def test_a_404_is_not_a_refusal_a_live_segment_can_be_gone_for_a_moment(rig, text):
+    r = rig()
+    r.proc("feed-1").die(1, f"[https @ 0x1] {text}")
+    r.check("feed-1")
+    assert r.reader("feed-1").health().state == STALLED  # opening it again
+    r.at(RESTART_PAUSES_S[0])
+    r.check("feed-1")
+    assert len(r.procs) == 4
+
+
+def test_scrub_removes_ipv6_a_host_with_its_path_and_query_and_a_video_id():
+    text = scrub(
+        "connect to 2001:db8:4001:81d::200e failed; [2001:db8::1]:443 refused; "
+        "GET host.example.invalid/videoplayback?expire=1&sig=SECRET failed; "
+        "[youtube] AbCdEfGhIjK: Downloading webpage; at 12:30:15 done; "
+        "2001:db8:0:0:0:0:0:7 end"
+    )
+    for leak in ("2001", "db8", "videoplayback", "SECRET", "AbCdEfGhIjK", "host.example"):
+        assert leak not in text, text
+    assert "12:30:15" in text  # a time is no address
+    assert "[youtube] <id>: Downloading webpage" in text
+
+
+def test_a_fault_of_the_open_that_the_list_does_not_name_is_one_more_lost_try(rig, caplog):
+    r = rig()
+    caplog.set_level(logging.INFO, logger=LOGGER)
+
+    def broken(args, **kw):
+        raise TypeError("bug with https://cdn.example.invalid/x in its text")
+
+    r.stream._popen = broken
+    r.proc("feed-5").die(1, TLS_TEXT)
+    r.check("feed-5")
+    now = 0.0
+    for attempt in range(RESTART_MAX):  # each try raises; none may leave the reader stuck
+        now += RESTART_PAUSES_S[attempt]
+        r.at(now)
+        r.check("feed-5")
+    health = r.reader("feed-5").health()
+    assert health.state == ENDED and "gave up after" in health.reason
+    assert any("opening it again failed: TypeError" in m for m in lines(caplog, logging.WARNING))
+    assert_no_secret(caplog)
+    assert r.feeds[5.0].ended
+
+
+def test_the_audio_run_after_a_new_process_starts_at_its_first_chunk_not_at_its_open():
+    now = {"s": 0.0}
+    pcm = ytdlp._PcmBuffer(clock=lambda: NET + timedelta(seconds=now["s"]))
+    for second in range(4):
+        now["s"] = float(second)
+        pcm.feed(PCM_SECOND)
+    now["s"] = 10.0
+    pcm.reopen()  # the new ffmpeg starts at second 10 ...
+    now["s"] = 11.0
+    assert pcm.tail(5.0) == (b"", None)  # nothing until it gives audio
+    now["s"] = 23.0  # ... and its first audio comes 13 s later
+    pcm.feed(PCM_SECOND)
+    now["s"] = 24.0
+    pcm.feed(PCM_SECOND)
+    now["s"] = 30.0
+    data, started = pcm.tail(5.0)
+    assert data and pcm.runs == 2
+    assert started >= NET + timedelta(seconds=22)  # not stamped at the open, 12 s early
+
+
+def test_close_before_a_try_starts_no_ffmpeg(rig):
+    r = rig()
+    reader = r.reader("feed-1")
+    reader.halt()
+    reader._open(first=False)
+    assert len(r.procs) == 3
+
+
+def test_a_yt_dlp_call_for_a_new_address_does_not_hold_the_address_lock_and_serves_both_readers():
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def runner(args, timeout):
+        calls.append(1)
+        started.set()
+        assert release.wait(5.0)
+        info = {"live_status": "is_live", "url": f"https://media.invalid/n{len(calls)}.m3u8"}
+        return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(info))
+
+    source = YtDlpFrameSource("youtube", runner=runner, supervise=False)
+    stream = source.open(StreamRef("youtube", "https://example.invalid/watch"))
+    stream._url = "https://media.invalid/old.m3u8"
+    results = []
+    # Both ask for a new address after the same failed one.
+    failed = stream._url
+    threads = [
+        threading.Thread(target=lambda: results.append(stream._new_media_url(failed)))
+        for _ in range(2)
+    ]
+    for t in threads:
+        t.start()
+    assert started.wait(5.0)
+    assert stream._url_lock.acquire(timeout=1.0)  # not held during the call
+    stream._url_lock.release()
+    release.set()
+    for t in threads:
+        t.join(5.0)
+    assert len(calls) == 1 and results == ["https://media.invalid/n1.m3u8"] * 2
