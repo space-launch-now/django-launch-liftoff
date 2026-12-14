@@ -56,8 +56,9 @@ RUN_SETTLE_S = 10.0
 # would be up to the length of the burst too late for the rest of the watch. A frame is handed out
 # at once, but its run freezes after the same time.
 RUN_FIRST_SETTLE_S = 2.0
-# The old names, from when only the audio used them. The audio no longer uses the lag limit
-# (``_SkipWatch``); the name stays as the bound that the tests hold a new run to.
+# The old names, from when only the audio used them. The audio takes the lag limit as a bound on
+# the creep of its troughs (``_SkipWatch``): a new run starts when they are this much over the
+# first of the run.
 AUDIO_MAX_LAG_S = RUN_MAX_LAG_S
 AUDIO_SETTLE_S = RUN_SETTLE_S
 AUDIO_FIRST_SETTLE_S = RUN_FIRST_SETTLE_S
@@ -89,6 +90,9 @@ AUDIO_GROUP_S = 3.0
 # the groups (about 0.8 s), which moves the troughs up and down. A catch-up has to gain this much
 # in ``RUN_SETTLE_S``: about 1.1 times real time.
 AUDIO_FALL_S = 1.0
+# A rise that has not fallen holds the clips back this long at the most (counted from its first
+# rise): then a new run starts, whatever the troughs do (a stream that rises each 12 s).
+AUDIO_SUSPECT_MAX_S = 30.0
 
 YTDLP_TIMEOUT_S = 60.0
 # ``close`` gives each ffmpeg this long (all of them together) to end after ``terminate``, and
@@ -249,73 +253,118 @@ class _SkipWatch:
     catch up lifts the troughs as well, but they fall again. So the watch compares the troughs of
     the last ``AUDIO_TROUGH_WINDOW_S`` with the older ones. A rise of ``AUDIO_SKIP_MIN_S`` that
     has not fallen by ``AUDIO_FALL_S`` for ``RUN_SETTLE_S`` is a skip. A further rise (a second
-    stall inside a catch-up) starts the wait again: the catch-up is then judged from the new top.
+    stall inside a catch-up) starts that wait again: the catch-up is then judged from the new top.
+    The settle wait and the window are the same number (10 s) on purpose: a window that has
+    passed since the rise holds only troughs of the new level.
 
     While a rise is watched and has not fallen yet, the audio may be a skip, and a clip would be
-    stamped on the old time line: ``suspect`` says so, and the buffer gives no clip. A skip is
-    then found within about two windows, and a catch-up gives its first fall at once.
+    stamped on the old time line: ``suspect`` says so, and the buffer gives no clip. Rises that
+    keep coming (a stream at 0.8 times real time, or a small skip each 15 s) restart the wait
+    each time, so the decision is also forced ``AUDIO_SUSPECT_MAX_S`` after the first rise of a
+    suspect time: a new run starts, which is a forward jump like a skip. The audio is then
+    without a clip for that long at the most.
+
+    A lag that creeps up without a rise (a reader that is a little slow) shows as the trough
+    over the first trough of the run: more than ``AUDIO_MAX_LAG_S`` of it starts a new run, so a
+    slow reader's times are never more than that behind. The creep of a real stream (0.8 s a
+    minute) reaches it after about 19 minutes.
 
     Known limits. A skip that lifts the troughs by less than ``AUDIO_SKIP_MIN_S`` (3 s) is no more
     than a late segment and goes unseen. A catch-up slower than 1.1 times real time falls by
-    less than ``AUDIO_FALL_S`` in ``RUN_SETTLE_S`` and counts as a skip. A stream whose segments are
-    longer than the window shows a saw-tooth in the troughs as well and may be held back for a
-    window.
+    less than ``AUDIO_FALL_S`` in ``RUN_SETTLE_S`` and counts as a skip. The watch is blind for the
+    first ``AUDIO_TROUGH_WINDOW_S`` of a run and of a stream after ``reopen``: it has nothing
+    older to compare with, so a skip there is seen when the window has passed (late, not never,
+    because the troughs from before the skip stay in the base for 30 s). A skip of 3 to 10 s
+    leaves the troughs from before it in the window for about (10 - skip) s: a clip given in
+    that time holds audio after the skip on the old line, early by at most the skip, and not more
+    than about 10 s of audio. A stream whose segments are longer than the window shows a
+    saw-tooth in the troughs and may be held back for a window.
     """
 
     def __init__(self, bytes_per_s: int) -> None:
         self._rate = bytes_per_s
         self._seen: list[tuple[float, float, int]] = []  # (wall s, guess s, position)
         self._base = 0.0  # the least older trough, as a guess
+        self._origin: float | None = None  # the first base of the run
         self._jump = 0  # the position at which the audio after the rise starts
         self._floor: float | None = None  # the least trough since the rise began
         self._since = 0.0  # when the troughs last fell, or rose
         self._began = 0.0  # when the rise began, or rose again
+        self._suspect_since = 0.0  # when the rise began and had not fallen yet
         self._fell = False
 
     def reset(self) -> None:
         self._seen.clear()
         self._floor = None
         self._fell = False
+        self._jump = 0
+        self._origin = None
 
     @property
     def suspect(self) -> bool:
         """A rise of the troughs is watched and has not fallen yet."""
         return self._floor is not None and not self._fell
 
+    @property
+    def jump(self) -> int:
+        """The position of the first sample after the last trough that was not lifted: the audio
+        from there on follows the skip. 0 when there is none."""
+        return self._jump
+
     def observe(self, now: datetime, position: int) -> bool:
-        """Take the position after the newest sample. True when the audio has skipped."""
+        """Take the position after the newest sample. True when a new run is due."""
         t = now.timestamp()
-        seen = self._seen
-        seen.append((t, t - position / self._rate, position))
-        edge = t - AUDIO_TROUGH_WINDOW_S
-        cut = 0  # the samples before it are older than the window
-        while seen[cut][0] <= edge:
-            cut += 1
-        first = cut  # the samples before it are too old for the base
+        self._seen.append((t, t - position / self._rate, position))
+        cut, first = self._split(t)
+        if self._floor is None and cut == 0:  # nothing older than the window to compare with
+            return False
+        top = min(g for _, g, _ in self._seen[cut:])
         if self._floor is None:
-            if cut == 0:  # nothing older than the window to compare with
-                return False
+            self._base = min(g for _, g, _ in self._seen[first:cut])
+            if self._origin is None:
+                self._origin = self._base
+        if top - self._base < AUDIO_SKIP_MIN_S:
+            self._floor, self._jump = None, 0
+            del self._seen[:first]
+            assert self._origin is not None
+            return top - self._origin > AUDIO_MAX_LAG_S
+        self._track(t, top, first, cut)
+        del self._seen[:cut]
+        if t - self._since >= RUN_SETTLE_S:
+            return True
+        return self.suspect and t - self._suspect_since >= AUDIO_SUSPECT_MAX_S
+
+    def _split(self, t: float) -> tuple[int, int]:
+        """Where the window starts in ``_seen`` (the samples before it are older than it), and
+        where the base starts (the samples before it are more than ``AUDIO_BASE_SPAN_S`` before
+        the newest older one). Only a watch that is not in a rise needs the base."""
+        seen = self._seen
+        edge = t - AUDIO_TROUGH_WINDOW_S
+        cut = 0
+        while seen[cut][0] <= edge:  # the newest sample is in the window: this ends
+            cut += 1
+        first = cut
+        if self._floor is None and cut:
             keep = seen[cut - 1][0] - AUDIO_BASE_SPAN_S
             first = 0
             while seen[first][0] < keep:
                 first += 1
-            self._base = min(g for _, g, _ in seen[first:cut])
-        top = min(g for _, g, _ in seen[cut:])
-        if top - self._base < AUDIO_SKIP_MIN_S:
-            self._floor = None
-            del seen[:first]
-            return False
+        return cut, first
+
+    def _track(self, t: float, top: float, first: int, cut: int) -> None:
+        """The state machine of a rise of the troughs."""
         if self._floor is None:  # a rise begins: note where the audio after it starts
             self._jump = self._last_low(first, cut)
             self._floor, self._since, self._began, self._fell = top, t, t, False
-        elif top > self._floor + AUDIO_SKIP_RISE_S:
-            self._floor, self._since, self._began, self._fell = top, t, t, False
+            self._suspect_since = t
+        elif top > self._floor + AUDIO_SKIP_RISE_S:  # a second stall: the wait starts again
+            self._floor, self._since, self._began = top, t, t
+            if self._fell:
+                self._fell, self._suspect_since = False, t
         elif top < self._floor - AUDIO_FALL_S:
             # The group that carries the rise falls by a segment as it arrives: no catch-up yet.
             self._floor, self._since = top, t
             self._fell = self._fell or t - self._began >= AUDIO_GROUP_S
-        del seen[:cut]
-        return t - self._since >= RUN_SETTLE_S
 
     def _last_low(self, first: int, cut: int) -> int:
         """The position after the newest older sample that is not lifted, or 0."""
@@ -324,12 +373,6 @@ class _SkipWatch:
             if guess < low:
                 return position
         return 0
-
-    @property
-    def jump(self) -> int:
-        """The position of the first sample after the last trough that was not lifted: the audio
-        from there on follows the skip. 0 when there is none."""
-        return self._jump
 
 
 class _PcmBuffer:

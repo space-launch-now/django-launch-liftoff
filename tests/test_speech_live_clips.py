@@ -1070,3 +1070,122 @@ def test_no_clip_is_given_in_the_settle_time_after_a_skip():
     assert during
     assert not any(during)
     assert any(ok for t, ok in watch.got if t >= stall[1] + 30.0)  # and the listens go on
+
+
+# --- Round 8: the review of Tasks#1949 ---------------------------------------------------------
+
+
+def _clips(sim, step_s, end_s, ask_s=30.0, begin_s=6.0):
+    """Ask for a clip each ``step_s`` of wall time: a list of (wall second, clip or None, runs)."""
+    out, t = [], begin_s
+    while t <= end_s:
+        sim.advance_to(t)
+        out.append((t, sim.stream.audio(ask_s), sim.stream._pcm.runs))
+        t += step_s
+    return out
+
+
+def _longest_gap(clips):
+    """The longest wall time between two clips (or the start and the end)."""
+    times = [t for t, clip, _ in clips if clip is not None]
+    return max(b - a for a, b in zip([clips[0][0], *times], [*times, clips[-1][0]], strict=True))
+
+
+def _assert_no_time_changes_in_a_run(clips):
+    seen = {}
+    for _, clip, runs in clips:
+        if clip is None:
+            continue
+        for label, at in _label_times(clip).items():
+            if (runs, label) in seen:
+                assert seen[(runs, label)] == at, (runs, label)
+            seen[(runs, label)] = at
+
+
+@pytest.mark.parametrize("every_s", [6.0, 8.0, 12.0, 15.0])
+def test_rises_of_the_lag_that_keep_coming_do_not_hold_the_clips_back_for_ever(every_s):
+    # the trough rises by 2 s each ``every_s``: a stream at 0.83 times real time, or a small skip
+    sim = Sim(1.0, natural=lambda k: k + 1.0 + 2.0 * (k // every_s))
+    clips = _clips(sim, 1.0, 300.0)
+    assert sum(clip is not None for _, clip, _ in clips) > 100
+    assert _longest_gap(clips) <= ytdlp.AUDIO_SUSPECT_MAX_S + 12.0
+    _assert_no_time_changes_in_a_run(clips)
+
+
+def test_a_reader_that_runs_slow_for_good_is_never_more_than_the_limit_behind():
+    # 0.95 times real time for 2 hours: the lag grows 3 s a minute, and a new run starts each
+    # time the trough is AUDIO_MAX_LAG_S over the first of the run
+    sim = Sim(5.0, natural=lambda k: (k + 1) * 5.0 / 0.95)
+    worst, t = 0.0, 6.0
+    while t <= 7200.0:
+        sim.advance_to(t)
+        clip = sim.stream.audio(10.0)
+        if clip is not None:
+            end = clip.started_at + timedelta(seconds=clip.duration_s)
+            worst = max(worst, (sim.clock() - end).total_seconds())
+        t += 5.0
+    assert worst <= ytdlp.AUDIO_MAX_LAG_S + ytdlp.AUDIO_TROUGH_WINDOW_S + 5.0
+    # 15 s of lag at 0.05 s per s is 300 s, and each run needs the window before it can see it
+    assert 20 <= sim.stream._pcm.runs <= 26, sim.stream._pcm.runs
+
+
+@pytest.mark.parametrize("skip_s", [4.0, 6.0, 9.0])
+def test_a_clip_given_in_the_blind_gap_of_a_small_skip_is_early_by_the_skip_at_most(skip_s):
+    # Pre-skip troughs stay in the window for (10 - skip) s: a clip in that time holds audio after
+    # the skip on the old line. It is early by the skip at most, for about 10 s of audio, and
+    # every sample after the new run began is on the wall clock.
+    stall = (100.0, 100.0 + skip_s)
+    sim = _rhythm_sim(5.0, seed=2, stall=stall, mode="skip")
+    clips = _clips(sim, 1.0, stall[1] + 60.0, ask_s=20.0, begin_s=90.0)
+    early, late_ok = set(), 0
+    for _, clip, runs in clips:
+        if clip is None:
+            continue
+        for label, at in _label_times(clip).items():
+            error = (at - NET).total_seconds() - (label - 1)  # label = stream second + 1
+            if label - 1 < stall[1]:
+                continue
+            if runs == 1:
+                assert -skip_s - 1.5 <= error <= 1.5, (label, error)
+                early.add(label)
+            else:
+                assert abs(error) <= 1.5, (label, error)
+                late_ok += 1
+    assert len(early) <= 12
+    assert late_ok > 20
+    _assert_no_time_changes_in_a_run(clips)
+
+
+def test_a_skip_in_a_stream_of_segments_of_10_seconds_is_seen_and_the_clips_come():
+    stall = (130.0, 150.0)
+    sim = _rhythm_sim(10.0, seed=2, stall=stall, mode="skip")
+    clips = _clips(sim, 2.0, 300.0, ask_s=30.0, begin_s=14.0)
+    assert sim.stream._pcm.runs == 2
+    assert _longest_gap(clips) <= ytdlp.AUDIO_SUSPECT_MAX_S + 12.0
+    labels = _label_times([c for _, c, _ in clips if c is not None][-1])
+    label = max(labels)
+    assert abs((labels[label] - NET).total_seconds() - (label - 1)) <= 3.0
+
+
+@pytest.mark.parametrize("skip_at_s", [2.0, 6.0, 12.0, 25.0])
+def test_a_skip_in_the_first_seconds_of_a_run_is_seen_though_late(skip_at_s):
+    stall = (skip_at_s, skip_at_s + 20.0)
+    sim = _rhythm_sim(5.0, seed=2, stall=stall, mode="skip")
+    clips = _clips(sim, 1.0, 150.0, ask_s=20.0, begin_s=1.0)
+    last = [(c, r) for _, c, r in clips if c is not None][-1]
+    labels = _label_times(last[0])
+    label = max(labels)
+    error = (labels[label] - NET).total_seconds() - (label - 1)
+    assert abs(error) <= 3.0, (error, last[1])
+
+
+def test_a_skip_in_the_first_seconds_after_a_reopen_is_seen_though_late():
+    sim = _rhythm_sim(5.0, seed=2, stall=(70.0, 90.0), mode="skip")
+    sim.advance_to(60.0)
+    sim.stream._pcm.reopen()  # a new ffmpeg: the first chunk starts a new run
+    clips = _clips(sim, 1.0, 200.0, ask_s=20.0, begin_s=60.0)
+    last = [c for _, c, _ in clips if c is not None][-1]
+    labels = _label_times(last)
+    label = max(labels)
+    error = (labels[label] - NET).total_seconds() - (label - 1)
+    assert abs(error) <= 3.0
