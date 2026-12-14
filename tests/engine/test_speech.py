@@ -3,6 +3,7 @@
 import ast
 import inspect
 import json
+import logging
 import threading
 from datetime import timedelta
 
@@ -418,6 +419,35 @@ def test_the_witness_ends_quietly_when_the_stream_ends():
     witness = SpeechWitness(audio, Script(), RecordedVision([]), now=Clock())
     witness.run(out.append, threading.Event())  # returns, does not loop
     assert out == []
+
+
+def test_audio_that_ends_for_good_logs_one_info_line_and_tells_the_host(caplog):
+    # Mutation: drop ``_audio_ended``: no line, and the host is not told.
+    told: list[str] = []
+
+    def audio(seconds):
+        raise StreamEnded("the audio ended: ffmpeg stopped")
+
+    witness = SpeechWitness(
+        audio, Script(), RecordedVision([]), now=Clock(), on_audio_end=told.append
+    )
+    with caplog.at_level(logging.INFO, logger="launch_liftoff.engine.witnesses.speech"):
+        witness.run([].append, threading.Event())
+    lines = [r for r in caplog.records if "audio ended" in r.getMessage()]
+    assert [r.levelno for r in lines] == [logging.INFO]
+    assert "ffmpeg stopped" in lines[0].getMessage()
+    assert told == ["the audio ended: ffmpeg stopped"]
+
+
+def test_a_host_callback_that_fails_does_not_fail_the_witness(caplog):
+    def audio(seconds):
+        raise StreamEnded("over")
+
+    def boom(reason):
+        raise RuntimeError("no")
+
+    witness = SpeechWitness(audio, Script(), RecordedVision([]), now=Clock(), on_audio_end=boom)
+    witness.run([].append, threading.Event())  # returns
 
 
 # --- the reader ---------------------------------------------------------------------------

@@ -204,7 +204,9 @@ class SpeechWitness(Witness):
     ``read_gap_s`` is the least time between the starts of two reads. ``on_heard`` is called
     after each listen that got a clip (also one that heard nothing) with the words the witness
     keeps (a copy, oldest first); the runner keeps them for the commentary of a notice. It runs
-    on the witness thread and must not raise (a fault is logged and ignored).
+    on the witness thread and must not raise (a fault is logged and ignored). ``on_audio_end`` is
+    called once, with the cause, when the audio source says it ended for good (``StreamEnded``);
+    the witness then stops, and logs one INFO line.
 
     A read starts when new words hold a hold, scrub or resume phrase (``speech_triggers``; a
     liftoff phrase does not start one). A trigger that comes while a read is in flight, or
@@ -226,9 +228,11 @@ class SpeechWitness(Witness):
         clip_s: float = CLIP_S,
         listen_every_s: float | None = None,
         on_heard: Callable[[list[HeardWord]], None] | None = None,
+        on_audio_end: Callable[[str], None] | None = None,
     ) -> None:
         params = params or EngineParams()
         self._on_heard = on_heard
+        self._on_audio_end = on_audio_end
         self._audio = audio
         self._transcriber = transcriber
         self._now = now or (lambda: datetime.now(UTC))
@@ -253,9 +257,20 @@ class SpeechWitness(Witness):
         while not stop.is_set():
             try:
                 self.step(emit)
-            except StreamEnded:
+            except StreamEnded as exc:
+                self._audio_ended(str(exc))
                 return
             stop.wait(self._listen_every_s)
+
+    def _audio_ended(self, reason: str) -> None:
+        """The audio ended for good: log it once, and tell the host so a notice can say it."""
+        logger.info("the audio ended; the speech witness stops listening: %s", reason[:200])
+        if self._on_audio_end is None:
+            return
+        try:
+            self._on_audio_end(reason)
+        except Exception as exc:  # a note for a notice must never fail the witness
+            logger.warning("speech on_audio_end failed: %s", type(exc).__name__)
 
     def step(self, emit: Emit) -> None:
         """One listen: fetch audio, hear counts, start a read when one is due.
