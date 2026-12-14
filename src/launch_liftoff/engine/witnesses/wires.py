@@ -109,7 +109,7 @@ _MOVING_MIN_PIXELS = 30  # the median needs more moving pixels than this
 HOLD_S = 3.0  # a fired wire stays on this long (guess G15, the Tasks#1865 worker's choice)
 PULSE_EVERY_S = 1.0  # frame seconds between two pulses of one wire
 _POLL_S = 0.2  # wall seconds between two looks at the feed
-_POLL_FRAMES = 5 * FPS  # a look reads up to 5 s of frames, so a slow turn loses none
+_READ_ALL = 10_000  # a poll reads every frame the feed holds, so a burst or a slow turn loses none
 
 
 class WiresUnavailableError(ImportError):
@@ -343,7 +343,7 @@ class WireWitness(Witness):
         )
 
     def _new_frames(self) -> list[Frame]:
-        frames = self._feed.latest(_POLL_FRAMES, 0.0)
+        frames = self._feed.latest(_READ_ALL, 0.0)
         if self._seen is None:
             return frames
         return [f for f in frames if f.taken_at > self._seen]
@@ -354,10 +354,12 @@ class WireWitness(Witness):
             pulse = self.step()
             if pulse is not None:
                 emit(pulse)
-            if not warned and getattr(self._feed, "ended", False):
+            stop.wait(_POLL_S)
+            # ``ended`` is not on the ``FrameFeedLike`` protocol (it lives in engine/feeds.py, which
+            # another task owns), so read it with ``getattr``. No warning at a normal stop.
+            if not warned and not stop.is_set() and getattr(self._feed, "ended", False):
                 warned = True  # the watch goes on with the looks; this wire sends nothing more
                 log.warning("the wire feed of %s ended; the wire sends nothing more", self.name)
-            stop.wait(_POLL_S)
 
 
 class LightWitness(WireWitness):

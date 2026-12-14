@@ -54,6 +54,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import re
+import subprocess
 import threading
 import time
 from collections import deque
@@ -85,13 +86,12 @@ from launch_liftoff.engine.witness import ERROR_KIND, WitnessGroup
 from launch_liftoff.engine.witnesses import clock as clock_witness
 from launch_liftoff.engine.witnesses import stream_live as stream_live_witness
 from launch_liftoff.engine.witnesses import text as text_witness
-from launch_liftoff.engine.witnesses import wires
 from launch_liftoff.engine.witnesses.look import LOOK_ERROR, LOOK_KIND, LookWitness
 from launch_liftoff.engine.witnesses.record import RecordSampler
 from launch_liftoff.engine.witnesses.speech import SPEECH, speech_factory
 from launch_liftoff.engine.witnesses.tick import Ticker
-from launch_liftoff.engine.witnesses.wires import light_factory, motion_factory
-from launch_liftoff.errors import BudgetExceeded
+from launch_liftoff.engine.witnesses.wires import FPS, light_factory, motion_factory
+from launch_liftoff.errors import BudgetExceeded, NotLive, StreamError, StreamRefused
 from launch_liftoff.scorer import score_detection
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
 from launch_liftoff.truth import TruthTracker
@@ -151,7 +151,7 @@ MODEL_CALLS_KEY = "model_calls"  # ``progress["extra"]["engine"]`` holds the mod
 _WIRE_KEEP = 120  # pulses kept for each wire: about two minutes at one pulse a second
 # Frames a second of the feed the light and motion wires read: the rate they were tuned at. The
 # look keeps its own feed at the look rate (Tasks#1951).
-WIRE_FEED_FPS = wires.FPS
+WIRE_FEED_FPS = FPS
 
 
 def outcome_for_end(reason: str) -> str:
@@ -287,18 +287,45 @@ def _wires_installed() -> bool:
     return all(importlib.util.find_spec(name) is not None for name in ("numpy", "cv2"))
 
 
+def _log_first_frame(label: str, feed: FrameFeedLike) -> None:
+    """Log once, at info level, the time of the first frame of ``feed``: the next live watch then
+    shows the offset between the look feed and the wire feed."""
+    remove: list[Callable[[], None]] = []
+
+    def seen(frame: Any) -> None:
+        if remove:
+            remove.pop()()
+            logger.info("first frame of the %s feed at %s", label, iso(frame.taken_at))
+
+    remove.append(feed.subscribe(seen))
+
+
 def _open_wire_feed(open_feed: Callable[..., FrameFeedLike]) -> FrameFeedLike | None:
     """The feed of the light and motion wires, at ``WIRE_FEED_FPS``; None (with one warning)
     when it cannot open. The stream closes it with its other feeds. The watch goes on with the
-    looks and the wires send nothing."""
+    looks and the wires send nothing.
+
+    Only the faults ``open_feed`` can raise are caught. A stream error (``StreamError``,
+    ``StreamRefused``, ``NotLive``) is logged with its text. An ``OSError`` or a subprocess error
+    can carry a media address in its text, so only its type is logged. Anything else is a bug and
+    propagates."""
     try:
-        return open_feed(WIRE_FEED_FPS)
-    except Exception as exc:  # noqa: BLE001  any fault of the wires must not stop the looks
+        feed = open_feed(WIRE_FEED_FPS)
+    except (StreamError, StreamRefused, NotLive) as exc:
+        logger.warning(
+            "the wire feed did not open (%s: %s); the light and motion wires do not run",
+            type(exc).__name__,
+            exc,
+        )
+        return None
+    except (OSError, subprocess.SubprocessError) as exc:
         logger.warning(
             "the wire feed did not open (%s); the light and motion wires do not run",
             type(exc).__name__,
         )
         return None
+    _log_first_frame("wire", feed)
+    return feed
 
 
 def default_witnesses(ctx: WitnessContext) -> Witnesses:
@@ -323,6 +350,7 @@ def default_witnesses(ctx: WitnessContext) -> Witnesses:
         )
     else:
         feed = open_feed()
+        _log_first_frame("look", feed)
         look = partial(LookWitness, feed, ctx.deps.vision, ctx.meter, ctx.params, now=ctx.clock)
         factories["look"] = look
         factories["look_slow"] = partial(look, slow=True)

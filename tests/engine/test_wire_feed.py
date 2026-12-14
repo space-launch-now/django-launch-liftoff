@@ -6,7 +6,8 @@ frames only: no process starts, no network, no recorded picture.
 """
 
 import logging
-import threading
+import subprocess
+from datetime import timedelta
 
 import pytest
 
@@ -16,7 +17,7 @@ from launch_liftoff.engine.runner import WIRE_FEED_FPS, WitnessContext, default_
 from launch_liftoff.engine.spend import SpendMeter
 from launch_liftoff.engine.witnesses import wires
 from launch_liftoff.engine.witnesses.wires import LightWitness
-from launch_liftoff.errors import StreamError
+from launch_liftoff.errors import NotLive, StreamError, StreamRefused
 from launch_liftoff.sources.file import FileFrameSource
 from launch_liftoff.testing import stub_frame
 from launch_liftoff.types import Deps, Frame, StreamRef
@@ -36,15 +37,16 @@ REF = StreamRef(kind="youtube", url="https://example.invalid/live")
 class SpyStream:
     """A file stream that notes each ``open_feed`` rate, and can refuse one."""
 
-    def __init__(self, inner, refuse=None):
+    def __init__(self, inner, refuse=None, error=None):
         self._inner = inner
         self.rates = []
         self._refuse = refuse
+        self._error = error or StreamError("ffmpeg did not start")
 
     def open_feed(self, fps=1.0):
         self.rates.append(fps)
         if fps == self._refuse:
-            raise StreamError("ffmpeg did not start")
+            raise self._error
         return self._inner.open_feed(fps)
 
     def __getattr__(self, name):
@@ -65,14 +67,10 @@ def quiet_frames(seconds=10, per_second=5):
     return [stub_frame(at(i / per_second - seconds)) for i in range(seconds * per_second)]
 
 
-def test_the_wire_rate_is_the_rate_the_wires_were_tuned_at():
-    assert WIRE_FEED_FPS == wires.FPS == 5
-
-
 def test_the_wires_get_their_own_feed_at_five_frames_and_the_look_keeps_its_own():
     spy = SpyStream(file_stream(quiet_frames(), lambda: NET))
     built = default_witnesses(context(spy))
-    assert spy.rates == [1.0, WIRE_FEED_FPS]
+    assert spy.rates == [1.0, wires.FPS]  # the wires' own tuned rate, 5
     look_feed = built.feed
     light, motion = built.factories["light"](), built.factories["motion"]()
     wire_feed = spy._inner.open_feed(WIRE_FEED_FPS)
@@ -82,16 +80,64 @@ def test_the_wires_get_their_own_feed_at_five_frames_and_the_look_keeps_its_own(
     assert len(wire_feed.latest(1000, 0.0)) == 5 * len(look_feed.latest(1000, 0.0))
 
 
-def test_a_wire_feed_that_will_not_open_leaves_the_looks_and_logs_once(caplog):
-    spy = SpyStream(file_stream(quiet_frames(), lambda: NET), refuse=WIRE_FEED_FPS)
+SECRET = "https://media.invalid/secret.m3u8"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [StreamError("ffmpeg did not start"), StreamRefused("blocked"), NotLive("not live")],
+)
+def test_a_wire_feed_the_stream_refuses_leaves_the_looks_and_logs_its_text(caplog, error):
+    spy = SpyStream(file_stream(quiet_frames(), lambda: NET), refuse=WIRE_FEED_FPS, error=error)
     with caplog.at_level(logging.WARNING):
         built = default_witnesses(context(spy))
     assert {"light", "motion"}.isdisjoint(built.factories)
     assert {"look", "look_slow", "clock", "text"} <= set(built.factories)
     assert built.feed is not None
-    lines = [r for r in caplog.records if "wire feed" in r.getMessage()]
+    lines = [r.getMessage() for r in caplog.records if "wire feed" in r.getMessage()]
     assert len(lines) == 1
-    assert "example.invalid" not in lines[0].getMessage()  # no address in the log line
+    assert type(error).__name__ in lines[0] and str(error) in lines[0]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError(SECRET), subprocess.CalledProcessError(1, ["ffmpeg", "-i", SECRET])],
+)
+def test_a_wire_feed_that_fails_in_the_system_logs_only_the_error_type(caplog, error):
+    spy = SpyStream(file_stream(quiet_frames(), lambda: NET), refuse=WIRE_FEED_FPS, error=error)
+    with caplog.at_level(logging.WARNING):
+        built = default_witnesses(context(spy))
+    assert {"light", "motion"}.isdisjoint(built.factories)
+    assert "look" in built.factories
+    lines = [r.getMessage() for r in caplog.records if "wire feed" in r.getMessage()]
+    assert len(lines) == 1
+    assert type(error).__name__ in lines[0]
+    assert "secret" not in lines[0] and "media.invalid" not in lines[0]
+
+
+def test_any_other_fault_of_the_wire_feed_is_a_bug_and_propagates():
+    spy = SpyStream(
+        file_stream(quiet_frames(), lambda: NET), refuse=WIRE_FEED_FPS, error=ValueError("bug")
+    )
+    with pytest.raises(ValueError, match="bug"):
+        default_witnesses(context(spy))
+
+
+def test_each_feed_logs_the_time_of_its_first_frame_once(caplog):
+    clock = {"t": at(-20)}
+    frames = quiet_frames(seconds=10)
+    stream = file_stream(frames, lambda: clock["t"])
+    built = default_witnesses(context(stream, lambda: clock["t"]))
+    with caplog.at_level(logging.INFO, logger="launch_liftoff.engine.runner"):
+        for feed in (stream.open_feed(1.0), stream.open_feed(WIRE_FEED_FPS)):
+            clock["t"] = at(0)
+            feed.advance()
+            clock["t"] = at(0) + timedelta(seconds=1)
+            feed.advance()
+    assert built.feed is stream.open_feed(1.0)
+    lines = [r.getMessage() for r in caplog.records if "first frame" in r.getMessage()]
+    assert len(lines) == 2
+    assert sum("look feed" in m for m in lines) == 1 and sum("wire feed" in m for m in lines) == 1
 
 
 def test_the_look_feed_failing_to_open_is_not_hidden():
@@ -100,20 +146,60 @@ def test_the_look_feed_failing_to_open_is_not_hidden():
         default_witnesses(context(spy))
 
 
+class Ticks:
+    """A stop flag with no clock: each ``wait`` is one poll, and ``stop_at`` polls end the run."""
+
+    def __init__(self, stop_at, set_during_wait=False):
+        self.polls, self._stop_at, self._during = 0, stop_at, set_during_wait
+        self._set = False
+
+    def is_set(self):
+        return self._set
+
+    def wait(self, timeout=None):
+        self.polls += 1
+        if self.polls >= self._stop_at:
+            self._set = True
+
+
 def test_a_wire_feed_that_ends_early_logs_once_and_the_wires_send_nothing(caplog):
     feed = FrameFeed()
-    witness = LightWitness(feed, now=lambda: at(0))
-    out, stop = [], threading.Event()
+    feed.finish()
+    out, ticks = [], Ticks(stop_at=4)
+    with caplog.at_level(logging.WARNING):
+        LightWitness(feed, now=lambda: at(0)).run(out.append, ticks)
+    assert out == [] and ticks.polls == 4
+    assert len([r for r in caplog.records if "wire feed" in r.getMessage()]) == 1
+
+
+def test_a_feed_closed_just_before_the_stop_does_not_warn(caplog):
+    feed = FrameFeed()
+    ticks = Ticks(stop_at=1)  # the first wait sets the stop; the feed ends in the same moment
     feed.finish()
     with caplog.at_level(logging.WARNING):
-        thread = threading.Thread(target=witness.run, args=(out.append, stop), daemon=True)
-        thread.start()
-        thread.join(0.7)  # several polls of 0.2 s
-        stop.set()
-        thread.join(5.0)
-    assert not thread.is_alive()
-    assert out == []
-    assert len([r for r in caplog.records if "wire feed" in r.getMessage()]) == 1
+        LightWitness(feed, now=lambda: at(0)).run([].append, ticks)
+    assert not [r for r in caplog.records if "wire feed" in r.getMessage()]
+
+
+def test_a_burst_of_frames_between_two_polls_is_stepped_once_each_in_order():
+    class Counting:
+        def __init__(self):
+            self.seen = []
+
+        def update(self, jpeg):
+            self.seen.append(int(jpeg))
+            return False
+
+    feed, detector = FrameFeed(), Counting()
+    witness = LightWitness(feed, detector, now=lambda: at(0))
+    for i in range(3):
+        feed.push(Frame(str(i).encode(), at(i * STEP)))
+    witness.step()
+    for i in range(3, 63):  # 60 frames arrive before the next poll
+        feed.push(Frame(str(i).encode(), at(i * STEP)))
+    witness.step()
+    witness.step()  # a poll with nothing new reads nothing again
+    assert detector.seen == list(range(63))
 
 
 def test_the_watch_opens_one_more_ffmpeg_at_five_frames_and_close_leaves_nothing():
