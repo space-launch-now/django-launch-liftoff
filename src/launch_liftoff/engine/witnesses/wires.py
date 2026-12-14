@@ -27,6 +27,7 @@ module imports without them; building a detector or a witness without them raise
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -38,6 +39,8 @@ from launch_liftoff.engine.pulses import Pulse
 from launch_liftoff.engine.registry import WitnessFactory
 from launch_liftoff.engine.witness import Emit, Witness
 from launch_liftoff.types import Frame
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "BASE_GAP_FRAMES",
@@ -346,10 +349,14 @@ class WireWitness(Witness):
         return [f for f in frames if f.taken_at > self._seen]
 
     def run(self, emit: Emit, stop: threading.Event) -> None:
+        warned = False
         while not stop.is_set():
             pulse = self.step()
             if pulse is not None:
                 emit(pulse)
+            if not warned and getattr(self._feed, "ended", False):
+                warned = True  # the watch goes on with the looks; this wire sends nothing more
+                log.warning("the wire feed of %s ended; the wire sends nothing more", self.name)
             stop.wait(_POLL_S)
 
 

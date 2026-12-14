@@ -85,6 +85,7 @@ from launch_liftoff.engine.witness import ERROR_KIND, WitnessGroup
 from launch_liftoff.engine.witnesses import clock as clock_witness
 from launch_liftoff.engine.witnesses import stream_live as stream_live_witness
 from launch_liftoff.engine.witnesses import text as text_witness
+from launch_liftoff.engine.witnesses import wires
 from launch_liftoff.engine.witnesses.look import LOOK_ERROR, LOOK_KIND, LookWitness
 from launch_liftoff.engine.witnesses.record import RecordSampler
 from launch_liftoff.engine.witnesses.speech import SPEECH, speech_factory
@@ -148,6 +149,9 @@ STREAM_LOST_OUTCOME = "stream_ended"  # the outcome of the old engine for a stre
 DECIDER_NAME = "modes"  # the name of the decider whose calls go to the notifier (T2 ``decider``)
 MODEL_CALLS_KEY = "model_calls"  # ``progress["extra"]["engine"]`` holds the model calls so far
 _WIRE_KEEP = 120  # pulses kept for each wire: about two minutes at one pulse a second
+# Frames a second of the feed the light and motion wires read: the rate they were tuned at. The
+# look keeps its own feed at the look rate (Tasks#1951).
+WIRE_FEED_FPS = wires.FPS
 
 
 def outcome_for_end(reason: str) -> str:
@@ -283,6 +287,20 @@ def _wires_installed() -> bool:
     return all(importlib.util.find_spec(name) is not None for name in ("numpy", "cv2"))
 
 
+def _open_wire_feed(open_feed: Callable[..., FrameFeedLike]) -> FrameFeedLike | None:
+    """The feed of the light and motion wires, at ``WIRE_FEED_FPS``; None (with one warning)
+    when it cannot open. The stream closes it with its other feeds. The watch goes on with the
+    looks and the wires send nothing."""
+    try:
+        return open_feed(WIRE_FEED_FPS)
+    except Exception as exc:  # noqa: BLE001  any fault of the wires must not stop the looks
+        logger.warning(
+            "the wire feed did not open (%s); the light and motion wires do not run",
+            type(exc).__name__,
+        )
+        return None
+
+
 def default_witnesses(ctx: WitnessContext) -> Witnesses:
     """The witnesses of the real engine, built for one stream.
 
@@ -319,8 +337,10 @@ def default_witnesses(ctx: WitnessContext) -> Witnesses:
             on_reply=_charge(ctx.meter),
         )
         if _wires_installed():
-            factories[LIGHT] = light_factory(feed, now=ctx.clock)
-            factories[MOTION] = motion_factory(feed, now=ctx.clock)
+            wire_feed = _open_wire_feed(open_feed)
+            if wire_feed is not None:
+                factories[LIGHT] = light_factory(wire_feed, now=ctx.clock)
+                factories[MOTION] = motion_factory(wire_feed, now=ctx.clock)
         else:
             logger.warning(
                 "the extra 'wires' (numpy, opencv-python-headless) is not installed; "
