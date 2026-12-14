@@ -21,14 +21,14 @@ uv:
 dependencies = ["django-launch-liftoff[anthropic,ytdlp,whisper]"]
 
 [tool.uv.sources]
-django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff", tag = "v0.3.5" }
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff", tag = "v0.3.6" }
 ```
 
 Poetry:
 
 ```toml
 [tool.poetry.dependencies]
-django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff.git", tag = "v0.3.5", extras = ["anthropic", "ytdlp", "whisper"] }
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff.git", tag = "v0.3.6", extras = ["anthropic", "ytdlp", "whisper"] }
 ```
 
 The build needs `git` and network access to GitHub. Leave out any extra you do not use.
