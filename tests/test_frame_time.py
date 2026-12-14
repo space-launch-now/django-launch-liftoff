@@ -365,13 +365,13 @@ def moved_down(stamps: list[float], rate: float, after: int) -> float:
 
 
 @pytest.mark.parametrize("first", [0, 72], ids=["from_the_low_point", "from_the_high_point"])
-def test_a_frozen_line_that_is_ahead_slews_down_to_the_least_guess_over_a_few_teeth(live, first):
+def test_a_frozen_line_that_is_ahead_pays_its_debt_at_once_and_is_never_ahead_again(live, first):
     """Seven teeth (44 minutes) at 5 fps, in one run. From the high point the run froze 4.8 s late:
-    the first double group puts the stamps up to 4.2 s after their arrival, and the line slews
-    down at ``FRAME_SLEW`` of a frame. It stops where it meets the guess, which rises again, so it
-    is still a little ahead at the next drop: the excess shrinks by about half at each tooth
-    (4.2, 1.5, 0.7, 0.4, 0.2, 0.1, 0.04 s) and is under one slew step plus 0.05 s after the
-    sixth. From the low point the line is never ahead."""
+    the first double group puts its stamps up to 4.2 s after their arrival (once), and the line
+    pays that debt down to the least guess seen, at ``FRAME_SLEW`` of a frame for every frame,
+    also the frames that are not ahead: 4.2 / 0.05 = 84 s of video. From the second tooth on no
+    frame is after its arrival by more than one slew step. From the low point the line is never
+    ahead."""
     item = live(5.0)
     play(item, 5.0, sawtooth_groups(7 * TOOTH, first))
     stamps, ahead = item.stamps(), late_by(item, 5.0)
@@ -386,9 +386,14 @@ def test_a_frozen_line_that_is_ahead_slews_down_to_the_least_guess_over_a_few_te
     if first == 0:
         assert max(worst) <= 0.0 and total < 0.5  # never ahead: nothing to follow
         return
-    assert 3.0 < worst[0] < 5.5 and 4.0 < total < 5.5  # the size of the saw-tooth
-    assert all(b < a for a, b in zip(worst, worst[1:], strict=False)), worst
-    assert worst[1] <= 1.6 and worst[3] <= 0.5 and worst[6] <= 0.05, worst
+    assert 3.0 < worst[0] < 5.5 and 4.0 < total < 5.5  # the full error once: the saw-tooth
+    assert max(worst[1:]) <= ytdlp.FRAME_SLEW / 5.0 + 2 * MICRO, worst
+    # The time to pay: from the first frame that is ahead to the last short gap it is the debt
+    # over the slew, in frames, and one group.
+    first_ahead = next(n for n, x in enumerate(ahead) if n >= 100 and x > 0)
+    paying = [n for n, g in enumerate(gaps, 100) if g < 0.2 - 1e-4]
+    assert paying[-1] - first_ahead <= worst[0] / (ytdlp.FRAME_SLEW / 5.0) + 25
+    assert total == pytest.approx(worst[0], abs=0.2)  # it paid the debt and no more
 
 
 @pytest.mark.parametrize("first", [0, 72], ids=["from_the_low_point", "from_the_high_point"])
@@ -408,11 +413,13 @@ def test_a_look_gets_frames_one_second_apart_while_a_1_fps_line_slews(live, firs
     item.feeds[1.0].subscribe(on_frame)
     play(item, 1.0, sawtooth_groups(3 * TOOTH, first))
     item.settle()
-    made = [look for look in looks[100:] if look]
+    made = [look for look in looks[20:] if look]
     steps = [b - a for look in made for a, b in zip(look, look[1:], strict=False)]
-    assert len(made) > 0.9 * len(looks[100:]) and all(len(look) == 4 for look in made)
+    assert len(made) > 0.9 * len(looks[20:]) and all(len(look) == 4 for look in made)
     assert all(0.95 - 2 * MICRO <= step <= 1.0 + 2 * MICRO for step in steps)
     assert (min(steps) < 0.96) == (first == 72)  # a slew happened only from the high point
+    if first == 72:  # a long slew: 4.2 s of debt at 0.05 s a frame is 84 frames of 0.95 s
+        assert sum(step < 0.96 for step in steps) >= 60
 
 
 @pytest.mark.parametrize(
@@ -420,8 +427,9 @@ def test_a_look_gets_frames_one_second_apart_while_a_1_fps_line_slews(live, firs
 )
 def test_a_stream_that_runs_fast_or_slow_over_twenty_minutes_stays_in_one_run(live, e):
     """Groups each 5 s x (1 + e) for 20 minutes. A fast stream (the lag falls 0.05 s a group at
-    1 %) is followed down by the slew (up to 5 % of a frame, more than the 1 % of the stream), so
-    no frame is after its arrival by more than one slew step. A slow stream lets the lag grow
+    1 %) is followed down by the slew (5 % of a frame, more than the 1 % of the stream), so
+    after the first minute no frame is after its arrival by more than one slew step. A slow
+    stream lets the lag grow
     (12 s at 1 % after 20 minutes: under the limit of 15 s): one run, every gap 1/fps."""
     item = live(5.0)
     for k in range(240):
@@ -429,18 +437,12 @@ def test_a_stream_that_runs_fast_or_slow_over_twenty_minutes_stays_in_one_run(li
     stamps, ahead = item.stamps(), late_by(item, 5.0)
     gaps = [b - a for a, b in zip(stamps[100:], stamps[101:], strict=False)]
     assert jumps(stamps) == [] and min(gaps) >= 0.19 - 2 * MICRO and max(gaps) <= 0.2 + 2 * MICRO
-    if e == -0.01:
-        # Only the few frames at the end of a group are ahead, and each moves the line by one
-        # slew step: the line settles 0.5 s ahead of arrival, where those frames give 0.05 s a
-        # group (the drift of the stream).
-        assert 0.2 < max(ahead[200:]) <= 0.6 and min(gaps) < 0.2 - 1e-4
-        assert moved_down(stamps, 5.0, 100) == pytest.approx(0.05 * 235, rel=0.1)
+    assert max(ahead[300:]) <= ytdlp.FRAME_SLEW / 5.0 + 2 * MICRO
+    if e < 0:  # the line follows the lag down (5 % of a frame is more than 1 % of the stream)
+        assert min(gaps) < 0.2 - 1e-4
+        assert moved_down(stamps, 5.0, 100) == pytest.approx(-e * 5.0 * 235, rel=0.15)
     else:
-        assert max(ahead[200:]) <= ytdlp.FRAME_SLEW / 5.0 + 2 * MICRO
-        if e < 0:
-            assert moved_down(stamps, 5.0, 100) == pytest.approx(1.2, rel=0.15)  # all of it
-        else:
-            assert all(abs(g - 0.2) < 2 * MICRO for g in gaps)  # nothing to follow down
+        assert all(abs(g - 0.2) < 2 * MICRO for g in gaps)  # nothing to follow down
 
 
 def test_a_stream_that_truly_runs_slow_gets_one_new_run_and_a_forward_jump(live):
@@ -631,6 +633,39 @@ def test_the_real_wire_witness_pulses_each_second_of_picture_time_and_holds_in_f
         assert pulse.value["on"] == (0 <= t - fired < witness.hold_s)
 
 
+def test_the_wire_pulses_while_the_line_pays_its_debt_are_1_14_s_apart_and_a_fire_adds_one(live):
+    """``wires.py`` (read only) during a paying slew (5 fps, from the high point of the tooth):
+    a frame is 0.19 s after the one before, so 5 frames are 0.95 s and a pulse needs 6: 1.14 s
+    in frame time. Outside the slew the gaps are 1.0 s. A fire inside the slew gives its extra
+    pulse, on, at its frame."""
+    item = live(5.0)
+    groups = sawtooth_groups(2 * TOOTH, 72)
+    times = [at + i * SPREAD_S for at, n in groups for i in range(round(n * SEGMENT_S * 5))]
+    fire_at = 300  # inside the slew (frames 100 to 530)
+    witness = LightWitness(item.feeds[5.0], CountingDetector(fire_at), now=lambda: NET)
+    events = [(t, "frame") for t in times] + [(0.2 * i, "poll") for i in range(1, 2200)]
+    pulses = []
+    for at, kind in sorted(events, key=lambda e: e[0]):
+        if kind == "frame":
+            item.group(5.0, at, 1, 0.0)
+        else:
+            item.settle()
+            pulses += witness.pulses()
+    stamps = item.stamps(5.0)
+    fired = stamps[fire_at]
+    times_p = [(p.frame_at - NET).total_seconds() for p in pulses]
+    assert any(abs(t - fired) < MICRO for t in times_p)
+    during = [
+        (a, b) for a, b in zip(times_p, times_p[1:], strict=False) if stamps[150] < a < stamps[450]
+    ]
+    gaps = [b - a for a, b in during if abs(b - fired) > MICRO and abs(a - fired) > MICRO]
+    assert gaps and all(abs(g - 6 * 0.19) < 2 * MICRO for g in gaps), sorted(set(gaps))
+    outside = [b - a for a, b in zip(times_p, times_p[1:], strict=False) if a > stamps[700]]
+    assert all(abs(g - 1.0) < 2 * MICRO for g in outside)
+    on = {round(t, 3): p.value["on"] for p, t in zip(pulses, times_p, strict=True)}
+    assert on[round(fired, 3)] is True
+
+
 # --- Hard point 6: a replay keeps its times exactly ---------------------------------------------
 
 
@@ -777,3 +812,25 @@ def test_run_time_says_a_new_run_is_due_only_after_the_lag_stays_over_the_limit(
     assert rule.observe(4, at(50.0)) is True
     rule.start_run(3, 4, at(50.0))
     assert rule.runs == 2 and rule.time_at(3) == at(49.0) and not rule.frozen
+
+
+def test_run_time_pays_a_debt_to_the_least_guess_in_slew_steps_and_a_new_run_restarts_it():
+    rule = RunTime(1.0, max_lag_s=15.0, settle_s=10.0, first_settle_s=2.0, slew=0.05)
+    rule.observe(1, at(10.0))
+    rule.freeze()  # the line is at 9 s
+    rule.observe(21, at(11.0))  # 20 units in a second: the least guess is -10 s, a debt of 19 s
+    assert rule.time_at(0) == at(9.0 - 0.05 * 20)  # one slew step for each of the 20 units
+    rule.observe(22, at(12.0))  # a unit that is not ahead on its own still pays one step
+    assert rule.time_at(0) == at(9.0 - 0.05 * 21)
+    assert rule.moved_s == pytest.approx(1.05)
+    for position in range(23, 400):  # the debt is paid in full and not more
+        rule.observe(position, at(12.0 + position - 22))
+    assert rule.time_at(0) == at(-10.0) and rule.moved_s == pytest.approx(19.0)
+    rule.start_run(400, 401, at(500.0))
+    rule.observe(402, at(501.0))  # the minimum restarted: nothing is owed in the new run
+    assert rule.time_at(400) == at(499.0)
+    zero = RunTime(1.0, max_lag_s=15.0, settle_s=10.0, first_settle_s=2.0)  # audio: slew 0
+    zero.observe(1, at(10.0))
+    zero.freeze()
+    zero.observe(21, at(11.0))
+    assert zero.time_at(0) == at(9.0) and zero.moved_s == 0.0

@@ -59,7 +59,7 @@ RUN_FIRST_SETTLE_S = 2.0
 AUDIO_MAX_LAG_S = RUN_MAX_LAG_S
 AUDIO_SETTLE_S = RUN_SETTLE_S
 AUDIO_FIRST_SETTLE_S = RUN_FIRST_SETTLE_S
-# A frozen line that is ahead of the wall clock moves down this share of each frame (``RunTime``):
+# A frozen line that is above the least guess moves down this share of each frame (``RunTime``):
 # the step between two frames is then 0.95 / fps, which the look's slack of 0.1 s covers at 1 fps.
 FRAME_SLEW = 0.05
 # A clip reaches back this far before the end of the last one, whatever length was asked, so that
@@ -323,11 +323,12 @@ class _FrameStamper:
     that group is stamped like a burst, at most one group (about 5 s) late and almost at one time.
 
     After the guess has stayed put ``RUN_FIRST_SETTLE_S`` the run time freezes and every later
-    frame is exactly ``1/fps`` after the one before, except that a frozen line that is ahead of
-    the wall clock (a stamp after its arrival, where the run froze late in the saw-tooth of the
-    lag) slews down: each frame is ``(1 - FRAME_SLEW) / fps`` after the one before until the
-    line is at the least guess. The total move is at most the size of the saw-tooth (about 5 s
-    on a live stream, converged in about 100 s of video); it does not repeat.
+    frame is exactly ``1/fps`` after the one before, except that a frozen line that is above the
+    least guess seen in the run (the run froze late in the saw-tooth of the lag, and a catch-up
+    group showed it) is a debt that every frame pays: each frame is ``(1 - FRAME_SLEW) / fps``
+    after the one before until the line is at the least guess. The first catch-up group of a run
+    is still stamped up to one saw-tooth late (about 5 s measured); the debt of 4.2 s is paid in
+    84 s of frames, and later teeth start right.
 
     The times of a feed rise by at least one microsecond from frame to frame, also when the
     clock goes back. One reader thread calls it: it takes no lock.

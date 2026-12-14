@@ -22,16 +22,20 @@ no stall: the lag rises by a segment at each group and falls back by the group.
 
 Where the run time freezes inside the saw-tooth of the lag is chance (a real stream: the lag rose
 0.8 s a minute for 6 minutes, then one double group dropped it by 5 s), and a line frozen too late
-puts later units after their arrival. With ``slew`` above zero a frozen line follows such a drop
-down: while the newest unit would be stamped after its arrival (``lag_s < 0``), each unit moves
-the line down by ``slew`` of its own length (never by more than the lag, so the line stops at the
-least guess). The step between two units is then ``(1 - slew) / rate`` instead of ``1 / rate``.
-No unit that was handed out changes, and the times still rise. Audio passes ``slew=0``: its
-frozen line never moves (Tasks#1949 owns the audio side). There is no upward slew: a stream that
-truly runs slow lets the lag grow, and when it has stayed over ``max_lag_s`` for ``settle_s``
-without shrinking, one new run starts and the times jump forward by about ``max_lag_s``. A real
-stream measured over 26 minutes showed no trend, so that jump is the fallback for a stream that
-runs slow for good (1 % slow reaches the limit after about 25 minutes).
+puts later units after their arrival. With ``slew`` above zero the frozen line follows the least
+guess: ``target`` is the running minimum, over the run, of the guess of each ``observe`` (a unit
+cannot arrive before it exists, so it is a valid upper bound for the line, and it is never
+raised). While the line is above ``target`` it is a debt that each unit pays: the step between two
+units is ``(1 - slew) / rate`` instead of ``1 / rate``, and the line never goes below ``target``.
+So a catch-up group that shows the line 4.2 s too late is paid off over the next ``4.2 / slew``
+seconds of units, also by units that are not themselves ahead. The first catch-up group of a run
+is still stamped late by that much (up to one saw-tooth, about 5 s measured). No unit that was
+handed out changes, and the times still rise. A new run restarts the minimum. Audio passes
+``slew=0``: its frozen line never moves (Tasks#1949 owns the audio side). There is no upward
+slew: a stream that truly runs slow lets the lag grow, and when it has stayed over ``max_lag_s``
+for ``settle_s`` without shrinking, one new run starts and the times jump forward by about
+``max_lag_s``. A real stream measured over 26 minutes showed no trend, so that jump is the
+fallback for a stream that runs slow for good (1 % slow reaches the limit after about 25 minutes).
 
 This module imports no Django, starts no thread and holds no lock: the caller serialises calls.
 """
@@ -64,6 +68,7 @@ class RunTime:
         self._catch_up_s = catch_up_s
         self._slew = slew
         self._position = 0  # the position at the last ``observe``
+        self._target: datetime | None = None  # the least guess seen in this run
         self.moved_s = 0.0  # how far a frozen line has slewed down in all
         self.start = 0  # the index of the first unit of the current run
         self.time: datetime | None = None  # the time of that unit; None before the first guess
@@ -90,6 +95,8 @@ class RunTime:
         """
         guess = now - self.span(position - self.start)
         units, self._position = position - self._position, position
+        if self._target is None or guess < self._target:
+            self._target = guess
         if self.time is None:
             self.time, self._moved_at = guess, now
             return False
@@ -98,8 +105,9 @@ class RunTime:
             self._lag_floor = None
             if lag_s < 0 and not self.frozen:
                 self.time, self._moved_at = guess, now
-            elif lag_s < 0 and self._slew:
-                step = min(-lag_s, self._slew * units / self._rate)
+            elif self.frozen and self._slew and self.time > self._target:  # a debt: pay a step
+                debt_s = (self.time - self._target).total_seconds()
+                step = min(debt_s, self._slew * units / self._rate)
                 self.time -= timedelta(seconds=step)
                 self.moved_s += step
             return False
@@ -114,6 +122,7 @@ class RunTime:
         self.start = start
         self._position = position
         self.time, self._moved_at = now - self.span(position - start), now
+        self._target = self.time
         self.frozen, self._lag_floor = False, None
         self.runs += 1
 
