@@ -19,6 +19,7 @@ from io import StringIO
 
 import pytest
 from django.core.management import CommandError, call_command
+from django.db import OperationalError, connection
 
 from launch_liftoff.engine.eventlog import read_events
 from launch_liftoff.engine.persist import WatchRow
@@ -26,7 +27,7 @@ from launch_liftoff.management.commands.liftoff_replay import _Settle, _SimClock
 from launch_liftoff.models import LiftoffCall, LiftoffDetection, LiftoffWitnessEvent
 from launch_liftoff.sources.file import FileFrameSource, frame_filename
 from launch_liftoff.testing import RecordedVision, stub_frame
-from launch_liftoff.types import StreamRef
+from launch_liftoff.types import Notification, StreamRef
 from tests.helpers import NET, at
 
 pytestmark = pytest.mark.django_db
@@ -98,6 +99,7 @@ def run(directory, *extra, backend=BACKEND):
         NET.isoformat(),
         "--backend",
         backend,
+        "--allow-near-now",  # the made-up NET is real calendar time: keep the guard out of the way
         *extra,
         stdout=out,
     )
@@ -441,3 +443,220 @@ def test_a_replay_starts_no_stored_writer_and_leaves_no_event_or_call_row(
     assert {t.name for t in threading.enumerate()} == before
     assert "stored event log" not in caplog.text and "call row" not in caplog.text
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+# --- ``--notifier``: the replay sends real notices (Tasks#1957) ---------------------------------
+
+received: list[Notification] = []  # what the named notifier got
+
+
+@pytest.fixture(autouse=True)
+def forget_notices():
+    received.clear()
+
+
+def make_notifier():
+    """A factory with no arguments: the command calls it once."""
+    return received.append
+
+
+class ClassNotifier:
+    """A class: the command makes it with no arguments, and closes it."""
+
+    closed = False
+
+    def __call__(self, notification):
+        received.append(notification)
+
+    def close(self):
+        ClassNotifier.closed = True
+
+
+def ready_notifier(notification):
+    """A ready callable: it takes the notice, so the command does not call it with none."""
+    received.append(notification)
+
+
+def broken_notifier(notification):
+    raise RuntimeError("the host said no")
+
+
+NOTIFIER = "tests.test_replay_modes.make_notifier"
+
+
+def test_a_named_notifier_gets_the_liftoff_notice_with_the_picture_the_lines_and_replay(recording):
+    text = run(recording, "--notifier", NOTIFIER)  # --notify is the default, log: it acts as live
+
+    (notice,) = received
+    assert notice.kind == "liftoff" and notice.replay is True
+    assert notice.sheet[:2] == b"\xff\xd8"
+    assert notice.reasons == (
+        "14:00:01 look yes 0.90: stub",
+        "14:00:02 look yes 0.90: stub",
+    )
+    assert "engine: modes (notifier: tests.test_replay_modes.make_notifier, replay=True" in text
+    assert "NOTIFY=live" in text
+    assert field(text, "outcome") == "liftoff"
+    assert "(sheet " in text and ", 2 reasons)" in text
+
+
+def test_a_notifier_class_is_made_with_no_arguments_and_closed(recording):
+    ClassNotifier.closed = False
+
+    run(recording, "--notifier", "tests.test_replay_modes.ClassNotifier")
+
+    assert [n.kind for n in received] == ["liftoff"]
+    assert ClassNotifier.closed is True
+
+
+def test_a_ready_callable_is_used_as_it_is(recording):
+    run(recording, "--notifier", "tests.test_replay_modes.ready_notifier")
+
+    assert [n.kind for n in received] == ["liftoff"]
+
+
+def test_a_notifier_error_is_printed_and_the_replay_goes_on(recording):
+    text = run(recording, "--keep", "--notifier", "tests.test_replay_modes.broken_notifier")
+
+    assert "notifier error: RuntimeError: the host said no" in text
+    assert field(text, "outcome") == "liftoff"
+    row = LiftoffDetection.objects.get()
+    assert row.notify_error == "RuntimeError: the host said no"
+    assert row.notified_at is None
+
+
+def test_a_kept_replay_row_is_marked_and_holds_the_picture_and_the_lines(recording):
+    run(recording, "--keep", "--notifier", NOTIFIER)
+
+    row = LiftoffDetection.objects.get()
+    assert row.progress["extra"]["replay"] is True
+    assert bytes(row.evidence_sheet) == received[0].sheet
+    assert row.progress["extra"]["reasons"] == list(received[0].reasons)
+
+
+def test_every_replay_notice_says_replay_with_the_stub_notifier_too(recording):
+    text = run(recording, "--keep", "--notify", "live")
+
+    assert "notification: liftoff" in text
+    assert LiftoffDetection.objects.get().progress["extra"]["replay"] is True
+
+
+def test_without_notifier_the_stub_is_still_used_and_nothing_is_sent(recording):
+    text = run(recording)
+
+    assert "notifier: stub" in text
+    assert received == []
+
+
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [
+        ("nodots", "--notifier must be a dotted path"),
+        ("tests.test_replay_modes.nothing_here", "Cannot import --notifier"),
+        ("tests.test_replay_modes.NOT_CALLABLE", "is not callable"),
+        ("tests.test_replay_modes.returns_text", "not a callable"),
+    ],
+)
+def test_a_bad_notifier_path_stops_the_command_with_a_clear_error(recording, path, message):
+    with pytest.raises(CommandError, match=message):
+        run(recording, "--notifier", path)
+
+
+NOT_CALLABLE = "text"
+
+
+def returns_text():
+    return "text"
+
+
+# --- A replay and the rest of the database (fix round 2) ---------------------------------------
+
+probed: list[dict] = []
+
+
+def probe_notifier(notice: Notification) -> None:
+    """A ready notifier: records, while the replay runs, whether its row is committed. A second
+    thread has its own connection, so it sees a row only when it is committed."""
+    seen: list[bool] = []
+
+    def other_connection():
+        try:
+            seen.append(LiftoffDetection.objects.filter(launch_key="replay").exists())
+        except OperationalError:  # the open transaction of a replay without --keep blocks it
+            seen.append(None)
+        finally:
+            connection.close()
+
+    thread = threading.Thread(target=other_connection)
+    thread.start()
+    thread.join(10)
+    probed.append({"in_atomic_block": connection.in_atomic_block, "seen": seen})
+
+
+@pytest.fixture
+def clear_probed():
+    probed.clear()
+
+
+@pytest.mark.django_db(transaction=True)  # real commits, so a second connection can see them
+def test_a_kept_replay_commits_its_row_before_the_run_ends(recording, clear_probed):
+    run(recording, "--keep", "--notifier", "tests.test_replay_modes.probe_notifier")
+
+    assert probed == [{"in_atomic_block": False, "seen": [True]}]
+    assert LiftoffDetection.objects.get().progress["extra"]["replay"] is True
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_replay_without_keep_runs_in_one_transaction_and_keeps_nothing(recording, clear_probed):
+    run(recording, "--notifier", "tests.test_replay_modes.probe_notifier")
+
+    assert [p["in_atomic_block"] for p in probed] == [True]
+    assert probed[0]["seen"] != [True]  # a second connection never sees the uncommitted row
+    assert LiftoffDetection.objects.count() == 0
+
+
+def _replay_near(recording, net, *extra):
+    call_command(
+        "liftoff_replay",
+        str(recording),
+        "--net",
+        net.isoformat(),
+        "--backend",
+        BACKEND,
+        *extra,
+        stdout=StringIO(),
+    )
+
+
+@pytest.mark.parametrize("hours", [-1.5, 1.5, 0])
+def test_a_net_within_two_hours_of_now_is_refused(recording, hours):
+    from datetime import UTC, datetime
+
+    net = datetime.now(UTC) + timedelta(hours=hours)
+
+    with pytest.raises(CommandError, match="--allow-near-now"):
+        _replay_near(recording, net)
+
+    assert LiftoffDetection.objects.count() == 0
+
+
+@pytest.mark.parametrize("hours", [-3, 3])
+def test_a_net_beyond_two_hours_is_not_refused_by_the_guard(recording, hours):
+    from datetime import UTC, datetime
+
+    net = datetime.now(UTC) + timedelta(hours=hours)
+
+    # The recording is of another time, so the run ends at once; the guard did not stop it.
+    try:
+        _replay_near(recording, net)
+    except CommandError as exc:
+        assert "--allow-near-now" not in str(exc)
+
+
+def test_allow_near_now_lets_a_net_near_now_through(recording):
+    from datetime import UTC, datetime
+
+    try:
+        _replay_near(recording, datetime.now(UTC), "--allow-near-now")
+    except CommandError as exc:
+        assert "--allow-near-now" not in str(exc)

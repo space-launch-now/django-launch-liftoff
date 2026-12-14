@@ -12,8 +12,11 @@ that only the runner's own sleeps move, and the backend you name. A replay sleep
 and waits for each look to finish, so a slow backend only makes the run longer. The calls print
 with their frame time and their seconds from the first frame. ``--events-out FILE`` keeps the
 event log for ``liftoff_replay_events``. The rows are rolled back at the end unless you pass
-``--keep``. The notifier is a stub (nothing is sent or posted); ``--notify live`` prints the
-notice it would send. The replay reads no speech. Only the look witnesses run (see
+``--keep``; a kept row is marked ``progress.extra["replay"] = true``. By default the notifier is
+a stub (nothing is sent or posted); ``--notify live`` prints the notice it would send.
+``--notifier dotted.path`` names the host's own notifier (the three forms of ``--backend``): each
+notice goes to it with ``replay=True``, and ``NOTIFY`` acts as ``live`` for the run. The replay
+reads no speech. Only the look witnesses run (see
 ``REPLAYED_WITNESSES``): the clock, text and speech witnesses poll in real time.
 """
 
@@ -25,8 +28,8 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -80,14 +83,30 @@ def _when(text: str) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
-def _resolve(path: str) -> Any:
+NEAR_NOW_HOURS = 2  # a replay of a NET this close to the real time can meet a live watch
+
+
+def _refuse_near_now(net: datetime, options) -> None:
+    """A replay of a launch in its live window has no use, and without ``--keep`` its one open
+    transaction could block the insert of a real watch of the same key."""
+    if options["allow_near_now"]:
+        return
+    gap = abs((net - datetime.now(UTC)).total_seconds())
+    if gap < NEAR_NOW_HOURS * 3600:
+        raise CommandError(
+            f"--net is within {NEAR_NOW_HOURS} hours of now: a live watch may run for it. "
+            "Pass --allow-near-now to replay anyway."
+        )
+
+
+def _resolve(path: str, option: str = "--backend") -> Any:
     module_name, _, attr = path.replace(":", ".").rpartition(".")
     if not module_name:
-        raise CommandError("--backend must be a dotted path such as package.module.name")
+        raise CommandError(f"{option} must be a dotted path such as package.module.name")
     try:
         return getattr(importlib.import_module(module_name), attr)
     except (ImportError, AttributeError) as exc:
-        raise CommandError(f"Cannot import --backend {path!r}: {exc}") from exc
+        raise CommandError(f"Cannot import {option} {path!r}: {exc}") from exc
 
 
 class _Counting:
@@ -191,11 +210,12 @@ def _stop_at(rec: _Recording) -> datetime:
 
 
 def _override(options) -> dict[str, Any]:
-    """The settings of a replay: the module on, NOTIFY as asked, nothing of the host's notifier."""
+    """The settings of a replay: the module on, NOTIFY as asked (``live`` when a notifier is
+    named: a notifier that nothing calls would test nothing)."""
     return {
         **(getattr(settings, "LAUNCH_LIFTOFF", None) or {}),
         "ENABLED": True,
-        "NOTIFY": options["notify"],
+        "NOTIFY": "live" if options["notifier"] else options["notify"],
     }
 
 
@@ -397,6 +417,40 @@ def _modes_backend(path: str, directory: Path) -> Iterator[Any]:
             close()
 
 
+def _takes_no_arguments(named: Any) -> bool:
+    """True for a function that needs no argument (a factory of notifiers)."""
+    try:
+        parameters = inspect.signature(named).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return all(
+        p.default is not p.empty or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in parameters
+    )
+
+
+@contextmanager
+def _named_notifier(path: str) -> Iterator[Callable[[Notification], None]]:
+    """The notifier named by ``--notifier``, in the three forms of ``--backend``: a class (made
+    with no arguments), a function that takes no argument and returns a notifier (called once),
+    or a ready callable (a function of one notice, or an object with ``__call__``).
+
+    The command closes (``close()``, if it has one) what it built, also after an error, and
+    never a ready callable: the caller owns it."""
+    named = _resolve(path, "--notifier")
+    if not callable(named):
+        raise CommandError(f"--notifier {path!r} is not callable")
+    built = inspect.isclass(named) or _takes_no_arguments(named)
+    notifier = named() if built else named
+    if not callable(notifier):
+        raise CommandError(f"--notifier {path!r} made {type(notifier).__name__}, not a callable")
+    try:
+        yield notifier
+    finally:
+        close = getattr(notifier, "close", None) if built else None
+        if callable(close):
+            close()
+
+
 class Command(BaseCommand):
     help = "Replay a recording through the liftoff watch with a named backend and print the delay."
 
@@ -422,6 +476,18 @@ class Command(BaseCommand):
         )
         parser.add_argument("--start", help="Simulated start time. Default: the first frame.")
         parser.add_argument("--notify", choices=["log", "live"], default="log")
+        parser.add_argument(
+            "--notifier",
+            help="Dotted path to the host's notifier: a class (made with no arguments), a "
+            "function with no arguments that returns a notifier, or a ready callable, for "
+            "example myhost.notify.make_notifier. Each notice goes to it with replay=True, and "
+            "NOTIFY acts as live. A notifier error is printed and the replay goes on.",
+        )
+        parser.add_argument(
+            "--allow-near-now",
+            action="store_true",
+            help=f"Replay although --net is within {NEAR_NOW_HOURS} hours of the real time.",
+        )
         parser.add_argument("--key", default="replay")
         parser.add_argument("--name", default="Replay")
         parser.add_argument("--kind", choices=["youtube", "x"], default="youtube")
@@ -495,13 +561,26 @@ class Command(BaseCommand):
 
     def _replay(self, options):
         rec = self._recording(options)
+        _refuse_near_now(rec.net, options)
         out = Path(options["events_out"]) if options["events_out"] else None
         if out is not None and out.exists() and out.stat().st_size > 0:
             raise CommandError(f"--events-out file already holds events: {out}")
         with _modes_backend(options["backend"], rec.directory) as named:
-            self._run_modes(options, rec, out, _Tally(named))
+            if options["notifier"] is None:
+                self._run_modes(options, rec, out, _Tally(named), self._stub_notifier())
+                return
+            with _named_notifier(options["notifier"]) as host_notifier:
+                notifier = self._replay_notifier(host_notifier)
+                self._run_modes(options, rec, out, _Tally(named), notifier)
 
-    def _run_modes(self, options, rec: _Recording, out: Path | None, backend: _Tally) -> None:
+    def _run_modes(
+        self,
+        options,
+        rec: _Recording,
+        out: Path | None,
+        backend: _Tally,
+        notifier: Callable[[Notification], None],
+    ) -> None:
         start = _when(options["start"]) if options["start"] else rec.frames[0].taken_at
         settle = _Settle()
         clock = _SimClock(start, settle)
@@ -522,19 +601,25 @@ class Command(BaseCommand):
             frame_sources=[source],
             vision=backend,
             clock=clock,
-            notifier=self._stub_notifier(),
+            notifier=notifier,
         )
         override = _override(options)
-        self.stdout.write(
-            f"engine: modes (notifier: stub, nothing is sent; NOTIFY={options['notify']})"
-        )
+        if options["notifier"]:
+            shown = f"{options['notifier']}, replay=True; NOTIFY=live"
+        else:
+            shown = f"stub, nothing is sent; NOTIFY={options['notify']}"
+        self.stdout.write(f"engine: modes (notifier: {shown})")
         self.stdout.write(
             f"witnesses replayed: {', '.join(REPLAYED_WITNESSES)} (not clock, text, speech)"
         )
         with tempfile.TemporaryDirectory(prefix="liftoff-replay-") as scratch:
             events_path = out or Path(scratch) / "events.jsonl"
             events_path.parent.mkdir(parents=True, exist_ok=True)
-            with override_settings(LAUNCH_LIFTOFF=override), transaction.atomic():
+            # With --keep the rows commit as a live watch commits them: nothing waits on the
+            # replay and a live watch of the key sees the marked row. Without --keep one outer
+            # transaction holds the run so it can roll back.
+            outer = transaction.atomic() if not options["keep"] else nullcontext()
+            with override_settings(LAUNCH_LIFTOFF=override), outer:
                 result = run_modes_watch(
                     spec_for,
                     deps,
@@ -542,9 +627,10 @@ class Command(BaseCommand):
                     sleep=clock.sleep,
                     witnesses=_replay_witnesses(settle, clock, backend),
                     event_path=events_path,
-                    # The detection row is not committed until the block ends, so the stored event
-                    # writer (another thread, another connection) could not see it, with or without
-                    # --keep. The event file is the record of a replay.
+                    replay=True,
+                    # Without --keep the detection row is not committed until the block ends, so the
+                    # stored event writer (another thread, another connection) could not see it.
+                    # The event file is the record of a replay.
                     store_events=False,
                 )
                 row = (
@@ -558,6 +644,28 @@ class Command(BaseCommand):
             waits = self._print_calls(events_path, rec.frames[0].taken_at, out is not None)
         seen = row.event_seen_at if row is not None else None
         self._report(result, row, backend, clock(), options, waited_s=waits.get(seen, 0.0))
+
+    def _replay_notifier(
+        self, host_notifier: Callable[[Notification], None]
+    ) -> Callable[[Notification], None]:
+        """The host's notifier for a replay: each notice goes to it with ``replay=True``. An
+        error is printed (type and text) and raised again, so the row keeps it in ``notify_error``
+        as for a live watch; the claim stops the loop from sending twice, and the replay goes
+        on."""
+
+        def notifier(notification: Notification) -> None:
+            notice = replace(notification, replay=True)
+            self.stdout.write(
+                f"notification: {notice.kind} to the host notifier "
+                f"(sheet {len(notice.sheet or b'')} bytes, {len(notice.reasons)} reasons)"
+            )
+            try:
+                host_notifier(notice)
+            except Exception as exc:
+                self.stdout.write(f"notifier error: {type(exc).__name__}: {exc}")
+                raise
+
+        return notifier
 
     def _stub_notifier(self) -> Callable[[Notification], None]:
         def notifier(notification: Notification) -> None:

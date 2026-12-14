@@ -11,13 +11,15 @@ from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
+from django.db.models import Max
+
 from launch_liftoff import conf
 from launch_liftoff.context import Acquisition, StepContext
 from launch_liftoff.engine.hook import MODES
 from launch_liftoff.errors import NotLive, StreamEnded, StreamError, StreamRefused
 from launch_liftoff.live_check import UPCOMING_RECHECK_S, check_live
 from launch_liftoff.models import LiftoffDetection
-from launch_liftoff.notify import breaker_active, notify_refusal, trip_breaker
+from launch_liftoff.notify import breaker_active, is_replay, notify_refusal, trip_breaker
 from launch_liftoff.store import LEASE_MIN_S, open_streams, release_stream
 from launch_liftoff.timeutil import iso, parse_iso
 from launch_liftoff.types import (
@@ -37,6 +39,7 @@ __all__ = [
     "latest_rows",
     "live_check_only",
     "may_start_attempt",
+    "next_attempt",
     "record_failure",
     "take_lease",
 ]
@@ -63,12 +66,33 @@ def may_start_attempt(spec: LaunchSpec, row: LiftoffDetection, engine: str | Non
 
 
 def latest_rows(keys: Sequence[str]) -> dict[str, LiftoffDetection]:
+    """The newest live row of each key. A row that carries the replay mark (``liftoff_replay
+    --keep``) is left out: a test tool must never refuse or block a live watch.
+
+    The rows come without ``evidence_sheet`` (the film strip is up to 900 kB and ``due_watches``
+    reads these rows each tick). Every reader uses plain fields only: ``due_watches`` (state,
+    lease), ``may_start_attempt`` (outcome, times), ``WatchRow.begin`` (state, lease, outcome,
+    ``progress``, ``save()``, which writes only the loaded fields), ``end_row`` and
+    ``finish_and_notify`` (both read the row again by key).
+    """
     latest: dict[str, LiftoffDetection] = {}
-    for row in LiftoffDetection.objects.filter(launch_key__in=keys).order_by(
-        "launch_key", "-attempt"
-    ):
-        latest.setdefault(row.launch_key, row)
+    rows = (
+        LiftoffDetection.objects.filter(launch_key__in=keys)
+        .defer("evidence_sheet")
+        .order_by("launch_key", "-attempt")
+    )
+    for row in rows:
+        if not is_replay(row):
+            latest.setdefault(row.launch_key, row)
     return latest
+
+
+def next_attempt(key: str) -> int:
+    """The next free attempt number of a launch key, over every row (live and replay): the unique
+    key is launch key plus attempt. A live watch after a kept replay takes the next free number,
+    so the live numbers can have gaps (nothing reads them as a count)."""
+    newest = LiftoffDetection.objects.filter(launch_key=key).aggregate(n=Max("attempt"))["n"]
+    return (newest or 0) + 1
 
 
 def globally_enabled() -> bool:

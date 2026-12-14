@@ -11,6 +11,7 @@ from launch_liftoff.models import (
     LiftoffSwitch,
     LiftoffWitnessEvent,
 )
+from launch_liftoff.notify import is_replay
 
 ENGINE_FIELDS = (
     "engine",
@@ -55,11 +56,26 @@ class LiftoffDetectionAdmin(admin.ModelAdmin):
         "ended_at",
         "notified_at",
         "notify_error",
+        "replay",
     )
     list_filter = ("state", "outcome", "confidence")
     search_fields = ("launch_key",)
     readonly_fields = ("evidence_sheet",)
     inlines = [LiftoffEventInline]
+
+    @admin.display(boolean=True, description="replay")
+    def replay(self, obj: LiftoffDetection) -> bool:
+        """True for the row of a recording (``liftoff_replay --keep``), not a live watch."""
+        return is_replay(obj)
+
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request)
+        # The list does not show the film strip (up to 900 kB a row); the change form does.
+        return (
+            queryset.defer("evidence_sheet")
+            if request.resolver_match.url_name.endswith("_changelist")
+            else queryset
+        )
 
 
 @admin.register(LiftoffEvent)

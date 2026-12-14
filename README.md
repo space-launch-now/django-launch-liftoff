@@ -299,8 +299,126 @@ The delay is what a live watch would see. The simulated clock does not move whil
 for the model, so the command times each backend call in real (wall) time and adds it to the
 `arrived_at` of that look's pulse in the event file (`frame_at` and the calls do not change).
 `delay_s` is the detection time minus the first climbing frame, plus the wait of the look that
-brought the call, in seconds with one decimal; `detected_at` includes it. The notifier is a stub: nothing is sent or posted, and `--notify live` only prints
-the notice it would send. The rows roll back unless you pass `--keep`.
+brought the call, in seconds with one decimal; `detected_at` includes it. By default the notifier
+is a stub: nothing is sent or posted, and `--notify live` only prints the notice it would send.
+The rows roll back unless you pass `--keep`. A kept row is marked `progress.extra["replay"] = true`
+(`launch_liftoff.notify.is_replay(row)` reads it), so scores and a person can tell it from a live
+watch. Every notice of a replay has `replay=True`.
+
+### Send the notices of a replay to the host's notifier
+
+```
+python manage.py liftoff_replay RECORDING_DIR --net 2026-12-20T14:00:00Z \
+    --backend myhost.vision.make_backend --notifier myhost.notify.make_notifier
+```
+
+`--notifier` takes a dotted path, as `--backend` does, to a class (made with no arguments), to a
+function that takes no argument and returns a notifier (called once; for example
+`myhost.notify.make_notifier`), or to a ready callable that takes one `Notification`. Each notice
+then goes to that notifier with `replay=True`, and `NOTIFY` acts as `live` for the run, whatever
+`--notify` says. What the notifier does (a post to a chat room, for example) is real. Without
+`--notifier` nothing changes. A notifier error is printed (type and text) and does not end the
+replay; with `--keep` the row holds it in `notify_error`. A class or factory result with a
+`close()` is closed at the end.
+
+## What a notice carries
+
+`Notification` has these fields at the end, both optional, so a host written for the older shape
+works unchanged:
+
+- `sheet`: one JPEG film strip of the run-up to the call, in time order (left to right, then top to
+  bottom): up to 8 frames one second apart, the frame of the call last. Each frame is 480 pixels
+  wide with a caption under it: its time (UTC, `HH:MM:SS`) and, when a look read that frame, the
+  answer and its confidence (`no 0.90`, `yes 0.95`). A frame that a look read as yes has a bright
+  border, and the last caption ends in `CALL`. Up to four frames stay in one row; more go in two
+  rows (eight frames: 1920 by about 600 pixels). The strip is at most 900 000 bytes (a hold's
+  strip, kept inside the row, at most 200 000): the JPEG quality falls from 80 to 40 first, then
+  the frames shrink. A liftoff, a hold and a scrub get a
+  strip when the look feed holds a frame near the call (a hold or a scrub that came from speech or
+  the record alone still shows the frames, which may show nothing); a no-result shows the newest
+  frames. With no frame at hand, `None`. The strip reads the look feed's own buffer (the newest 60
+  seconds, one frame a second) when the call is made and keeps no frame of its own.
+- `reasons`: one readable line for each signal behind the call, in time order, at most 8 lines of
+  200 characters, for example `07:26:08 look yes 0.95: <the model's reason>`. Speech gives the
+  words heard, an on-screen card its text, the Launch Library record its status (a hold that only
+  the record gave says so). The clock witness never keeps the clock's reading, so a clock line says
+  that the clock stopped. A no-result shows its last three looks.
+- `replay`: `True` when the watch read a recording.
+- `heard`: the last lines of commentary the speech witness heard, oldest first, each with its time
+  (`07:26:03 "...the words..."`): at most 6 lines of 160 characters, none older than 90 s before the
+  call.
+- `speech_verdict`: `agrees` (the audio gave the same event near the call: liftoff words for a
+  liftoff, hold words or a hold read for a hold, called-off words for a scrub), `disagrees` (it
+  gave another event: hold or scrub words near a liftoff; liftoff words or a count running on after
+  a hold; liftoff, resume or counting words for a scrub; any event words when the watch ended with
+  no call), `silent` (it listened and heard nothing that bears on the call), `not_run` (it never
+  finished a listen: no audio, no transcriber, a recording with no sound) or `""` (a row with no
+  such data). `speech_note` is one plain line of why. The verdict uses the phrase lists and the
+  `read` and `countdown` pulses of the speech witness, no model call, and only what was heard before
+  the notice went out; speech that comes later changes nothing and sends no second notice. The
+  window for words that name another event is 15 s before to 10 s after the frame of the call
+  (audio and frames are two time lines, measured 0.4 to 1.6 s apart, and a commentator speaks a few
+  seconds either side of the first movement). Words that agree count only from 6 s before the
+  frame to 10 s after it: a bare "liftoff" in early talk ("ten seconds to liftoff") must not agree,
+  and the audio runs later than the frames, so real words land after the frame. The phrase lists are English, and so is the transcriber's default language (`"en"`).
+
+The row keeps them in the columns and JSON it already had, so `retry_notification` and
+`retry_event_notification` send the same notice: the picture of a liftoff or a scrub in
+`evidence_sheet`, its lines in `progress.extra["reasons"]`, its commentary in `["heard"]` and
+`["speech"]` (`[verdict, note]`), and the same for each hold in `progress.extra["hold_reasons"]`,
+`["hold_sheets"]` (base64; only the newest hold keeps its picture: an older hold keeps its reasons
+and its commentary, not its picture), `["hold_heard"]` and
+`["hold_speech"]`. The commentary adds about 1 KB to a row. The picture is made by `engine/evidence.py`, which
+imports Pillow inside the function that draws it: the host's API process, which imports `types` and `notify`, never loads
+Pillow.
+
+### Replay in a database that also runs live watches
+
+`liftoff_replay --keep` keeps the detection row of the replay. The row is marked: its
+`progress.extra["replay"]` is `True` (the admin list has a read-only `replay` column), and so is
+`Notification.replay` in each notice the replay sends. The live paths ignore a marked row:
+`due_watches` does not count a replay's liftoff as the end of the launch, `attempts.latest_rows`
+(the retry and the refusal checks) never returns it, and `WatchRow.begin` does not adopt it. A
+live watch of the same launch key starts, finishes and notifies as if the replay had not run.
+
+A replay never touches a live row. It always makes a new row of its own, with the next free attempt
+number for the key (the highest attempt of any row, replay or live, plus one), so an older row,
+live or replay, never refuses it and two kept replays of one key both run. The only refusal is a
+watch that is running for the key (the database allows one `watching` row for a key); a replay
+leaves that row alone. Attempt numbers of live rows can therefore have gaps. Nothing in the app
+assumes they do not.
+
+What blocks and what does not:
+
+- With `--keep` the command does not wrap the run in one transaction: the rows commit as a live
+  watch commits them. Nothing waits on the replay, a live watch of the same key sees the marked row
+  and skips it, and a replay that dies leaves a `watching` replay row that the next live watch of
+  the key closes as `host_closed` before it starts its own row.
+- Without `--keep` one open transaction holds the whole run, so it can roll back and keep nothing.
+  The row is not visible to any other connection, and on PostgreSQL a live watch of the same key
+  that inserts its own row during the run waits for the run to end. So the command refuses to start
+  when `--net` is within 2 hours of the real time now, before or after (`NEAR_NOW_HOURS` in
+  `liftoff_replay.py`), unless `--allow-near-now` is given: a replay of a launch in its live window
+  has no use. A replay of a launch with a `--net` farther away, or any replay with `--keep`, does
+  not meet a live watch.
+- A live watch whose insert still fails on the unique key with no `watching` row to be seen (a row
+  that has not committed) does not crash. It reads again once, then returns a refusal (no outcome,
+  no steps, detail `contended`), the same shape as a lease held by another watch. The host's
+  supervisor sees a watch that did not run and starts it again at its next tick.
+
+`liftoff_replay` stores no event rows (`store_events=False`), so the command writes no `LiftoffCall`
+or score row. A host that calls `run_modes_watch(replay=True)` with the default writes the calls of
+the replay, and their scores, on the replay's own detection row and never on a live row. A replay
+writes no truth. A host notifier that sends to real people must look at `Notification.replay` and
+decide (`liftoff_replay --notifier` is how a replay sends at all).
+
+### The log of a watch
+
+The runner logs at INFO: the start of the watch (launch key, attempt, mode), the stream bound
+(stream kind and the witnesses that run), each mode change with its cause (the witness and kind of
+the pulse), each call with its signals, a request to end the watch, and the end (outcome and
+reason, loop steps, frames, calls, model calls). A line holds the launch key and never a webcast
+address or a launch name.
 
 The output has one line for each call (`call: liftoff at <frame time> (+62.0 s in the recording)
 signals=look seq=N`; hold, scrub and `climb_out_of_span` calls too) and then the result lines

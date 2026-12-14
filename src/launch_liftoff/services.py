@@ -45,6 +45,7 @@ from launch_liftoff.models import LiftoffDetection, LiftoffSwitch
 from launch_liftoff.notify import (
     NO_RESULT_REASONS,  # noqa: F401  re-exported
     finish_and_notify,
+    is_replay,
     lag_note,
     notify_event,
     retry_event_notification,
@@ -180,11 +181,13 @@ def due_watches(
             "launch_key", flat=True
         )
     )
-    liftoff = set(
-        LiftoffDetection.objects.filter(launch_key__in=keys, outcome="liftoff").values_list(
-            "launch_key", flat=True
-        )
-    )
+    liftoff = {  # a kept replay row (``liftoff_replay --keep``) never counts as a liftoff
+        row.launch_key
+        for row in LiftoffDetection.objects.filter(launch_key__in=keys, outcome="liftoff")
+        .defer("evidence_sheet")
+        .iterator()
+        if not is_replay(row)
+    }
     latest = latest_rows(keys)
     sites = set(conf.get("SITES"))
     lead, grace = conf.get("LEAD"), conf.get("GRACE")

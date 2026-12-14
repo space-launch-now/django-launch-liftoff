@@ -201,7 +201,10 @@ class SpeechWitness(Witness):
     model for the read; only its strong tier is used and no picture is sent. ``now`` is the
     clock (inject it in tests). ``spawn`` runs a model read: the default starts a daemon thread
     so a slow model does not stop the listening; a test passes ``lambda task: task()``.
-    ``read_gap_s`` is the least time between the starts of two reads.
+    ``read_gap_s`` is the least time between the starts of two reads. ``on_heard`` is called
+    after each listen that got a clip (also one that heard nothing) with the words the witness
+    keeps (a copy, oldest first); the runner keeps them for the commentary of a notice. It runs
+    on the witness thread and must not raise (a fault is logged and ignored).
 
     A read starts when new words hold a hold, scrub or resume phrase (``speech_triggers``; a
     liftoff phrase does not start one). A trigger that comes while a read is in flight, or
@@ -222,8 +225,10 @@ class SpeechWitness(Witness):
         read_gap_s: float = READ_GAP_S,
         clip_s: float = CLIP_S,
         listen_every_s: float | None = None,
+        on_heard: Callable[[list[HeardWord]], None] | None = None,
     ) -> None:
         params = params or EngineParams()
+        self._on_heard = on_heard
         self._audio = audio
         self._transcriber = transcriber
         self._now = now or (lambda: datetime.now(UTC))
@@ -280,10 +285,21 @@ class SpeechWitness(Witness):
             return
         if clip:  # a listen that failed, or heard nothing, leaves the state of the last good one
             self._note_good_listen(listened_at, clip)
+            self._tell_heard()
         now = self._now()
         self._emit_countdowns(emit, now)
         kinds = speech_triggers(" ".join(w.text for w in new)) - _TRIGGERS_IGNORED
         self._start_read_if_due(emit, now, triggered=bool(kinds))
+
+    def _tell_heard(self) -> None:
+        if self._on_heard is None:
+            return
+        with self._lock:
+            words = list(self._words)
+        try:
+            self._on_heard(words)
+        except Exception as exc:  # the commentary of a notice must never stop the listening
+            logger.warning("speech on_heard failed: %s", type(exc).__name__)
 
     def _clip_length(self, now: datetime) -> float:
         """Seconds to ask for: the time since the last good listen plus the overlap, in limits."""
