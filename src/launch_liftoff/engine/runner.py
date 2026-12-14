@@ -60,7 +60,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
@@ -78,7 +78,7 @@ from launch_liftoff.engine.evidence import (
     Evidence,
     gather,
 )
-from launch_liftoff.engine.feeds import FrameFeedLike
+from launch_liftoff.engine.feeds import OK, FrameFeedLike
 from launch_liftoff.engine.intake import Intake
 from launch_liftoff.engine.modes import DEFAULT_ROWS, HOLD, ModeError
 from launch_liftoff.engine.params import EngineParams
@@ -98,7 +98,7 @@ from launch_liftoff.engine.witnesses.look import LOOK_ERROR, LOOK_KIND, LookWitn
 from launch_liftoff.engine.witnesses.record import RecordSampler
 from launch_liftoff.engine.witnesses.speech import SPEECH, speech_factory
 from launch_liftoff.engine.witnesses.tick import Ticker
-from launch_liftoff.engine.witnesses.wires import FPS, light_factory, motion_factory
+from launch_liftoff.engine.witnesses.wires import FPS, blind_kind, light_factory, motion_factory
 from launch_liftoff.errors import BudgetExceeded, NotLive, StreamError, StreamRefused
 from launch_liftoff.scorer import score_detection
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
@@ -162,6 +162,7 @@ STORE_CLOSE_S = 5.0  # how long the end of a watch waits for the stored log to d
 SCORE_RULE = "d37-v1"  # the rule version of the scorer (D37)
 STREAM_LOST_OUTCOME = "stream_ended"  # the outcome for a stream that ends
 DECIDER_NAME = "modes"  # the name of the decider whose calls go to the notifier (T2 ``decider``)
+FEEDS_SIGNAL = "feeds:"  # a signal of a call made while a feed was dead or stalled
 MODEL_CALLS_KEY = "model_calls"  # ``progress["extra"]["engine"]`` holds the model calls so far
 _WIRE_KEEP = (
     240  # pulses kept for each wire: two minutes at two pulses a second, the most one gives
@@ -169,6 +170,8 @@ _WIRE_KEEP = (
 # Frames a second of the feed the light and motion wires read: the rate they were tuned at. The
 # look keeps its own feed at the look rate (Tasks#1951).
 WIRE_FEED_FPS = FPS
+_BLIND_KEEP = 20  # blind spans kept for each wire
+_FROM_START = datetime.min.replace(tzinfo=UTC)  # a wire blind before its first frame
 PULSE_MEMORY_MAX = 600  # pulses kept for the notice of a call: about ten minutes of looks
 ALL_FRAMES = 100_000  # ``feed.latest(ALL_FRAMES, 0.0)``: every frame the feed holds
 _URL = re.compile(r"\b\w+://\S+")
@@ -228,26 +231,71 @@ def engine_parts(params: EngineParams | None = None) -> EngineParts:
     return EngineParts(ModeTable(DEFAULT_ROWS, trees), trees, params, keep_latest)
 
 
+@dataclass
+class _BlindSpan:
+    """One time a wire's feed was blind: from ``since`` (frame time of its last frame) until the
+    next state pulse (``until``; None while it lasts)."""
+
+    since: datetime
+    state: str
+    until: datetime | None = None
+
+    def covers(self, when: datetime) -> bool:
+        return self.since < when and (self.until is None or when < self.until)
+
+
 class _WireLog:
-    """The ``light`` and ``motion`` pulses the loop has seen, to read the wire state at a call."""
+    """The ``light`` and ``motion`` pulses the loop has seen, to read the wire state at a call.
+
+    It also keeps when each wire was blind (its feed stalled or ended, Tasks#1960): from the
+    ``since`` of the first ``<wire>.blind`` pulse until the next state pulse of that wire."""
 
     def __init__(self) -> None:
         self._seen: dict[str, deque[Pulse]] = {
             name: deque(maxlen=_WIRE_KEEP) for name in countdown.WIRE_NAMES
         }
+        self._blind: dict[str, deque[_BlindSpan]] = {
+            name: deque(maxlen=_BLIND_KEEP) for name in countdown.WIRE_NAMES
+        }
 
     def note(self, pulse: Pulse) -> None:
-        if pulse.witness == pulse.kind and pulse.witness in self._seen:
-            self._seen[pulse.witness].append(pulse)
+        name = pulse.witness
+        if name not in self._seen:
+            return
+        if pulse.kind == name:
+            self._seen[name].append(pulse)
+            spans = self._blind[name]
+            if spans and spans[-1].until is None:
+                spans[-1].until = pulse.frame_at
+        elif pulse.kind == blind_kind(name):
+            self._open_blind(name, pulse)
+
+    def _open_blind(self, name: str, pulse: Pulse) -> None:
+        state = str(pulse.value.get("state") or "stalled")
+        spans = self._blind[name]
+        if spans and spans[-1].until is None:
+            spans[-1].state = state  # already blind: only the state may have changed
+            return
+        try:
+            since = parse_iso(pulse.value["since"]) if pulse.value.get("since") else _FROM_START
+        except (TypeError, ValueError):
+            since = _FROM_START
+        spans.append(_BlindSpan(since, state))
+
+    def blind_now(self) -> dict[str, str]:
+        """The wires that are blind now, each with its state (``stalled`` or ``ended``)."""
+        return {name: s[-1].state for name, s in self._blind.items() if s and s[-1].until is None}
 
     def at(self, when: datetime) -> dict[str, bool | None]:
         """For each wire: ``on`` of its newest pulse with a frame time at or before ``when``;
-        None when it has none (the witness did not run, or had not pulsed yet)."""
+        None when it has none (the witness did not run, or had not pulsed yet) or when its feed
+        was blind at ``when`` (it has no pulse since the feed went blind)."""
         state: dict[str, bool | None] = {}
         for name, pulses in self._seen.items():
             newest = countdown.newest_wire_pulse((p for p in pulses if p.frame_at <= when), name)
+            blind = any(span.covers(when) for span in self._blind[name])
             state[name] = (
-                None if newest is None else newest.value.get(countdown.WIRE_ON_KEY) is True
+                None if newest is None or blind else newest.value.get(countdown.WIRE_ON_KEY) is True
             )
         return state
 
@@ -266,6 +314,8 @@ class WitnessContext:
     clock: Callable[[], datetime]
     # Called with the words the speech witness keeps after each listen (``SpeechWitness``).
     on_heard: Callable[[list[HeardWord]], None] | None = None
+    # Called with the cause when the audio ended for good (``SpeechWitness``).
+    on_audio_end: Callable[[str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -307,6 +357,7 @@ def _speech_witness(ctx: WitnessContext) -> WitnessFactory | None:
         params=ctx.params,
         now=ctx.clock,
         on_heard=ctx.on_heard,
+        on_audio_end=ctx.on_audio_end,
     )
 
 
@@ -616,6 +667,7 @@ class _Watch:
         self._sampler = RecordSampler()
         self._ticker = Ticker()
         self._wires = _WireLog()
+        self._audio_end: str | None = None  # why the audio ended for good (a feeds note), or None
         self._calls: list[dict[str, Any]] = []
         self._memory: deque[Event] = deque(maxlen=PULSE_MEMORY_MAX)  # for the reasons of a call
         self._heard = HeardLog()  # what the speech witness heard, for the commentary of a call
@@ -862,9 +914,16 @@ class _Watch:
         """Use ``stream``: stop the witnesses of the old one, register new factories, start the
         witnesses of the current mode."""
         self._group.stop_all()
+        self._audio_end = None  # a new stream has its own audio
         witnesses = self._build_witnesses(
             WitnessContext(
-                stream, self._deps, self._params, self._meter, self._clock, self._heard.set
+                stream,
+                self._deps,
+                self._params,
+                self._meter,
+                self._clock,
+                self._heard.set,
+                self._note_audio_end,
             )
         )
         for name, factory in witnesses.factories.items():
@@ -949,6 +1008,7 @@ class _Watch:
             self._tree_errors = 0
             for action in actions:
                 if isinstance(action, Call):
+                    action = self._with_feeds_note(action)
                     called.append(_Decided(action, event.seq, self._clock()))
                     self._log_call(action)
                     if action.kind in _FINAL_CALLS and final is None:
@@ -995,6 +1055,33 @@ class _Watch:
                 self._decider.mode,
             )
         return None
+
+    def _note_audio_end(self, reason: str) -> None:
+        """The speech witness says its audio ended for good (witness thread)."""
+        self._audio_end = reason
+
+    def _dead_feeds(self) -> list[str]:
+        """The feeds that are stalled or ended now, each as ``<feed>_<state>``: the look feed,
+        the wires (``wires``) and the audio (``audio_ended``). A feed with no ``health`` (a test
+        double or a replay) is taken as fine."""
+        dead: list[str] = []
+        health = getattr(self._feed, "health", None)
+        state = health().state if callable(health) else OK
+        if state != OK:
+            dead.append(f"look_{state}")
+        dead += [f"{name}_{state}" for name, state in self._wires.blind_now().items()]
+        if self._audio_end is not None:
+            dead.append("audio_ended")
+        return dead
+
+    def _with_feeds_note(self, call: Call) -> Call:
+        """``call`` with one more signal, ``feeds:<list>``, when a feed was dead or stalled when
+        it was decided (Tasks#1960). The call row, the notice and the log carry it. The decider has
+        already dropped repeats of the call, so the note changes no call key."""
+        dead = self._dead_feeds()
+        if not dead:
+            return call
+        return replace(call, signals=(*call.signals, FEEDS_SIGNAL + "+".join(dead)))
 
     @staticmethod
     def _log_call(call: Call) -> None:

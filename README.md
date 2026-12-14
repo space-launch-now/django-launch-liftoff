@@ -501,6 +501,21 @@ frame feed) and the speech witness (it needs `stream.audio` and `Deps.transcribe
 one warning and the watch goes on. Not built yet: the witnesses for the live check, light and
 motion (the mode table names them; the group skips a name with no factory).
 
+**Blind wires and dead feeds.** A wire whose feed is stalled or has ended is blind, not off. The
+light and motion witnesses then pulse `light.blind` and `motion.blind` (at once, again when the
+state changes from `stalled` to `ended`, and then every 10 s of wall time: at most 360 pulses an
+hour for each wire). While a wire is blind, the `COUNTDOWN` tree moves its `climb_after_s` no-wire
+deadline later, by at most `BLIND_DEADLINE_EXTRA_S` (300 s, a constant in `trees/countdown.py`),
+counted from the plain deadline (NET + `climb_after_s`, or entry + `climb_after_s` if later), not
+from the start of the blindness. After that it leaves `COUNTDOWN` for `PRE_LAUNCH` as the deadline does, with a `wires_blind_exit`
+note that says the wires were blind. From the first state pulse after the feed is back, the plain
+deadline applies. A call row stores `null` for a wire with no pulse since its feed went blind. When
+a feed was dead or stalled as a call was decided, the call carries one more signal, `feeds:` and
+the feeds joined with `+` (`look_stalled`, `look_ended`, `light_stalled`, `motion_ended`,
+`audio_ended`), for example `feeds:light_stalled+motion_stalled`; the notice and the call row show
+it. A watch with healthy feeds has no such signal. `PRE_LAUNCH` and `HOLD` run no wire, so
+blindness changes nothing there. The speech witness logs one INFO line when its audio ends for good.
+
 ## Tests
 
 `uv run pytest`. No test opens a network connection or starts `yt-dlp` or `ffmpeg`.
