@@ -139,6 +139,34 @@ def test_the_file_source_is_live_only_when_it_simulates_it():
     assert check.live is True and check.position_s == 20.0 and check.newest_frame_age_s == 0.0
 
 
+def test_the_file_stream_is_upcoming_before_its_first_frame():
+    """Catches: dropping the ``now < first`` branch (``visible[-1]`` then raises IndexError), or
+    returning ``live`` or ``ended`` there."""
+    clock = {"t": NET - timedelta(seconds=1)}
+    frames = [stub_frame(NET + timedelta(seconds=s)) for s in range(0, 60, 5)]
+    stream = FileFrameSource(frames, lambda: clock["t"], simulate_live=True).open(
+        StreamRef("youtube", "u")
+    )
+    check = stream.live_check()
+    assert (check.live, check.status, check.reason) == (False, "upcoming", "before the first frame")
+    clock["t"] = NET
+    assert stream.live_check().live is True
+
+
+def test_the_file_stream_ends_a_minute_after_its_last_frame():
+    """Catches: a moved or missing end rule (live forever, or ended at the last frame), and
+    ``>`` turned into ``>=`` at the 60 s edge."""
+    clock = {"t": NET + timedelta(seconds=55 + 60)}  # the last frame is at 55 s
+    frames = [stub_frame(NET + timedelta(seconds=s)) for s in range(0, 60, 5)]
+    stream = FileFrameSource(frames, lambda: clock["t"], simulate_live=True).open(
+        StreamRef("youtube", "u")
+    )
+    assert stream.live_check().live is True  # exactly 60 s after: still live
+    clock["t"] = NET + timedelta(seconds=55 + 61)
+    check = stream.live_check()
+    assert (check.live, check.status, check.reason) == (False, "ended", "out of frames")
+
+
 # --- yt-dlp ---------------------------------------------------------------
 
 
