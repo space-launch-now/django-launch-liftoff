@@ -224,9 +224,10 @@ class FasterWhisperTranscriber:
         zone: tuple[float, float],
         kept: list[Word],
     ) -> tuple[list[Segment], list[Segment]]:
-        """The segments that ``window`` gives: ``(zone words, words after the zone)``.
+        """The segments that ``window`` gives, as ``(final, tail)``: the words of its zone, and the
+        words after the zone (only the newest window has them).
 
-        Words after the zone count only for the newest window. A word that an earlier window
+        A word that an earlier window
         gave, or that is the rest of one, is dropped. The zone words join ``kept``.
         """
         zone_from, zone_to = zone
@@ -371,11 +372,21 @@ def _windows(
 def _is_piece(word: Word, earlier: list[Word]) -> bool:
     """True when ``word`` is the rest of a word of an earlier window.
 
-    An earlier window gave a word that starts before this one and still lasts past its middle:
-    this window heard the same speech as two words (or its cut falls inside the word).
+    An earlier window gave a word that starts before this one and still lasts past its middle,
+    and the text of the one is part of the text of the other ("ty" of "seventy"): this window
+    heard the same speech as two words, or its cut falls inside the word. A word with other text
+    ("three", then "two") or the same text ("hold", then "hold") is a word of its own, whatever
+    the times say: a stretched end must not take away a repeat or a count word.
     """
     middle = (word.start_s + word.end_s) / 2
-    return any(w.start_s <= word.start_s + _EPS and w.end_s > middle + _EPS for w in earlier)
+    text = _normal(word.text)
+    return any(
+        w.start_s <= word.start_s + _EPS
+        and w.end_s > middle + _EPS
+        and text != _normal(w.text)
+        and (text in _normal(w.text) or _normal(w.text) in text)
+        for w in earlier
+    )
 
 
 def _from_clip(segments: list[Segment], offset: float) -> list[Segment]:

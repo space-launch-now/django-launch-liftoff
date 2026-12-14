@@ -15,7 +15,15 @@ import pytest
 
 from launch_liftoff.transcribers import FasterWhisperTranscriber
 from launch_liftoff.types import AudioClip
-from tests.test_transcribers import RATE, START
+from tests.test_transcribers import (
+    RATE,
+    START,
+    FakeModel,
+    fw_segment,
+    fw_word,
+    transcriber_for,
+    wav_clip,
+)
 
 UNIT = 160  # samples that hold one time value: 10 ms
 
@@ -219,3 +227,56 @@ def test_windows_that_do_not_overlap_have_no_margin():
         timed_clip(0, 9)
     )
     assert heard(segments) == [(1.0, "a"), (5.0, "b")]
+
+
+def test_the_same_word_three_times_0_4_s_apart_across_a_seam_keeps_all_three():
+    # The zone seam of the first two windows is at 7.5 s.
+    spoken = [(7.0, 7.3, "hold"), (7.4, 7.7, "hold"), (7.8, 8.1, "hold")]
+    model = EdgeModel(spoken)
+    segments = FasterWhisperTranscriber(lambda: model).transcribe(timed_clip(0, 15))
+    assert heard(segments) == [(7.0, "hold"), (7.4, "hold"), (7.8, "hold")]
+
+
+def test_a_repeat_inside_a_stretched_word_of_the_window_before_is_kept():
+    # The window before the seam gave "hold" at 7.3 to 8.2 s (a stretched end); the next window
+    # hears the second "hold" at 7.7 to 8.0 s, inside it. Same text: a word of its own.
+    first = [fw_segment(7.3, 8.2, [fw_word(7.3, 8.2, " hold")])]
+    second = [fw_segment(2.7, 3.0, [fw_word(2.7, 3.0, " hold")])]  # 7.7 s in the clip
+    model = FakeModel([first, second])
+    segments = transcriber_for(model).transcribe(wav_clip(15))
+    assert [(w.start_s, w.text) for s in segments for w in s.words] == [
+        (7.3, "hold"),
+        (7.7, "hold"),
+    ]
+
+
+def test_a_fast_count_with_stretched_ends_keeps_every_word():
+    # "three" lasts to 8.1 s, past the middle of "two" (7.7 to 8.3 s), which the next window gives.
+    first = [fw_segment(7.2, 8.1, [fw_word(7.2, 8.1, " three")])]
+    second = [
+        fw_segment(
+            2.7,
+            4.0,
+            [fw_word(2.7, 3.3, " two"), fw_word(3.2, 4.0, " one")],
+        )
+    ]
+    segments = transcriber_for(FakeModel([first, second])).transcribe(wav_clip(15))
+    assert [w.text for s in segments for w in s.words] == ["three", "two", "one"]
+
+
+def test_a_piece_of_a_word_is_still_dropped():
+    first = [fw_segment(7.4, 8.1, [fw_word(7.4, 8.1, " seventy")])]
+    second = [fw_segment(2.7, 3.1, [fw_word(2.7, 3.1, " ty")])]  # 7.7 to 8.1 s
+    segments = transcriber_for(FakeModel([first, second])).transcribe(wav_clip(15))
+    assert [w.text for s in segments for w in s.words] == ["seventy"]
+
+
+def test_a_word_at_8_5_s_reaches_the_caller_when_the_next_clip_starts_at_8_s():
+    # Call 1 is 0 to 12 s: the word comes as a word of its newest window. Call 2 starts at 8 s,
+    # so its first window starts at 10 s and none of its windows holds 8.5 s in a zone.
+    model = EdgeModel([(8.5, 8.9, "go")])
+    transcriber = FasterWhisperTranscriber(lambda: model)
+    first = heard(transcriber.transcribe(timed_clip(0, 12)))
+    second = [(8 + s, t) for s, t in heard(transcriber.transcribe(timed_clip(8, 12)))]
+    assert (8.5, "go") in first + second
+    assert (8.5, "go") in first  # given at once, not by the second call
