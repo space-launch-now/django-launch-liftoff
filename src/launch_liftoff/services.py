@@ -239,7 +239,7 @@ def due_watches(
 ) -> list[LaunchSpec]:
     """Return the specs that need a watch now. Makes no stream call and writes no row.
 
-    ``engine`` ``None`` takes the ``ENGINE`` setting (``rules`` by default); ``"rules"`` keeps the
+    ``engine`` ``None`` takes the ``ENGINE`` setting (``modes`` by default); ``"rules"`` keeps the
     old rule: the NET is ``LEAD`` away or less. For ``"modes"`` a watch starts when the NET is less
     than ``params.watch_start_before_s`` away (the setting; 5 minutes by default; ``params``
     overrides it) and the status is Go for Launch; a spec without a status is skipped
@@ -754,7 +754,7 @@ def watch_launch(
     ``engine`` picks the detector: ``"rules"`` runs the loop below; ``"modes"`` hands the same
     arguments to the runner registered in ``engine.hook``, with the ``EngineParams`` read from the
     settings once, now: a change in the admin applies to the next watch. ``None`` takes the
-    ``ENGINE`` setting (``rules`` by default); a name given here wins. An unknown name is a
+    ``ENGINE`` setting (``modes`` by default); a name given here wins. An unknown name is a
     ``ValueError``; ``"modes"`` with no runner registered is a ``LiftoffError``.
     """
     clock = clock or deps.clock

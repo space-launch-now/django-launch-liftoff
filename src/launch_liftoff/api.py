@@ -4,9 +4,13 @@
 host every name it uses today. The old paths (``launch_liftoff.services``, ``launch_liftoff.
 engine.runner`` and the rest) keep working and hold the same objects.
 
-Import it after Django has loaded its apps (in ``AppConfig.ready`` or later): it imports the
-models and the admin. ``launch_liftoff/__init__.py`` imports nothing, so ``INSTALLED_APPS`` can
-name the package before the apps are ready.
+Import it after ``django.setup()`` has run (in ``AppConfig.ready`` or later). Before that,
+the models are not ready and the import raises ``AppRegistryNotReady``. ``launch_liftoff/
+__init__.py`` imports nothing, so ``INSTALLED_APPS`` can name the package before that.
+
+The Django admin is not part of this module, so a host without ``django.contrib.admin`` can
+import it. A host with the admin imports ``LiftoffAdminSettingsAdmin`` from
+``launch_liftoff.admin``.
 
 The optional extras (``yt-dlp``, ``faster-whisper``, the Anthropic client) are imported by the
 modules named here only when you build the object that needs them, so this import needs none.
@@ -15,7 +19,6 @@ modules named here only when you build the object that needs them, so this impor
 from __future__ import annotations
 
 from launch_liftoff import conf
-from launch_liftoff.admin import LiftoffAdminSettingsAdmin
 from launch_liftoff.backends.claude_cli import DEFAULT_COMMAND, ClaudeCliPool
 from launch_liftoff.engine import hook, runner, statuses
 from launch_liftoff.engine.pulses import Pulse
@@ -55,7 +58,6 @@ __all__ = [
     "FasterWhisperTranscriber",
     "LaunchSpec",
     "LiftoffAdminSettings",
-    "LiftoffAdminSettingsAdmin",
     "LiftoffCall",
     "LiftoffDetection",
     "LiftoffEvent",

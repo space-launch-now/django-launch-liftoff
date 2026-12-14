@@ -1,17 +1,20 @@
 """What the host app imports from this module must keep working (Tasks#1939).
 
 ``HOST_IMPORTS`` is every ``launch_liftoff`` import in ``src/`` and ``tests/`` of the host
-(SpaceLaunchNow-Terminus, ``origin/main`` at ``74fb174``). It came from an AST scan (``ast.parse``,
-each ``Import`` and ``ImportFrom`` node whose module starts with ``launch_liftoff``, at any depth in
-the file, so an import inside a function counts), not from a text search. ``HOST_ATTRIBUTES`` is
-each attribute that the host reads from an imported module (``conf.get``, ``hook.MODES`` ...),
-from the same scan.
+(SpaceLaunchNow-Terminus, ``origin/main`` at ``53b7e7c``; the scan of ``74fb174`` gave the same
+list). It came from an AST scan (``ast.parse``, each ``Import`` and ``ImportFrom`` node whose
+module starts with ``launch_liftoff``, at any depth in the file, so an import inside a function
+counts), not from a text search. ``HOST_ATTRIBUTES`` is each attribute that the host reads from
+an imported module (``conf.get``, ``hook.MODES`` ...), from the same scan.
 
 A rename or a move in this module that breaks one of these breaks the host. Change a name here
 only after the host stops importing it.
 """
 
 import importlib
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -77,6 +80,9 @@ HOST_ATTRIBUTES = [
     ("launch_liftoff.engine.statuses", "launch_status_name"),
 ]
 
+# The admin class is not in ``api``: ``launch_liftoff.admin`` needs ``django.contrib.admin``.
+HOST_ADMIN_MODULE = "launch_liftoff.admin"
+
 # The host lists the app in INSTALLED_APPS by this name; the app label stays ``launch_liftoff``.
 HOST_APP = "launch_liftoff"
 
@@ -99,7 +105,9 @@ def test_every_host_attribute_resolves(module, name):
     assert hasattr(importlib.import_module(module), name)
 
 
-@pytest.mark.parametrize(("module", "name"), HOST_IMPORTS)
+@pytest.mark.parametrize(
+    ("module", "name"), [pair for pair in HOST_IMPORTS if pair[0] != HOST_ADMIN_MODULE]
+)
 def test_the_public_api_exports_each_host_import_as_the_same_object(module, name):
     assert name in api.__all__
     assert getattr(api, name) is resolve(module, name)
@@ -126,3 +134,31 @@ def test_the_old_private_names_that_tests_import_still_resolve_to_the_public_one
     assert services._notify_event is notify.notify_event
     assert notify._notify_event is notify.notify_event
     assert services.LEASED is attempts.LEASED
+
+
+NO_ADMIN_SETTINGS = """
+SECRET_KEY = "x"
+USE_TZ = True
+INSTALLED_APPS = ["django.contrib.contenttypes", "django.contrib.auth", "launch_liftoff"]
+DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+"""
+
+
+def run_python(tmp_path, code):
+    (tmp_path / "noadmin_settings.py").write_text(NO_ADMIN_SETTINGS)
+    env = {**os.environ, "DJANGO_SETTINGS_MODULE": "noadmin_settings", "PYTHONPATH": str(tmp_path)}
+    return subprocess.run(
+        [sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+
+
+def test_the_api_imports_without_the_admin_app(tmp_path):
+    done = run_python(tmp_path, "import django; django.setup(); import launch_liftoff.api")
+    assert done.returncode == 0, done.stderr
+
+
+def test_the_api_needs_django_setup_first(tmp_path):
+    done = run_python(tmp_path, "import launch_liftoff.api")
+    assert done.returncode != 0
+    assert "AppRegistryNotReady" in done.stderr

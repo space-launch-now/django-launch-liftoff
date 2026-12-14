@@ -72,8 +72,9 @@ forbidden_modules = [
     "launch_liftoff.attempts",
     "launch_liftoff.notify",
 ]
-# Direct imports only: the engine reaches ``django.conf`` and the models through ``conf``,
-# ``scorer`` and ``truth``, which have not moved yet.
+# Direct imports only. This is not a ban on reaching Django: ``engine.hook`` and ``engine.runner``
+# still reach ``django`` and the models through ``conf``, ``scorer`` and ``truth`` (indirect
+# chains), and this contract does not see them. Tasks#1861 moves those out and ends this limit.
 allow_indirect_imports = true
 ignore_imports = [
     # The one allowed exception, until Tasks#1861 moves ``persist.py`` out of ``engine/``.
@@ -102,12 +103,15 @@ ignore_imports = [
 name = "No import cycles"
 type = "acyclic_siblings"
 ancestors = ["launch_liftoff"]
-# A package that holds a module-level cycle is flagged too (siblings are checked one level at a
-# time). Each import below closes a cycle that this task did not break; none is hidden: the
-# fix and its owner are named.
+# Checks the siblings of each package, level by level (``launch_liftoff``, then
+# ``launch_liftoff.engine``, and so on, to the default depth of 10): a cycle between two modules
+# or packages at the same level. A cycle between modules of different packages shows up as a
+# cycle between those packages. Each import below closes a cycle that
+# this task did not break; none is hidden: the fix and its owner are named.
 ignore_imports = [
-    # ``engine/persist.py`` uses the store; the store side uses ``engine.hook``. It leaves
-    # ``engine/`` in Tasks#1861, which ends this cycle.
+    # The real cycle is ``engine`` -> ``attempts`` -> ``engine``: ``engine.persist`` imports
+    # ``attempts``, and ``attempts`` imports ``engine.hook`` for ``MODES``. This entry hides it.
+    # Tasks#1861 moves ``persist.py`` out of ``engine/``, which ends the cycle.
     "launch_liftoff.engine.persist -> launch_liftoff.attempts",
     # ``conf.py`` reads the settings row with an import inside a function (it cannot import the
     # models at load time). ``models`` -> ``admin_settings`` -> ``conf`` closes the loop.
