@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "django-launch-liftoff"
-version = "0.3.5"
+version = "0.3.6"
 description = "Detect liftoff or scrub on a live launch webcast and send one notification."
 readme = "README.md"
 license = { text = "Apache-2.0" }
