@@ -3,8 +3,10 @@
 The data is made up: no recording, no event file, no model call. They use the real classes with
 fakes. The speech ``xfail`` test shows a fault and must start to pass when it is fixed (strict).
 
-* A frame leaves the ffmpeg pipe late and in a bunch (the reader waits for 64 KiB), so the look
-  witness gets a bunch of frames with one time and makes one look for the whole bunch.
+* Past fault, fixed in Tasks#1945: a frame left the ffmpeg pipe late and in a bunch (the reader
+  waited for 64 KiB), so the look witness got a bunch of frames with one time and made one look
+  for the whole bunch. The frame tests now pin the fix; the bunch tests pin what the look witness
+  does when it is given bunches.
 * The speech transcriber, with clips of 5 s (``speech_chunk_s``), hears only the end of each clip.
 """
 

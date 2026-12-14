@@ -20,7 +20,10 @@ from launch_liftoff.sources.file import (
     parse_frame_time,
 )
 from launch_liftoff.sources.ytdlp import (
+    STDERR_TAIL_BYTES,
     YtDlpFrameSource,
+    _JpegCutter,
+    _read_some,
     classify_error,
     live_check_from_info,
     media_url,
@@ -413,6 +416,51 @@ def test_only_a_bounded_tail_of_stderr_is_kept_and_it_still_classifies_a_refusal
         with pytest.raises(StreamRefused):
             stream.frames(1, 5.0)
         tails = [t.text() for t in stream._stderr.values()]
-        assert all(len(t) <= 8192 for t in tails) and "403 Forbidden" in tails[0]
+        assert all(len(t) <= STDERR_TAIL_BYTES for t in tails) and "403 Forbidden" in tails[0]
     finally:
         stream.close()
+
+
+def test_close_leaves_no_live_stderr_drain_thread():
+    script = "import sys,time; sys.stderr.write('warn'); sys.stderr.flush(); time.sleep(60)"
+    stream = stream_for(Runner(info()), _child(script))
+    stream.live_check()
+    stream.open_feed(1.0)
+    drains = [t.thread for t in stream._stderr.values()]
+    assert drains
+    stream.close()
+    assert not any(thread.is_alive() for thread in drains)
+
+
+def test_read_some_falls_back_to_read_for_a_stream_without_read1():
+    class Bare:
+        def read(self, size):
+            return b"abc"
+
+    assert _read_some(Bare()) == b"abc"
+
+
+# --- The JPEG cutter finds frames wherever the pipe splits the bytes -----------------------
+
+
+def _stream_of_three_frames() -> tuple[bytes, list[bytes]]:
+    frames = [b"\xff\xd8" + bytes([i]) * 5 + b"\xff\xd9" for i in (1, 2, 3)]
+    junk = [b"\xff", b"\x00\xff", b""]  # bytes between frames, one ending on 0xFF
+    data = b"".join(j + f for j, f in zip(junk, frames, strict=True))
+    return data, frames
+
+
+def _cut(chunks: list[bytes]) -> list[bytes]:
+    out: list[bytes] = []
+    cutter = _JpegCutter(lambda: NET, lambda frame: out.append(frame.jpeg))
+    for chunk in chunks:
+        cutter.feed(chunk)
+    return out
+
+
+def test_the_cutter_gives_the_same_frames_at_every_split_of_the_bytes():
+    data, frames = _stream_of_three_frames()
+    assert _cut([data]) == frames
+    for at in range(1, len(data)):
+        assert _cut([data[:at], data[at:]]) == frames, f"split at byte {at}"
+    assert _cut([data[i : i + 1] for i in range(len(data))]) == frames

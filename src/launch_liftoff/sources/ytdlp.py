@@ -137,7 +137,8 @@ class _JpegCutter:
         while True:
             start = self._pending.find(b"\xff\xd8")
             if start == -1:
-                self._pending = b""
+                # keep a trailing 0xFF: the next chunk may start with 0xD8 (a split SOI)
+                self._pending = b"\xff" if self._pending.endswith(b"\xff") else b""
                 return
             end = self._pending.find(b"\xff\xd9", start + 2)
             if end == -1:
