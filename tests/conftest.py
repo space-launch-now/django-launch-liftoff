@@ -64,7 +64,7 @@ def make_spec():
 
 @pytest.fixture
 def liftoff_settings(settings, db):
-    """Switch the module on with NOTIFY live. Call it again with overrides to change them.
+    """Switch the module on with NOTIFY live and the rules engine (the tests that use it run the old loop). Call it again with overrides to change them.
 
     The settings row wins once it exists, so each call drops the row. The next read makes it
     again from the new dict.
@@ -72,7 +72,12 @@ def liftoff_settings(settings, db):
     from launch_liftoff.models import LiftoffAdminSettings
 
     def apply(**overrides):
-        settings.LAUNCH_LIFTOFF = {"ENABLED": True, "NOTIFY": "live", **overrides}
+        settings.LAUNCH_LIFTOFF = {
+            "ENABLED": True,
+            "NOTIFY": "live",
+            "ENGINE": "rules",
+            **overrides,
+        }
         LiftoffAdminSettings.objects.all().delete()  # queryset delete: the model's is a no-op
 
     apply()
