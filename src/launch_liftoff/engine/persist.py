@@ -247,7 +247,7 @@ class WatchRow:
         if latest is not None and latest.state == LiftoffDetection.State.WATCHING:
             row = latest
         else:
-            if latest is not None and not may_start_attempt(spec, latest):
+            if latest is not None and not may_start_attempt(spec, latest, now):
                 return Refused(latest.outcome, "already done")
             try:
                 row = self._new_live_row(now)

@@ -176,7 +176,7 @@ of model names, each with an `input` and an `output` price of zero or more.
 | `CLOSE_BEFORE` | 10 minutes | yes | Not read since the rules engine was removed. |
 | `CLOSE_AFTER` | 10 minutes | yes | Not read since the rules engine was removed. |
 | `LONG_DELAY` | 3 hours | yes | A NET move longer than this ends the watch. |
-| `NEW_ATTEMPT_GAP` | 15 minutes | yes | A new attempt needs NET this long after the last row ended. |
+| `NEW_ATTEMPT_GAP` | 15 minutes | yes | A new attempt needs NET this long after the last row ended (a lost stream has its own rule: see "A new attempt" below). |
 | `STEP_FAR` | 60 seconds | yes | Not read since the rules engine was removed. |
 | `STEP_CLOSE` | 15 seconds | yes | Not read since the rules engine was removed. |
 | `MAX_FRAME_AGE` | 90 seconds | yes | The newest frame may be at most this old. |
@@ -251,6 +251,37 @@ table, and `conf.get` reads it.
 
 `liftoff_replay` ignores the admin row (it reads the dict over the defaults and never touches
 the row), so its own `--notify` and `ENABLED` always apply.
+
+### A new attempt
+
+`attempts.may_start_attempt(spec, row, now)` decides whether a launch whose latest row is
+done gets a new attempt (`due_watches` and `watch_launch` ask it). By the outcome of that row:
+
+- `liftoff`: never. `disabled`, `host_closed` and `net_moved`: at once.
+- `stream_refused` and every other outcome (`not_live`, `timeout`, `scrub`, `window_closed`,
+  `vision_failed`, `budget`): only when NET is at least `NEW_ATTEMPT_GAP` after the row ended.
+- `stream_ended` (a lost stream): the same gap rule, **or** `STREAM_LOST_RETRY_AFTER` (2 minutes)
+  after the row ended, whatever the NET is, so a stream lost in the last 15 minutes before NET,
+  or after NET, does not leave the launch unwatched. This holds only while `now` is not past
+  `window_end + GRACE`. The cap is `STREAM_LOST_MAX_ATTEMPTS` (3) new attempts for one NET: the
+  rule counts the unbroken run of live `stream_ended` rows at the newest end of the launch key's
+  history that watched this NET. A row counts as this NET when its stored NET (`net0`) is within
+  `LONG_DELAY` of the spec's NET and on the same UTC day (the same test that ends a watch
+  `net_moved`). A row with any other outcome (for example `net_moved`), another NET or no stored
+  NET breaks the run, and a kept replay row is skipped (it neither counts nor breaks the run). A
+  run longer than the cap gives no attempt through this rule, and one INFO line in the
+  `launch_liftoff.attempts` log says so, once for each attempt number. A cap of 0 turns the rule
+  off.
+
+`due_watches` still decides when a watch may start (`NET - LEAD` to `window_end + GRACE`, Go for
+Launch, less than `WATCH_START_BEFORE_S` before NET). `now` is the caller's clock (a required
+argument).
+
+`STREAM_LOST_RETRY_AFTER` (`timedelta`, default 2 minutes) and `STREAM_LOST_MAX_ATTEMPTS`
+(`int`, default 3) are host settings only: they have no admin field and no database column. Set
+them in the host's `LAUNCH_LIFTOFF` dict; they change with a restart. Read them with
+`conf.host_only(name)`. A value of the wrong type or a negative one is not an error: the default
+is used and one WARNING with the setting name goes to the log.
 
 ## How a liftoff, a scrub and a hold are decided
 
