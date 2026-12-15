@@ -375,6 +375,14 @@ works unchanged:
   the record gave says so). The clock witness never keeps the clock's reading, so a clock line says
   that the clock stopped. A no-result shows its last three looks.
 - `replay`: `True` when the watch read a recording.
+- `mode_changes`: the newest mode changes of the watch, oldest first, at most 20, one line each
+  (`07:25:10 COUNTDOWN -> HOLD (launch record status changed)`, time in UTC; the cause is plain
+  words: `NET moved`, `launch record status changed`, or the witness and kind that moved the
+  watch). The first mode of a watch is not a change. The same list is in
+  `progress.extra["engine"]["mode_changes"]` (a list of dicts with `at`, `from`, `to`, `cause`,
+  `by`), so a replay carries it too. A move that a resumed watch derives again is not listed
+  twice. A hold notice shows the list as it stands when the notice is built (a retry can show
+  later moves).
 - `heard`: the last lines of commentary the speech witness heard, oldest first, each with its time
   (`07:26:03 "...the words..."`): at most 6 lines of 160 characters, none older than 90 s before the
   call.
@@ -487,6 +495,11 @@ gives one here. The runner writes one file for each launch and attempt,
 `<event_dir>/<key>-a<attempt>.jsonl` (the key keeps `A-Z a-z 0-9 . _ -`; any other character
 becomes `_`, so a key never leaves the folder), for `liftoff_replay_events`. A restart of the same
 attempt appends to the same file and goes on from the last event number.
+
+Each mode change is one more event in that log (file and table), with witness `engine`, kind
+`mode` and a value `{"at", "from", "to", "cause", "by"}`. It takes the next number. It is not a
+pulse of a witness: no tree reads it and `replay_calls` skips it, so it changes no call. A watch
+with `store_events=False` stores no such event but keeps the list in `progress.extra["engine"]`.
 
 A watch makes or takes the `LiftoffDetection` row and its lease, finds a
 stream with the stream search (live check, dead list, site breaker), and then runs one loop, each

@@ -43,6 +43,7 @@ from launch_liftoff.engine.evidence import Evidence
 from launch_liftoff.engine.hook import MODES
 from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.engine.statuses import is_in_flight
+from launch_liftoff.mode_changes import MODE_CHANGES_KEY
 from launch_liftoff.models import (
     CallKind,
     LiftoffCall,
@@ -488,7 +489,12 @@ class WatchRow:
 
     # -- holds --------------------------------------------------------------------------------
 
-    def open_hold(self, call: Call, evidence: Evidence | None = None) -> bool:
+    def open_hold(
+        self,
+        call: Call,
+        evidence: Evidence | None = None,
+        mode_changes: list[dict[str, str]] | None = None,
+    ) -> bool:
         """Write the event row of a hold call and send its one notice. True when this call sent it.
 
         The row is found by the frame time of the call, so a replay of the same call makes no
@@ -496,10 +502,23 @@ class WatchRow:
         once, so a restart that finds the row sends nothing more (and sends the notice that the
         first run never sent, if it died between the row and the notice). ``evidence`` (the
         reason lines and the picture of the hold) is kept with the signals, so a retry sends the
-        same notice.
+        same notice. ``mode_changes`` (the list of the watch now) goes on the row object first, as
+        ``progress.extra["engine"]["mode_changes"]`` and nothing else of the engine state: the
+        saved mode and number stay at the last checkpoint, so a watch that dies before the notice
+        resumes in the older mode and makes this call again. The write that keeps the signals
+        carries the list and the notice shows the mode changes up to this hold, with no write of
+        its own.
         """
         row = self._row
         assert row is not None
+        if mode_changes is not None:
+            progress = progress_of(row)
+            saved = progress["extra"].get("engine")
+            progress["extra"]["engine"] = {
+                **(saved if isinstance(saved, dict) else {}),
+                MODE_CHANGES_KEY: list(mode_changes),
+            }
+            row.progress = progress
         event, _ = LiftoffEvent.objects.get_or_create(
             detection=row, kind=LiftoffEvent.Kind.HOLD, first_seen_at=call.at
         )

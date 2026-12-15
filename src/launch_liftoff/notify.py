@@ -10,6 +10,7 @@ from typing import Any
 from django.db import transaction
 
 from launch_liftoff import conf
+from launch_liftoff.mode_changes import mode_change_lines
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSiteBreaker
 from launch_liftoff.timeutil import to_utc
 from launch_liftoff.types import Deps, Notification, NotificationKind, notification_kind_for
@@ -135,6 +136,7 @@ def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Not
         reasons=tuple(extra_of(row).get(REASONS_KEY) or ()),
         replay=is_replay(row),
         heard=tuple(extra_of(row).get(HEARD_KEY) or ()),
+        mode_changes=mode_change_lines(extra_of(row).get("engine")),
         **_speech_fields(extra_of(row).get(SPEECH_KEY)),
     )
 
@@ -261,6 +263,7 @@ def event_notification(event: LiftoffEvent) -> Notification:
         reasons=_hold_reasons(detection, event.pk),
         replay=is_replay(detection),
         heard=tuple((extra_of(detection).get(HOLD_HEARD_KEY) or {}).get(str(event.pk)) or ()),
+        mode_changes=mode_change_lines(extra_of(detection).get("engine")),
         **_speech_fields((extra_of(detection).get(HOLD_SPEECH_KEY) or {}).get(str(event.pk))),
     )
 

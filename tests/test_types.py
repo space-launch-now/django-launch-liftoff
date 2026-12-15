@@ -117,12 +117,14 @@ def test_frames_and_notification_are_plain_data():
     # The fields of Tasks#1957 come last and have defaults, so a host on the old shape works.
     assert note.reasons == () and note.replay is False
     assert (note.heard, note.speech_verdict, note.speech_note) == ((), "", "")
-    assert [f.name for f in dataclasses.fields(Notification)][-5:] == [
+    assert note.mode_changes == ()  # Tasks#1974: last, with a default
+    assert [f.name for f in dataclasses.fields(Notification)][-6:] == [
         "reasons",
         "replay",
         "heard",
         "speech_verdict",
         "speech_note",
+        "mode_changes",
     ]
 
 
