@@ -2,7 +2,6 @@
 
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -54,6 +53,7 @@ for line in sys.stdin:
     if mode == "die":
         sys.exit(1)
     if mode.startswith("sleep:"):
+        open(os.path.join(here, f"asleep-{pid}"), "w").close()  # the look is in flight
         time.sleep(float(mode[6:]))
     if mode == "limit_event":
         emit({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}})
@@ -99,20 +99,43 @@ def pool(tmp_path):
         return built
 
     build.mode = lambda mode: (tmp_path / "mode.txt").write_text(mode)
-    build.records = lambda: {
-        int(p.stem.split("-")[1]): json.loads(p.read_text()) for p in tmp_path.glob("child-*.json")
-    }
+    build.records = lambda: _records(tmp_path)
+    build.asleep = lambda: list(tmp_path.glob("asleep-*"))
     yield build
     for built in made:
         built.close()
 
 
+def _records(folder):
+    """The record of each child that has finished writing it (a half-written file is skipped)."""
+    found = {}
+    for path in folder.glob("child-*.json"):
+        try:
+            found[int(path.stem.split("-")[1])] = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+    return found
+
+
 def pid_alive(pid):
     if sys.platform == "win32":
-        out = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True
-        ).stdout
-        return str(pid) in out
+        # ``tasklist`` still lists a terminated process while any handle to it stays open, so ask
+        # for its exit code: a process that has ended has one, a live one reports STILL_ACTIVE.
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return (
+                bool(kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)))
+                and code.value == 259
+            )
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
     try:
         os.kill(pid, 0)
     except OSError:
@@ -120,7 +143,7 @@ def pid_alive(pid):
     return True
 
 
-def wait_until(check, seconds=10.0):
+def wait_until(check, seconds=60.0):  # an upper limit: it returns as soon as the check holds
     deadline = time.monotonic() + seconds
     while not check() and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -233,7 +256,7 @@ def test_a_timeout_kills_the_process_and_the_next_look_gets_a_new_one(pool):
     started = time.monotonic()
     with pytest.raises(VisionError, match="timed out after 1 s"):
         look(backend)
-    assert time.monotonic() - started < 10
+    assert time.monotonic() - started < 60  # the timeout is 1 s; this only catches a hang
     (old,) = pool.records()
     assert wait_until(lambda: not pid_alive(old))
     pool.mode("ok")
@@ -291,10 +314,10 @@ def test_close_ends_a_look_that_is_in_flight(pool):
 
     thread = threading.Thread(target=run)
     thread.start()
-    assert wait_until(lambda: len(backend._all) == 1 and bool(pool.records()))
-    time.sleep(0.5)
+    # Wait for the event, not a fixed time: the child has the message and sleeps inside the look.
+    assert wait_until(lambda: len(backend._all) == 1 and bool(pool.records()) and pool.asleep())
     backend.close()
-    thread.join(15)
+    thread.join(60)
     assert not thread.is_alive() and len(caught) == 1
     (pid,) = pool.records()
     assert wait_until(lambda: not pid_alive(pid))

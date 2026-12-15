@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from launch_liftoff.backends import claude_cli
 from launch_liftoff.backends.anthropic import (
     DEFAULT_STRONG_MODEL,
     FROZEN_LOOK_MAX_TOKENS,
@@ -280,8 +281,9 @@ elif mode == "list":
 elif mode == "grandchild":
     # A grandchild keeps the pipes open and outlives the parent unless the whole tree is killed.
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    with open(os.path.join(here, "grandchild.pid"), "w") as fh:
+    with open(os.path.join(here, "grandchild.tmp"), "w") as fh:
         fh.write(str(child.pid))
+    os.replace(os.path.join(here, "grandchild.tmp"), os.path.join(here, "grandchild.pid"))
     time.sleep(60)
 else:
     print(json.dumps({"type": "result", "is_error": False, "result": "{\\"climbing\\": true}"}))
@@ -304,10 +306,23 @@ def stand_in(tmp_path):
 
 def pid_alive(pid):
     if sys.platform == "win32":
-        out = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True
-        ).stdout
-        return str(pid) in out
+        # ``tasklist`` still lists a terminated process while any handle to it stays open, so ask
+        # for its exit code: a process that has ended has one, a live one reports STILL_ACTIVE.
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return (
+                bool(kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)))
+                and code.value == 259
+            )
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
     try:
         os.kill(pid, 0)
     except OSError:
@@ -457,13 +472,26 @@ def test_claude_cli_vision_missing_command_is_a_vision_error(tmp_path):
         ClaudeCliVision(command=[str(tmp_path / "no-such-tool")]).ask(b"", "p", "strong")
 
 
-def test_claude_cli_vision_timeout_kills_the_whole_process_tree(stand_in):
+def test_claude_cli_vision_timeout_kills_the_whole_process_tree(stand_in, monkeypatch):
+    # The timeout is short, and a loaded machine can start the stand-in only after it fires. The
+    # kill must meet the whole tree, so it waits for the event "the grandchild exists" first. The
+    # real ``_kill_tree`` then runs unchanged.
+    pid_file = stand_in.dir / "grandchild.pid"
+    real_kill_tree = claude_cli._kill_tree
+
+    def kill_when_the_tree_stands(proc):
+        deadline = time.monotonic() + 60
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        real_kill_tree(proc)
+
+    monkeypatch.setattr(claude_cli, "_kill_tree", kill_when_the_tree_stands)
     started = time.monotonic()
     with pytest.raises(VisionError, match="timed out"):
         stand_in("grandchild", timeout=2.0).ask(b"", "p", "fast")
-    assert time.monotonic() - started < 15  # no hang on the pipes the grandchild holds
-    pid = int((stand_in.dir / "grandchild.pid").read_text())
-    deadline = time.monotonic() + 5
+    assert time.monotonic() - started < 60  # no hang on the pipes the grandchild holds
+    pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 60  # Windows ends a killed process late under load
     while pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.1)
     assert not pid_alive(pid)
