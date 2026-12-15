@@ -24,6 +24,7 @@ file: those run through ``cmd.exe``, which would parse the prompt.
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import logging
 import os
@@ -37,6 +38,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 from launch_liftoff.backends.anthropic import DEFAULT_STRONG_MODEL
@@ -105,20 +107,149 @@ def _scrub(text: str) -> str:
     return _KEY_LIKE.sub("<removed>", text)
 
 
+@functools.lru_cache(maxsize=1)
+def _win32_api() -> SimpleNamespace:
+    """The kernel32 functions and the limit structure the job needs, built once. Windows only:
+    nothing here runs at import, so a Linux import cannot fail."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]  # fmt: skip
+
+    class Counters(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in ("r", "w", "o", "rb", "wb", "ob")]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [
+            ("Basic", Basic),
+            ("Io", Counters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]  # fmt: skip
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    ]  # fmt: skip
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return SimpleNamespace(k32=k32, Extended=Extended, byref=ctypes.byref, sizeof=ctypes.sizeof)
+
+
+class _Job:
+    """A Windows Job Object that holds a child and every process the child starts.
+
+    ``taskkill /T`` takes one snapshot of the tree, so a process started after the snapshot
+    survives. A job has no snapshot: ``TerminateJobObject`` ends every member at that moment, and
+    members start in the job of their parent. ``KILL_ON_JOB_CLOSE`` also ends the members when the
+    last handle closes, even if this process dies first. Windows only. The child joins the job just
+    after it starts; ``_kill_tree`` covers a process it starts in that first instant.
+    """
+
+    def __init__(self, handle: int, api: SimpleNamespace):
+        self._handle: int | None = handle
+        self._k32 = api.k32
+
+    @classmethod
+    def attach(cls, proc: subprocess.Popen) -> _Job | None:
+        """Put ``proc`` in a new job. ``None`` if Windows refuses (the caller falls back). The
+        handle is closed on every failure, an unexpected exception included."""
+        api = _win32_api()
+        k32 = api.k32
+        handle = k32.CreateJobObjectW(None, None)
+        if not handle:
+            return None
+        try:
+            info = api.Extended()
+            info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = k32.SetInformationJobObject(  # 9 = JobObjectExtendedLimitInformation
+                handle, 9, api.byref(info), api.sizeof(info)
+            ) and k32.AssignProcessToJobObject(handle, int(proc._handle))  # type: ignore[attr-defined]
+            if ok:
+                job = cls(handle, api)
+                handle = None  # the job owns it now
+                return job
+            return None
+        finally:
+            if handle is not None:
+                k32.CloseHandle(handle)
+
+    def kill(self) -> None:
+        """End every process in the job, then close it. Safe to call twice."""
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            self._k32.TerminateJobObject(handle, 1)
+            self._k32.CloseHandle(handle)
+
+
+_JOB_ATTR = "_liftoff_job"
+
+
+def _start(argv: list[str], **kwargs: Any) -> subprocess.Popen:
+    """``subprocess.Popen`` with its own process group (Linux: session) and, on Windows, a job.
+    A child whose job cannot be made, for any reason, has none and ``_kill_tree`` uses taskkill."""
+    proc = subprocess.Popen(argv, **kwargs, **_own_group())  # noqa: S603
+    if sys.platform == "win32":
+        setattr(proc, _JOB_ATTR, None)
+        try:
+            setattr(proc, _JOB_ATTR, _Job.attach(proc))
+        except Exception:  # noqa: BLE001 - any failure here must leave the child to taskkill
+            logger.debug("claude child has no job object", exc_info=True)
+    return proc
+
+
+def _end_job(proc: subprocess.Popen) -> None:
+    """End the job of ``proc`` (no-op off Windows) and close its handle. This ends every process
+    in the job too, and it runs on every normal exit on purpose: a process the child left behind
+    must not outlive the call."""
+    job = getattr(proc, _JOB_ATTR, None)
+    if job is not None:
+        job.kill()
+
+
 def _kill_tree(proc: subprocess.Popen) -> None:
-    """Kill the child and everything it started. Only a process this call started."""
-    try:
-        if sys.platform == "win32":
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                capture_output=True,
-                timeout=KILL_GRACE_S,
-                check=False,
-            )
-        else:
+    """Kill the child and everything it started. Only a process this call started.
+
+    Windows, two steps. First ``taskkill /T /F`` walks the tree while the child is alive: it
+    reaches a process started before the child joined the job, which the job does not hold. Then
+    the job ends: it reaches every member, also one started while taskkill walked. Without a job
+    only the first step runs. Linux ends the process group."""
+    if sys.platform == "win32":
+        if proc.poll() is None:  # a reaped PID may belong to another process now
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=KILL_GRACE_S,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            _end_job(proc)
+        except OSError:
+            pass
+    else:
+        try:
             os.killpg(proc.pid, signal.SIGKILL)
-    except (OSError, subprocess.SubprocessError):
-        pass
+        except OSError:
+            pass
     try:
         proc.kill()
     except OSError:
@@ -191,7 +322,7 @@ class ClaudeCliVision:
 
     def _run(self, argv: list[str], folder: str) -> str:
         try:
-            proc = subprocess.Popen(  # noqa: S603
+            proc = _start(
                 argv,
                 cwd=folder,
                 env=child_environment(),
@@ -201,7 +332,6 @@ class ClaudeCliVision:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                **_own_group(),
             )
         except OSError as exc:
             raise VisionError(f"claude command could not start: {type(exc).__name__}") from exc
@@ -214,6 +344,8 @@ class ClaudeCliVision:
             except (subprocess.TimeoutExpired, OSError, ValueError):
                 pass
             raise VisionError(f"claude command timed out after {self.timeout:g} s") from exc
+        finally:
+            _end_job(proc)
         if proc.returncode != 0:
             logger.debug("claude command output: %s", _scrub((err or out or "")[-300:]))
             raise VisionError(
@@ -272,7 +404,7 @@ class _PoolChild:
 
     def __init__(self, argv: list[str], cwd: str, env: dict[str, str]):
         self.looks = 0  # looks answered; the first use needs no ``/clear``
-        self._proc = subprocess.Popen(  # noqa: S603
+        self._proc = _start(
             argv,
             cwd=cwd,
             env=env,
@@ -282,7 +414,6 @@ class _PoolChild:
             text=True,
             encoding="utf-8",
             errors="replace",
-            **_own_group(),
         )
         self.lines: queue.Queue[str | None] = queue.Queue()
         self._lock = threading.Lock()
@@ -316,6 +447,7 @@ class _PoolChild:
             self._proc.wait(timeout=KILL_GRACE_S)
         except (subprocess.TimeoutExpired, OSError):
             pass
+        _end_job(self._proc)  # also when the process ended alone: no handle is left open
         for pipe in (self._proc.stdin, self._proc.stdout):
             try:
                 pipe.close()  # type: ignore[union-attr]
