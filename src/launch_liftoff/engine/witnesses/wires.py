@@ -37,6 +37,7 @@ module imports without them; building a detector or a witness without them raise
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import threading
 from collections import deque
@@ -85,6 +86,7 @@ __all__ = [
     "blind_kind",
     "light_factory",
     "motion_factory",
+    "wires_installed",
 ]
 
 LIGHT_NAME = "light"
@@ -144,6 +146,12 @@ _UNREAD = _Unread()
 
 class WiresUnavailableError(ImportError):
     """``numpy`` or ``opencv-python-headless`` is not installed (the ``wires`` extra)."""
+
+
+def wires_installed() -> bool:
+    """True when the optional extra ``wires`` is there (``numpy`` and ``cv2``). It imports
+    nothing: a host or the runner asks it before it builds a wire."""
+    return all(importlib.util.find_spec(name) is not None for name in ("numpy", "cv2"))
 
 
 def _load() -> tuple[Any, Any]:

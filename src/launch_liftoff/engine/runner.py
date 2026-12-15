@@ -28,8 +28,10 @@ A call has no level of its own (U29, D35): each call the runner takes goes into
 ``progress["extra"]["engine"]["calls"]`` with its kind, its frame time and the state of the light
 and motion wires at that time (the newest pulse at or before it: ``true``, ``false``, or ``null``
 when the wire never pulsed). The row of a liftoff keeps no confidence; a scrub keeps its level.
-The same pair goes to the columns ``wire_light`` and ``wire_motion`` of the call row (U32); the
-``progress`` list stays.
+The same pair goes to the columns ``wire_light`` and ``wire_motion`` of the call row (U32). The
+``progress`` list stays on purpose: the table holds only the three kinds of ``CallKind``, and the
+list also keeps a call of any other kind (the ``wires_blind_exit`` note of the tree), which has no
+row, and it is the only record of a call in a run with ``store_events=False``.
 ``EndWatch`` ends the row with an outcome the module already has (see ``outcome_for_end``).
 
 The truth tracker and the scorer (U33, U34). The loop reads the spec each second anyway, and the
@@ -51,7 +53,6 @@ engine="modes")``.
 
 from __future__ import annotations
 
-import importlib.util
 import logging
 import re
 import subprocess
@@ -98,7 +99,13 @@ from launch_liftoff.engine.witnesses.look import LOOK_ERROR, LOOK_KIND, LookWitn
 from launch_liftoff.engine.witnesses.record import RecordSampler
 from launch_liftoff.engine.witnesses.speech import SPEECH, speech_factory
 from launch_liftoff.engine.witnesses.tick import Ticker
-from launch_liftoff.engine.witnesses.wires import FPS, blind_kind, light_factory, motion_factory
+from launch_liftoff.engine.witnesses.wires import (
+    FPS,
+    blind_kind,
+    light_factory,
+    motion_factory,
+    wires_installed,
+)
 from launch_liftoff.errors import BudgetExceeded, NotLive, StreamError, StreamRefused
 from launch_liftoff.mode_changes import (
     ENGINE_WITNESS,
@@ -370,11 +377,6 @@ def _speech_witness(ctx: WitnessContext) -> WitnessFactory | None:
     )
 
 
-def _wires_installed() -> bool:
-    """True when the optional extra ``wires`` is there (``numpy`` and ``cv2``)."""
-    return all(importlib.util.find_spec(name) is not None for name in ("numpy", "cv2"))
-
-
 def _log_first_frame(label: str, feed: FrameFeedLike) -> None:
     """Log once, at info level, the time of the first frame of ``feed``: the next live watch then
     shows the offset between the look feed and the wire feed."""
@@ -463,7 +465,7 @@ def default_witnesses(ctx: WitnessContext) -> Witnesses:
             clock=ctx.clock,
             on_reply=_charge(ctx.meter),
         )
-        if _wires_installed():
+        if wires_installed():
             wire_feed = _open_wire_feed(open_feed)
             if wire_feed is not None:
                 factories[LIGHT] = light_factory(wire_feed, now=ctx.clock)
@@ -1321,6 +1323,8 @@ class _Watch:
         if self._in_flight_seen_at is not None:
             state["in_flight_seen_at"] = iso(self._in_flight_seen_at)
         if self._calls:
+            # Stays beside the ``LiftoffCall`` table: a note of another kind than a ``CallKind``
+            # (``wires_blind_exit``) has no row there (see the module docstring).
             state["calls"] = list(self._calls)
         if self._mode_changes:
             state[MODE_CHANGES_KEY] = list(self._mode_changes)

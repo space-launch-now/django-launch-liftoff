@@ -859,7 +859,7 @@ def test_default_witnesses_adds_the_light_and_motion_wires_over_the_feed():
 def test_default_witnesses_skips_the_wires_with_one_warning_when_the_extra_is_missing(
     caplog, monkeypatch
 ):
-    monkeypatch.setattr(runner, "_wires_installed", lambda: False)
+    monkeypatch.setattr(runner, "wires_installed", lambda: False)
 
     with caplog.at_level(logging.WARNING):
         built = default_witnesses(_file_feed_context())
