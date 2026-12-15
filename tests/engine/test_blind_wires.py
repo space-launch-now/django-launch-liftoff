@@ -13,6 +13,7 @@ from launch_liftoff.engine.feeds import STALLED, FeedHealth, FrameFeed
 from launch_liftoff.engine.runner import WitnessContext, Witnesses
 from launch_liftoff.engine.witness import Witness
 from launch_liftoff.engine.witnesses.wires import LightWitness, MotionWitness
+from launch_liftoff.models import LiftoffCall
 from launch_liftoff.types import Frame
 from tests.engine.test_runner import Harness, sec
 
@@ -135,6 +136,8 @@ def test_a_wire_feed_that_never_comes_back_is_left_after_the_extra_time_with_a_n
 
     assert harness.mode() == "PRE_LAUNCH"
     assert [c["kind"] for c in harness.calls_seen()] == ["wires_blind_exit"]
+    # the note has no ``LiftoffCall`` row: the progress list is its only record
+    assert not LiftoffCall.objects.exists()
 
 
 def calls_seen(self):
