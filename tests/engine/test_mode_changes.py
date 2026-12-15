@@ -349,9 +349,12 @@ def test_the_hold_notice_gets_the_list_from_open_hold_and_no_checkpoint_comes_be
     harness = HoldHarness(stop_after=40)
     real_hold, real_cp = WatchRow.open_hold, WatchRow.checkpoint
 
-    def hold(self, call, evidence=None, engine=None):
-        order.append(("hold", engine, harness.now))
-        return real_hold(self, call, evidence, engine)
+    def hold(self, call, evidence=None, mode_changes=None):
+        order.append(("hold", mode_changes, harness.now))
+        try:
+            return real_hold(self, call, evidence, mode_changes)
+        finally:
+            order.append(("notice", None, harness.now))  # the notice is sent (or has failed) by now
 
     def cp(self, *a, **kw):
         order.append(("cp", None, harness.now))
@@ -363,11 +366,42 @@ def test_the_hold_notice_gets_the_list_from_open_hold_and_no_checkpoint_comes_be
     harness.run()
 
     at = next(i for i, entry in enumerate(order) if entry[0] == "hold")
-    assert order[at][1]["mode_changes"][-1]["to"] == "HOLD"  # the state goes with the call
-    # No checkpoint in the same second before the hold call: it writes no row of its own.
+    assert order[at][1][-1]["to"] == "HOLD"  # the list goes with the call
+    # No checkpoint between the start of the hold call and its notice: it writes no row of its
+    # own (the one after a mode change comes after the whole batch).
+    assert order[at + 1][0] == "notice"
+    # No checkpoint in the same step before the hold call either (the clock is the step).
     assert [e for e in order[:at] if e[0] == "cp" and e[2] == order[at][2]] == []
     notice = next(n for n in harness.sent if n.kind == "hold")
     assert notice.mode_changes[-1].endswith("COUNTDOWN -> HOLD (launch record status changed)")
+
+
+def test_a_watch_that_dies_before_the_hold_notice_makes_the_call_again_on_resume(live, monkeypatch):
+    from launch_liftoff import notify
+
+    class Crash(BaseException):
+        pass
+
+    def die(*args, **kwargs):
+        raise Crash
+
+    first = HoldHarness(stop_after=40)
+    with monkeypatch.context() as patch:
+        patch.setattr(notify, "_claim_and_send", die)  # the signals are stored, nothing is sent
+        with pytest.raises(Crash):
+            first.run()
+    assert first.sent == []
+    saved = first.row().progress["extra"]
+    assert saved["engine"]["mode"] != "HOLD"  # the saved mode is still the older one
+    assert saved["hold_signals"]  # the hold signals were stored
+    LiftoffDetection.objects.update(lease_until=None)  # the first process died
+
+    second = HoldHarness(start_s=HOLD_AT + 1, stop_after=10)
+    second.run()
+
+    holds = [n for n in second.sent if n.kind == "hold"]
+    assert len(holds) == 1
+    assert " COUNTDOWN -> HOLD (launch record" in holds[0].mode_changes[-1]
 
 
 # --- Resume and bound at the runner -------------------------------------------------------------

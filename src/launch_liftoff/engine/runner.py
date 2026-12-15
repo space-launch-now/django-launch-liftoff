@@ -1074,7 +1074,7 @@ class _Watch:
                         # memory holds every pulse the tree has read, so the evidence has the
                         # signals the call names.
                         self._row.open_hold(
-                            action, self._evidence(action), self._engine_state(self._clock())
+                            action, self._evidence(action), list(self._mode_changes)
                         )
                 elif isinstance(action, EndWatch):
                     end = end or action
