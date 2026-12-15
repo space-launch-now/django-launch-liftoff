@@ -1,5 +1,5 @@
-"""The rule that turns detection passes into a verdict on the language of the commentary
-(Tasks#1973). Pure code: no model, no audio, no clock."""
+"""The rule that turns detection passes into a verdict on the language of the commentary.
+Pure code: no model, no audio, no clock."""
 
 from launch_liftoff.language import (
     LANGUAGE_MIN_PROBABILITY,
@@ -112,3 +112,11 @@ def test_no_other_verdict_gets_the_line():
 def test_no_other_language_verdict_gets_the_line():
     for language in (None, SpokenLanguage(), SpokenLanguage(LANGUAGE_ENGLISH, "en")):
         assert language_note("silent", language) == ""
+
+
+def test_the_silent_verdict_is_the_one_of_the_commentary_judge():
+    # language.py keeps its own copy: the transcribers may not import the engine.
+    from launch_liftoff.engine.commentary import SILENT
+    from launch_liftoff.language import _SILENT
+
+    assert _SILENT == SILENT

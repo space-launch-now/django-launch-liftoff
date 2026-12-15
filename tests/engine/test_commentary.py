@@ -505,4 +505,4 @@ def test_any_other_case_keeps_the_notice_note(liftoff_settings, words, language,
 
     (notice,) = launch.sent
     assert notice.speech_verdict == verdict
-    assert "not English" not in notice.speech_note
+    assert notice.speech_note.startswith("heard") and "not English" not in notice.speech_note
