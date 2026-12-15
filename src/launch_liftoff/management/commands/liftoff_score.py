@@ -39,18 +39,25 @@ class Command(BaseCommand):
         detections = self._detections(options)
         rule = options["rule"] or SCORE_RULE
         deciders = tuple(options["decider"] or (DECIDER_NAME,))
-        for detection in detections:
+        count = 0
+        for detection in detections.iterator():
             saved = score_detection(detection, rule, deciders=deciders)
+            count += 1
             self.stdout.write(
                 f"detection {detection.pk} ({detection.launch_key}): {len(saved)} scores"
             )
-        self.stdout.write(f"{len(detections)} detections scored for rule {rule}")
+        self.stdout.write(f"{count} detections scored for rule {rule}")
 
     @staticmethod
-    def _detections(options) -> list[LiftoffDetection]:
+    def _detections(options):
         ids, key, everything = options["detection_ids"], options["launch_key"], options["all"]
         if not (ids or key or everything):
             raise CommandError("Name detection ids, --launch-key or --all.")
+        missing = sorted(
+            set(ids) - set(LiftoffDetection.objects.filter(pk__in=ids).values_list("pk", flat=True))
+        )
+        if missing:
+            raise CommandError(f"No detection with id {', '.join(map(str, missing))}.")
         query = Q()
         if ids:
             query |= Q(pk__in=ids)
@@ -59,8 +66,4 @@ class Command(BaseCommand):
         found = (
             LiftoffDetection.objects.all() if everything else LiftoffDetection.objects.filter(query)
         )
-        found = list(found.order_by("pk"))
-        missing = sorted(set(ids) - {d.pk for d in found})
-        if missing:
-            raise CommandError(f"No detection with id {', '.join(map(str, missing))}.")
-        return found
+        return found.order_by("pk")

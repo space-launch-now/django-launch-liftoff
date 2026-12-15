@@ -190,11 +190,18 @@ class TruthTracker:
         except Exception as exc:
             self._note_fault(exc, now)
             return []
-        self._fault_logged_at = None  # a read that works ends the run; the next fault logs again
+        # A read that works ends the run: the next fault logs at once and counts from one.
+        self._fault_logged_at = None
+        self._faults = 0
         return rows
 
     def _note_fault(self, exc: Exception, now: datetime) -> None:
-        """Log the first fault of a run, then one line a minute with the count since the last."""
+        """Log the first fault of a run, then one line a minute with the count since the last.
+
+        Faults held back after the last logged line (up to 59 s of them) get no closing line when
+        the tail ends. The count mixes fault types when the type changes inside a run; the line
+        names the type of the fault that is logged.
+        """
         self._faults += 1
         last = self._fault_logged_at
         if last is not None and now - last < _FAULT_LOG_EVERY:

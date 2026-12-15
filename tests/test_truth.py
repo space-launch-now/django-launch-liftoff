@@ -318,3 +318,17 @@ def test_the_status_ids_live_beside_the_status_names():
         "Payload Deployed": 9,
     }
     assert set(statuses.LAUNCH_STATUSES) <= set(statuses.STATUS_IDS)
+
+
+def test_the_first_fault_after_a_good_read_is_plain_not_a_continued_count(caplog):
+    tracker = TruthTracker()
+    failing = reader(RuntimeError("x"))
+    with caplog.at_level("WARNING", logger="launch_liftoff.truth"):
+        for second in (0, 1, 2):
+            tracker.poll(failing, at(second))
+        tracker.poll(lambda: None, at(3))
+        tracker.poll(failing, at(4))
+    assert [n.detail for n in tracker.take_notes()] == ["RuntimeError", "RuntimeError"]
+    assert [r.getMessage() for r in caplog.records] == [
+        "truth tracker read failed: RuntimeError"
+    ] * 2
