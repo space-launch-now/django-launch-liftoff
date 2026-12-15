@@ -10,6 +10,7 @@ __all__ = [
     "LAUNCH_STATUSES",
     "PARTIAL_FAILURE",
     "PAYLOAD_DEPLOYED",
+    "STATUS_IDS",
     "SUCCESS",
     "TBC",
     "TBD",
@@ -30,6 +31,20 @@ PARTIAL_FAILURE = "Partial Failure"
 # statuses the trees test (``LAUNCH_STATUSES``, ``launch_status_name``); only ``is_in_flight``
 # knows it, so the limit after In Flight keeps running through it (Tasks#1952).
 PAYLOAD_DEPLOYED = "Payload Deployed"
+
+# The Launch Library status ids, by name. Checked against Terminus: ids 1 to 9 match (Tasks#1916).
+# "Payload Deployed" is not an engine status; it is listed by its Launch Library name.
+STATUS_IDS: dict[str, int] = {
+    GO_FOR_LAUNCH: 1,
+    TBD: 2,
+    SUCCESS: 3,
+    FAILURE: 4,
+    HOLD: 5,
+    IN_FLIGHT: 6,
+    PARTIAL_FAILURE: 7,
+    TBC: 8,
+    PAYLOAD_DEPLOYED: 9,
+}
 
 LAUNCH_STATUSES: tuple[str, ...] = (
     GO_FOR_LAUNCH,

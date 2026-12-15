@@ -271,3 +271,50 @@ def test_the_module_imports_nothing_from_a_host():
     assert roots <= allowed, roots - allowed
     assert not any(n.startswith(".") for n in names)
     assert not any("ll_api" in n or "terminus" in n.lower() for n in names)
+
+
+# --- a reader that keeps failing -------------------------------------------------------------
+
+
+def test_a_reader_that_fails_through_the_tail_logs_one_line_a_minute_with_a_count(caplog):
+    tracker = TruthTracker()
+    failing = reader(RuntimeError("x"))
+    with caplog.at_level("WARNING", logger="launch_liftoff.truth"):
+        for second in range(600):  # one poll a second, for the whole 600 s tail
+            tracker.poll(failing, at(second))
+    lines = [r.getMessage() for r in caplog.records]
+    assert len(lines) == 10
+    assert lines[0] == "truth tracker read failed: RuntimeError"
+    assert lines[1] == "truth tracker read failed: RuntimeError x60"
+    notes = tracker.take_notes()
+    assert [n.detail for n in notes] == ["RuntimeError"] + ["RuntimeError x60"] * 9
+
+
+def test_a_read_that_works_ends_the_run_of_faults(caplog):
+    tracker = TruthTracker()
+    with caplog.at_level("WARNING", logger="launch_liftoff.truth"):
+        tracker.poll(reader(RuntimeError("x")), at(0))
+        tracker.poll(lambda: None, at(1))
+        tracker.poll(reader(RuntimeError("x")), at(2))
+    assert len(caplog.records) == 2  # the second fault is a first fault again
+
+
+# --- the status ids ---------------------------------------------------------------------------
+
+
+def test_the_status_ids_live_beside_the_status_names():
+    from launch_liftoff.engine import statuses
+
+    assert truth.STATUS_IDS is statuses.STATUS_IDS  # one map; the host's import still works
+    assert statuses.STATUS_IDS == {
+        "Go for Launch": 1,
+        "TBD": 2,
+        "Success": 3,
+        "Failure": 4,
+        "Hold": 5,
+        "In Flight": 6,
+        "Partial Failure": 7,
+        "TBC": 8,
+        "Payload Deployed": 9,
+    }
+    assert set(statuses.LAUNCH_STATUSES) <= set(statuses.STATUS_IDS)
