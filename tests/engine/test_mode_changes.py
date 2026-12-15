@@ -513,3 +513,36 @@ def test_a_watch_with_many_mode_changes_keeps_the_newest_twenty_on_the_row(live,
     assert len(in_file) > mode_changes.MODE_CHANGES_KEEP  # the log keeps all of them
     assert len(saved) == mode_changes.MODE_CHANGES_KEEP  # the row keeps the newest 20
     assert [c["at"] for c in saved] == [e.pulse.value["at"] for e in in_file][-20:]
+
+
+def test_a_hold_before_the_first_checkpoint_keeps_the_list_on_resume(live, monkeypatch):
+    from launch_liftoff import notify
+
+    class Crash(BaseException):
+        pass
+
+    def die(*args, **kwargs):
+        raise Crash
+
+    first = HoldHarness(start_s=HOLD_AT, stop_after=10)  # the record says Hold from the start
+    with monkeypatch.context() as patch:
+        patch.setattr(notify, "_claim_and_send", die)
+        with pytest.raises(Crash):
+            first.run()
+    engine = first.row().progress["extra"]["engine"]
+    assert "name" not in engine  # no checkpoint came before the hold: only the list is saved
+    before = engine["mode_changes"]
+    assert before
+    LiftoffDetection.objects.update(lease_until=None)  # the first process died
+
+    second = HoldHarness(start_s=HOLD_AT + 1, stop_after=10)
+    second.run()
+
+    holds = [n for n in second.sent if n.kind == "hold"]
+    assert len(holds) == 1
+    kept = second.row().progress["extra"]["engine"]["mode_changes"]
+    # The saved list is kept with its first times; the resume adds only the real move out of the
+    # hold (the record's hold ends), and derives the move into HOLD again as no second entry.
+    assert kept[: len(before)] == before
+    assert [(c["from"], c["to"]) for c in kept[len(before) :]] == [("HOLD", "COUNTDOWN")]
+    assert [(c["from"], c["to"]) for c in kept].count(("PRE_LAUNCH", "HOLD")) == 1

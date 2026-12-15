@@ -675,7 +675,9 @@ class _Watch:
         )
         self._sequencer = _sequencer_after(last_seq)
         self._intake = Intake(self._sequencer)
-        self._mode_changes = saved_changes(saved.get(MODE_CHANGES_KEY))
+        # A hold before the first checkpoint leaves only the list in the engine dict (no name), so
+        # the list is read from the row's engine dict, not from the checked ``saved`` above.
+        self._mode_changes = saved_changes(row.saved_engine.get(MODE_CHANGES_KEY))
         self._mode_note_failed = False  # the one warning of a failed mode note was logged
         self._truth = TruthTracker(detection=row.detection) if store_events else None
         self._writer = EventWriter(path).start() if path is not None else None
