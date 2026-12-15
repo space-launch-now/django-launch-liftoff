@@ -28,7 +28,7 @@ from launch_liftoff.notify import (
     notify_refusal,
     trip_breaker,
 )
-from launch_liftoff.store import LEASE_MIN_S, open_streams, release_stream
+from launch_liftoff.store import LEASE_MIN_S, open_streams, progress_of, release_stream
 from launch_liftoff.timeutil import iso, parse_iso
 from launch_liftoff.types import (
     RETRYABLE_OUTCOMES,
@@ -180,8 +180,9 @@ def end_abandoned_rows(now: datetime, *, keep: Collection[str] = ()) -> int:
             )
             if row is None:
                 continue
-            extra = (row.progress or {}).setdefault("extra", {})
-            extra.setdefault("svc", {})["detail"] = "no watch resumed this row"
+            progress = progress_of(row)
+            progress["extra"].setdefault("svc", {})["detail"] = "no watch resumed this row"
+            row.progress = progress
             row.state = LiftoffDetection.State.DONE
             row.outcome = "host_closed"
             row.ended_at = now

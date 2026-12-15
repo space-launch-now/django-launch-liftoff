@@ -92,7 +92,11 @@ def _claim_and_send(
 
 
 def extra_of(row: LiftoffDetection) -> dict[str, Any]:
-    return (row.progress or {}).get("extra") or {}
+    """``progress["extra"]`` of a row; ``{}`` when ``progress`` or ``extra`` is not a JSON object
+    (a damaged row). Same shape rule as ``store.progress_of`` (``store`` imports this module)."""
+    progress = row.progress
+    extra = progress.get("extra") if isinstance(progress, dict) else None
+    return extra if isinstance(extra, dict) else {}
 
 
 def svc_of(row: LiftoffDetection) -> dict[str, Any]:
@@ -199,6 +203,11 @@ def _keep_lost_stream_count(row: LiftoffDetection) -> None:
     row.save(update_fields=["progress"])
 
 
+def _signals_of(row: LiftoffDetection) -> tuple[str, ...]:
+    signals = row.progress.get("signals") if isinstance(row.progress, dict) else None
+    return tuple(signals) if isinstance(signals, list | tuple) else ()
+
+
 def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Notification:
     svc = svc_of(row)
     detail = ""
@@ -216,7 +225,7 @@ def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Not
         event_seen_at=row.event_seen_at,
         stream_kind=row.stream_kind,
         lag_note=lag_note(seen, row.lag_s) if kind in ("liftoff", "scrub") else "",
-        signals=tuple((row.progress or {}).get("signals") or ()),
+        signals=_signals_of(row),
         sheet=bytes(row.evidence_sheet) if row.evidence_sheet else None,
         detail=detail,
         reasons=tuple(extra_of(row).get(REASONS_KEY) or ()),
