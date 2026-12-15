@@ -29,7 +29,13 @@ from launch_liftoff.engine.speech_read import HeardWord, SpeechReader, token
 from launch_liftoff.engine.witness import Emit, Witness
 from launch_liftoff.errors import StreamEnded
 from launch_liftoff.phrases import speech_triggers
-from launch_liftoff.types import AudioClip, Segment, Transcriber, VisionBackend
+from launch_liftoff.types import (
+    AudioClip,
+    Segment,
+    SpokenLanguage,
+    Transcriber,
+    VisionBackend,
+)
 
 __all__ = [
     "AUDIO_ERROR_KIND",
@@ -230,9 +236,12 @@ class SpeechWitness(Witness):
         listen_every_s: float | None = None,
         on_heard: Callable[[list[HeardWord]], None] | None = None,
         on_audio_end: Callable[[str], None] | None = None,
+        on_language: Callable[[SpokenLanguage], None] | None = None,
     ) -> None:
         params = params or EngineParams()
         self._on_heard = on_heard
+        self._on_language = on_language
+        self._language = SpokenLanguage()  # the newest verdict of the transcriber on this stream
         self._on_audio_end = on_audio_end
         self._audio = audio
         self._transcriber = transcriber
@@ -310,6 +319,7 @@ class SpeechWitness(Witness):
         if clip:  # a listen that failed, or heard nothing, leaves the state of the last good one
             self._note_good_listen(listened_at, clip)
             self._tell_heard()
+            self._tell_language()
         now = self._now()
         self._emit_countdowns(emit, now)
         kinds = speech_triggers(" ".join(w.text for w in new)) - _TRIGGERS_IGNORED
@@ -324,6 +334,28 @@ class SpeechWitness(Witness):
             self._on_heard(words)
         except Exception as exc:  # the commentary of a notice must never stop the listening
             logger.warning("speech on_heard failed: %s", type(exc).__name__)
+
+    @property
+    def language(self) -> SpokenLanguage:
+        """The newest language verdict for this stream (``unknown`` when the transcriber gives
+        none)."""
+        return self._language
+
+    def _tell_language(self) -> None:
+        """Ask the transcriber for the language verdict of this stream and pass a change on
+        (Tasks#1973). A transcriber without ``spoken_language`` gives ``unknown``, silently."""
+        ask = getattr(self._transcriber, "spoken_language", None)
+        if ask is None:
+            return
+        try:
+            verdict = ask(self._stream)
+            if not isinstance(verdict, SpokenLanguage) or verdict == self._language:
+                return
+            self._language = verdict
+            if self._on_language is not None:
+                self._on_language(verdict)
+        except Exception as exc:  # a note for a notice must never stop the listening
+            logger.warning("speech language verdict failed: %s", type(exc).__name__)
 
     def _clip_length(self, now: datetime) -> float:
         """Seconds to ask for: the time since the last good listen plus the overlap, in limits."""
