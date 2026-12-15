@@ -100,3 +100,31 @@ def speech_triggers(text: str) -> set[str]:
     if _SCRUB_RE.search(_HOLD_RE.sub(" ", lowered)):
         found.add("scrub")
     return found
+
+
+# Common English words, for ``has_english``. No word of one or two letters, and no word that
+# Spanish, French, Italian or Portuguese share ("a", "no", "on", "in", "as", "me"), and none of
+# the filler of a speech model on silence ("thank you").
+_ENGLISH_WORDS = frozenset(
+    "the and but not its this that these those they she our their for with from was were "
+    "been are have has had will would could does going gone good now one two three four five six "
+    "seven eight nine ten eleven twelve zero minus plus ignition launch rocket countdown engine "
+    "engines booster stage here there then very just about into after before again what when "
+    "where who which how all over under down".split()
+)
+
+
+def has_english(text: str) -> bool:
+    """True when ``text`` shows English commentary: a digit (a count), a common English word, or a
+    word of the speech phrase lists.
+
+    Other-script text and Latin-letter words of another language are not English. The check is
+    cheap (no model, no language detector). It tells a watch whose commentary was not understood
+    from one whose commentary did not agree; it is no proof of the language of a line.
+    """
+    lowered = text.lower()
+    if any(ch.isdigit() for ch in lowered):
+        return True
+    if any(re.sub(r"[^a-z]", "", word) in _ENGLISH_WORDS for word in lowered.split()):
+        return True
+    return bool(speech_triggers(lowered))

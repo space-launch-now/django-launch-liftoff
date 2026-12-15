@@ -13,7 +13,7 @@ from django.db import transaction
 from launch_liftoff import conf
 from launch_liftoff.mode_changes import mode_change_lines
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSiteBreaker
-from launch_liftoff.phrases import speech_triggers
+from launch_liftoff.phrases import has_english
 from launch_liftoff.timeutil import parse_iso, to_utc
 from launch_liftoff.types import Deps, Notification, NotificationKind, notification_kind_for
 
@@ -21,7 +21,6 @@ __all__ = [
     "HOLD_SHEETS_KEEP",
     "NO_ENGLISH_NOTE",
     "NO_RESULT_REASONS",
-    "has_english",
     "detection_notification",
     "event_notification",
     "finish_and_notify",
@@ -37,29 +36,6 @@ STREAM_ENDED = "stream_ended"  # the outcome of a lost stream; attempts.py impor
 
 # The head of ``speech_note`` when the audio gave no English commentary (Tasks#1973).
 NO_ENGLISH_NOTE = "no English commentary heard"
-
-# Common English words. A line of commentary with one of them, or with a call word of the phrase
-# lists, counts as English (``has_english``). The transcriber runs with ``language="en"``, so
-# speech in another language comes out as other-script text, as nothing, or as Latin-letter noise
-# that holds none of these.
-_ENGLISH_WORDS = frozenset(
-    "the a an and or but of to in on at is are was were be been it its this that these those we "
-    "you they he she i our their for with from as by not no yes now all one two three four five "
-    "six seven eight nine ten zero have has had will would can could do does go going gone good "
-    "up down out over under here there then so very just about into after before again what "
-    "when where who which how".split()
-)
-
-
-def has_english(text: str) -> bool:
-    """True when ``text`` holds an English word: a common one, or a word of the speech phrase lists.
-
-    A stretch of other-script text, or of Latin letters with no English word in it, is not
-    English. The check is cheap (no model, no language detector) and tells "the commentary was
-    not English" from "the commentary did not agree".
-    """
-    words = (re.sub(r"[^a-z0-9]", "", word.lower()) for word in text.split())
-    return any(word in _ENGLISH_WORDS for word in words) or bool(speech_triggers(text))
 
 
 NO_RESULT_REASONS = {
@@ -306,6 +282,14 @@ def _hold_signals(detection: LiftoffDetection, event_pk: int) -> tuple[str, ...]
     return tuple(kept.get(str(event_pk)) or ())
 
 
+_CLOCK_HEAD = re.compile(r"^\d\d:\d\d:\d\d\s+")
+
+
+def _said(line: str) -> str:
+    """The words of a ``heard`` line, without its ``HH:MM:SS`` head (its digits are no count)."""
+    return _CLOCK_HEAD.sub("", line)
+
+
 def _speech_fields(kept: Any, heard: Sequence[str] = ()) -> dict[str, str]:
     """``speech_verdict`` and ``speech_note`` from the stored ``[verdict, note]`` pair.
 
@@ -315,7 +299,7 @@ def _speech_fields(kept: Any, heard: Sequence[str] = ()) -> dict[str, str]:
     ``disagrees`` mean English trigger words were heard; ``not_run`` and ``""`` mean no listen.
     """
     verdict, note = (list(kept) + ["", ""])[:2] if isinstance(kept, list | tuple) else ("", "")
-    if verdict == "silent" and not any(has_english(line) for line in heard):
+    if verdict == "silent" and not any(has_english(_said(line)) for line in heard):
         note = f"{NO_ENGLISH_NOTE} ({note})" if note else NO_ENGLISH_NOTE
     return {"speech_verdict": verdict, "speech_note": note}
 

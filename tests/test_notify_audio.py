@@ -9,7 +9,8 @@ from datetime import UTC, datetime
 import pytest
 
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent
-from launch_liftoff.notify import detection_notification, event_notification, has_english
+from launch_liftoff.notify import detection_notification, event_notification
+from launch_liftoff.phrases import has_english
 
 T0 = datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
 LINE = "no English commentary heard"
@@ -37,9 +38,13 @@ def _silent(heard):
 def test_has_english_tells_made_up_english_from_other_text():
     assert has_english("the rocket is on the pad and we are waiting")
     assert has_english("Liftoff.")
+    for count in ("10 9 8 7", "3 2 1", "T minus 10", "ignition", "ten, nine, eight"):
+        assert has_english(count), count
     assert not has_english("zorp blim quax vrel")
     assert not has_english("абв где жзи клм")
     assert not has_english("")
+    for other in ("vamos a la luna", "no hay problema", "Thank you.", "a no on in as"):
+        assert not has_english(other), other
 
 
 def test_speech_that_is_not_english_gives_the_line():
