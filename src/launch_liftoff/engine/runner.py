@@ -675,6 +675,7 @@ class _Watch:
         self._sequencer = _sequencer_after(last_seq)
         self._intake = Intake(self._sequencer)
         self._mode_changes = saved_changes(saved.get(MODE_CHANGES_KEY))
+        self._mode_note_failed = False  # the one warning of a failed mode note was logged
         self._truth = TruthTracker(detection=row.detection) if store_events else None
         self._writer = EventWriter(path).start() if path is not None else None
         self._stored = row.event_writer().start() if store_events else None
@@ -1072,8 +1073,9 @@ class _Watch:
                         # In the loop, as before Tasks#1957: the notice goes out at once. The
                         # memory holds every pulse the tree has read, so the evidence has the
                         # signals the call names.
-                        self._checkpoint(self._clock())  # the notice reads the mode changes
-                        self._row.open_hold(action, self._evidence(action))
+                        self._row.open_hold(
+                            action, self._evidence(action), self._engine_state(self._clock())
+                        )
                 elif isinstance(action, EndWatch):
                     end = end or action
                     changed = True
@@ -1117,8 +1119,21 @@ class _Watch:
         list that the row saves, and as an event in the event file and the table. A hold call
         comes before its move in the list, so this runs first and the hold notice shows the
         move. The event takes the next number and goes to the writers only: it never reaches the
-        decider, so it cannot change a call. A replay stores no event but keeps the list."""
-        pulse = cause.pulse
+        decider, so it cannot change a call. A replay stores no event but keeps the list.
+
+        This is evidence, never a decision: any error here is logged once for the watch and
+        dropped, and the actions go on as if this had done nothing."""
+        try:
+            self._keep_mode_changes(old, actions, cause.pulse)
+        except Exception as exc:
+            if not self._mode_note_failed:
+                self._mode_note_failed = True
+                # The message can hold text of a pulse: log the type only.
+                logger.warning(
+                    "a mode change could not be kept (%s); the watch goes on", type(exc).__name__
+                )
+
+    def _keep_mode_changes(self, old: str, actions: list[Action], pulse: Pulse) -> None:
         for action in actions:
             if not isinstance(action, EnterMode | EndWatch):
                 continue

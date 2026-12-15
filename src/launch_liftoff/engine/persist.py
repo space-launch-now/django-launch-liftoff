@@ -488,7 +488,12 @@ class WatchRow:
 
     # -- holds --------------------------------------------------------------------------------
 
-    def open_hold(self, call: Call, evidence: Evidence | None = None) -> bool:
+    def open_hold(
+        self,
+        call: Call,
+        evidence: Evidence | None = None,
+        engine: dict[str, Any] | None = None,
+    ) -> bool:
         """Write the event row of a hold call and send its one notice. True when this call sent it.
 
         The row is found by the frame time of the call, so a replay of the same call makes no
@@ -496,10 +501,16 @@ class WatchRow:
         once, so a restart that finds the row sends nothing more (and sends the notice that the
         first run never sent, if it died between the row and the notice). ``evidence`` (the
         reason lines and the picture of the hold) is kept with the signals, so a retry sends the
-        same notice.
+        same notice. ``engine`` (the engine state now) goes on the row object first, so the write
+        that keeps the signals carries it and the notice shows the mode changes up to this hold,
+        with no write of its own.
         """
         row = self._row
         assert row is not None
+        if engine is not None:
+            progress = progress_of(row)
+            progress["extra"]["engine"] = engine
+            row.progress = progress
         event, _ = LiftoffEvent.objects.get_or_create(
             detection=row, kind=LiftoffEvent.Kind.HOLD, first_seen_at=call.at
         )

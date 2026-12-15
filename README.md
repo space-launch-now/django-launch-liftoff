@@ -380,7 +380,7 @@ works unchanged:
   words: `NET moved`, `launch record status changed`, or the witness and kind that moved the
   watch). The first mode of a watch is not a change. The same list is in
   `progress.extra["engine"]["mode_changes"]` (a list of dicts with `at`, `from`, `to`, `cause`,
-  `by`), so a replay carries it too. A hold notice shows the list as it stood at the hold.
+  `by`), so a replay carries it too. A hold notice shows the list as it stands when the notice is built (a retry can show later moves).
 - `heard`: the last lines of commentary the speech witness heard, oldest first, each with its time
   (`07:26:03 "...the words..."`): at most 6 lines of 160 characters, none older than 90 s before the
   call.

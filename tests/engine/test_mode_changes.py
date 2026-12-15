@@ -10,6 +10,9 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 
+import logging
+import threading
+
 import pytest
 
 from launch_liftoff import mode_changes
@@ -21,7 +24,7 @@ from launch_liftoff.engine.runner import Witnesses, engine_parts
 from launch_liftoff.engine.witness import Witness
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffWitnessEvent
 from launch_liftoff.notify import detection_notification, event_notification
-from tests.engine.test_runner import Harness, sec
+from tests.engine.test_runner import Harness, looks, sec
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -161,15 +164,18 @@ def test_the_event_file_holds_the_same_events_and_replay_skips_them(live, tmp_pa
         (a, b) for a, b, _ in EXPECTED
     ]
     assert stored_events(harness.row().pk) == events  # table and file: the same, field for field
+
     # The decider never reads them: the calls of a replay are the same with or without them.
-    with_them = [c.kind for _, c in replay_calls(events, engine_parts().decider())]
-    without = [
-        c.kind
-        for _, c in replay_calls(
-            [e for e in events if e.pulse.witness != "engine"], engine_parts().decider()
-        )
-    ]
-    assert with_them == without == ["hold"]
+    def calls(stream):
+        return [
+            (c.kind, c.at, c.signals, c.from_record, c.detail)
+            for _, c in replay_calls(stream, engine_parts().decider())
+        ]
+
+    with_them = calls(events)
+    without = calls([e for e in events if e.pulse.witness != "engine"])
+    assert [c[0] for c in with_them] == ["hold"]
+    assert with_them == without  # kinds, times, signals and detail, field for field
 
 
 def test_a_resume_keeps_the_list_and_adds_no_false_change(live, tmp_path):
@@ -266,3 +272,192 @@ def test_replay_never_feeds_a_mode_change_to_the_decider():
 
     assert list(replay_calls(events, Spy())) == []
     assert seen == ["tick", "tick"]
+
+
+# --- Evidence never stops a watch ---------------------------------------------------------------
+
+
+def liftoff_harness():
+    return Harness(-60, rows=looks((-5, False), (1, True), (2, True)))
+
+
+def test_a_failing_mode_note_still_gives_the_liftoff_notice(live, monkeypatch):
+    from launch_liftoff.engine import runner
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(runner, "make_change", broken)
+    harness = liftoff_harness()
+
+    result = harness.run()
+
+    assert result.outcome == "liftoff"
+    assert [n.kind for n in harness.sent] == ["liftoff"]
+    assert harness.sent[0].mode_changes == ()
+
+
+@pytest.mark.parametrize("which", ["file", "table"])
+def test_a_writer_that_raises_on_a_mode_event_still_gives_the_liftoff_notice(
+    live, monkeypatch, tmp_path, which
+):
+    from launch_liftoff.engine import eventlog
+
+    cls = eventlog.EventWriter if which == "file" else eventlog.StoredEventWriter
+    real = cls.put
+
+    def put(self, event):
+        if event.pulse.witness == "engine":
+            raise OSError("disk")
+        return real(self, event)
+
+    monkeypatch.setattr(cls, "put", put)
+    harness = liftoff_harness()
+
+    result = harness.run(event_path=tmp_path / "e.jsonl")
+
+    assert result.outcome == "liftoff"
+    assert [n.kind for n in harness.sent] == ["liftoff"]
+
+
+def test_many_failed_mode_notes_log_one_warning(live, monkeypatch, caplog):
+    from launch_liftoff.engine import runner
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("secret text of a pulse")
+
+    monkeypatch.setattr(runner, "make_change", broken)
+    harness = HoldHarness(stop_after=60)  # three moves: three failures
+
+    with caplog.at_level(logging.WARNING):
+        harness.run()
+
+    warned = [r for r in caplog.records if "mode change could not be kept" in r.getMessage()]
+    assert len(warned) == 1
+    assert "secret text" not in caplog.text  # the type only, never the message
+    assert [n.kind for n in harness.sent] == ["hold"]  # the hold call still went out
+
+
+# --- A hold notice needs no write of its own ----------------------------------------------------
+
+
+def test_the_hold_notice_gets_the_list_from_open_hold_and_no_checkpoint_comes_before_it(
+    live, monkeypatch
+):
+    from launch_liftoff.engine.persist import WatchRow
+
+    order = []
+    harness = HoldHarness(stop_after=40)
+    real_hold, real_cp = WatchRow.open_hold, WatchRow.checkpoint
+
+    def hold(self, call, evidence=None, engine=None):
+        order.append(("hold", engine, harness.now))
+        return real_hold(self, call, evidence, engine)
+
+    def cp(self, *a, **kw):
+        order.append(("cp", None, harness.now))
+        return real_cp(self, *a, **kw)
+
+    monkeypatch.setattr(WatchRow, "open_hold", hold)
+    monkeypatch.setattr(WatchRow, "checkpoint", cp)
+
+    harness.run()
+
+    at = next(i for i, entry in enumerate(order) if entry[0] == "hold")
+    assert order[at][1]["mode_changes"][-1]["to"] == "HOLD"  # the state goes with the call
+    # No checkpoint in the same second before the hold call: it writes no row of its own.
+    assert [e for e in order[:at] if e[0] == "cp" and e[2] == order[at][2]] == []
+    notice = next(n for n in harness.sent if n.kind == "hold")
+    assert notice.mode_changes[-1].endswith("COUNTDOWN -> HOLD (launch record status changed)")
+
+
+# --- Resume and bound at the runner -------------------------------------------------------------
+
+
+def test_a_resume_after_a_mode_event_numbers_after_it(live):
+    first = HoldHarness(stop_after=40)
+    first.run()
+    row = first.row()
+    last_mode = (
+        LiftoffWitnessEvent.objects.filter(detection=row, witness="engine").order_by("-seq").first()
+    )
+    # The table ends with the mode event; the row saved no number.
+    LiftoffWitnessEvent.objects.filter(detection=row, seq__gt=last_mode.seq).delete()
+    row.progress["extra"]["engine"]["seq"] = 0  # only the table knows the newest number
+    row.lease_until = None
+    row.save()
+
+    second = HoldHarness(start_s=HOLD_AT + 1, stop_after=60)
+    second.run()
+
+    seqs = list(
+        LiftoffWitnessEvent.objects.filter(detection=row)
+        .order_by("seq")
+        .values_list("seq", flat=True)
+    )
+    assert seqs == sorted(set(seqs))  # no repeat
+    assert seqs == list(range(1, len(seqs) + 1))  # no gap: the run went on after the mode event
+    assert max(seqs) > last_mode.seq
+    assert (
+        LiftoffWitnessEvent.objects.filter(detection=row, witness="engine").count() == 3
+    )  # two before the restart, the move out of the hold after it
+
+
+class CycleHarness(HoldHarness):
+    """The record says Hold at each even second from -28 on and Go at each odd one; each odd
+    second a slow look says yes, so the watch moves in and out of ``HOLD`` all through."""
+
+    def __init__(self, **kw):
+        def spec_over(spec, now):
+            offset = int((now - sec(0)).total_seconds())
+            return replace(spec, status="Hold") if offset >= -28 and offset % 2 == 0 else spec
+
+        Harness.__init__(self, -60, spec_over=spec_over, **kw)
+        self.ready = threading.Event()
+        self.emit = None
+
+    def witnesses(self, ctx):
+        base = Harness.witnesses(self, ctx)
+        harness = self
+
+        class Slow(Witness):
+            name = "look_slow"
+
+            def __init__(self):
+                harness.ready.clear()
+
+            def run(self, emit, stop):
+                harness.emit = emit
+                harness.ready.set()
+                stop.wait(5.0)
+
+        return Witnesses({**base.factories, "look_slow": Slow})
+
+    def sleep(self, seconds):
+        Harness.sleep(self, seconds)
+        offset = int((self.now - sec(0)).total_seconds())
+        if offset % 2 != 0 and offset > -28 and self.ready.wait(1.0):
+            self.ready.clear()
+            self.emit(
+                Pulse(
+                    "look",
+                    "look",
+                    {"yes": True, "confidence": 0.9, "why": "", "slow": True},
+                    self.now,
+                    self.now,
+                )
+            )
+
+
+def test_a_watch_with_many_mode_changes_keeps_the_newest_twenty_on_the_row(live, tmp_path):
+    # No stored writer thread: it would fight the loop for the test database.
+    path = tmp_path / "events.jsonl"
+    harness = CycleHarness(stop_after=56)
+
+    harness.run(event_path=path, store_events=False)
+
+    in_file = [e for e in read_events(path).events if e.pulse.witness == "engine"]
+    saved = harness.row().progress["extra"]["engine"]["mode_changes"]
+    assert len(in_file) > mode_changes.MODE_CHANGES_KEEP  # the log keeps all of them
+    assert len(saved) == mode_changes.MODE_CHANGES_KEEP  # the row keeps the newest 20
+    assert [c["at"] for c in saved] == [e.pulse.value["at"] for e in in_file][-20:]
