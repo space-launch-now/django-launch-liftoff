@@ -62,6 +62,7 @@ from launch_liftoff.notify import (
     finish_and_notify,
     is_replay,
     notify_event,
+    progress_of,
 )
 from launch_liftoff.store import (
     EVIDENCE_KEEP,
@@ -70,7 +71,6 @@ from launch_liftoff.store import (
     finish_row,
     held_keys,
     new_row,
-    progress_of,
     release_stream,
     round_money,
 )
@@ -103,7 +103,11 @@ def liftoff_level(wires: Mapping[str, bool | None] | None, speech_verdict: str) 
     Every liftoff call carries the look. ``high`` when a second kind of signal agrees at the frame
     time of the call: a wire that is on, or commentary that agrees (``commentary.AGREES``);
     ``medium`` when the look alone made the call. A wire with no state (``None``, not run or
-    blind) and any other speech verdict do not agree."""
+    blind) and any other speech verdict do not agree.
+
+    The wire state is what the running watch saw (``runner._WireLog`` is in memory): a watch that
+    resumed after a restart does not know the pulses of the watch before it, so a liftoff that it
+    calls on the look alone is ``medium``, even if a wire was on before the restart."""
     wire_on = any(on is True for on in (wires or {}).values())
     return LEVEL_HIGH if wire_on or speech_verdict == AGREES else LEVEL_MEDIUM
 

@@ -114,3 +114,18 @@ def test_a_restart_after_the_call_keeps_the_level_and_a_retry_sends_it():
     assert again.row().confidence == "high"
     assert retry_notification(again.row().pk, again.deps) is True
     assert again.sent[-1].confidence == "high"
+
+
+def test_a_resumed_watch_counts_only_the_wires_that_it_saw_itself():
+    """The wire log is in memory: a wire that pulsed before a resume is not known after it, so a
+    liftoff that the resumed watch calls on the look alone reads ``medium`` (``liftoff_level``)."""
+    first = WireHarness(-60, stop_after=3, wires={"light": [(-40, True)]})
+    first.run()
+    LiftoffDetection.objects.update(lease_until=None)
+
+    second = WireHarness(-27, rows=LIFTOFF, wires={"light": []})
+    result = second.run()
+
+    assert result.outcome == "liftoff"
+    assert second.calls()[0]["wires"] == {"light": None, "motion": None}
+    assert second.row().confidence == "medium"
