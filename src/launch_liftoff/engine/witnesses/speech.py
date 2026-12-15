@@ -325,8 +325,8 @@ class SpeechWitness(Witness):
         """Change the state after a clip was transcribed, and log audio that no clip held.
 
         A clip that starts after the end of the newest one means that the audio between them
-        was not heard. It is exact when the times of the clips are: a stall that stays under
-        ``AUDIO_MAX_LAG_S`` moves them without a gap, and goes unseen.
+        was not heard. It is exact when the times of the clips are: a skip of the audio that the
+        buffer does not see (under 3 s, ``AUDIO_SKIP_MIN_S``) moves them without a gap.
         """
         if self._last_end is not None:
             lost_s = (clip.started_at - self._last_end).total_seconds()
