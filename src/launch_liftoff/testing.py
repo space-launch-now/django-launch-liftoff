@@ -22,6 +22,7 @@ from launch_liftoff.types import (
     LiveCheck,
     LiveStream,
     Segment,
+    SpokenLanguage,
     StreamRef,
     Tier,
     TileReading,
@@ -173,6 +174,27 @@ class FakeTranscriber:
         return list(self._scripts.pop(0) if len(self._scripts) > 1 else self._scripts[0])
 
 
+class FakeLanguageTranscriber(FakeTranscriber):
+    """A ``FakeTranscriber`` that also says what language it hears (``spoken_language``).
+
+    ``verdicts`` is a list of ``SpokenLanguage``: each call to ``transcribe`` moves to the next
+    one (the last repeats), so a test scripts a verdict that changes during a watch.
+    """
+
+    def __init__(
+        self,
+        scripts: Sequence[Sequence[Segment]] = ((),),
+        verdicts: Sequence[SpokenLanguage] = (SpokenLanguage(),),
+    ):
+        super().__init__(scripts)
+        self._verdicts = list(verdicts)
+        self.asked: list[Hashable] = []  # the ``stream`` of each ``spoken_language`` call
+
+    def spoken_language(self, stream: Hashable = None) -> SpokenLanguage:
+        self.asked.append(stream)
+        return self._verdicts[max(0, min(len(self.clips), len(self._verdicts)) - 1)]
+
+
 def _recorded_entry(entry: Any) -> Any:
     if isinstance(entry, Mapping):
         return (str(entry["text"]), int(entry.get("tokens_in", 0)), int(entry.get("tokens_out", 0)))
@@ -260,6 +282,7 @@ def scrub_reply(called_off: bool, quote: str = "") -> str:
 
 __all__ = [
     "FakeFrameSource",
+    "FakeLanguageTranscriber",
     "FakeStream",
     "FakeTranscriber",
     "RecordedRepliesExhausted",

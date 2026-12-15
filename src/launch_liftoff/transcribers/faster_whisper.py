@@ -35,17 +35,21 @@ host's process starts fast. The call to faster-whisper was checked against its 1
 from __future__ import annotations
 
 import io
+import logging
 import math
 import re
 import threading
 import wave
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterator
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
 from launch_liftoff.errors import LiftoffError
-from launch_liftoff.types import AudioClip, Segment, Word
+from launch_liftoff.language import LanguageTracker
+from launch_liftoff.types import AudioClip, Segment, SpokenLanguage, Word
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["FasterWhisperTranscriber", "default_model_factory"]
 
@@ -71,6 +75,16 @@ MODEL_RATE = 16000
 # A kept word that ends this long before a clip starts can no longer match a repeat.
 _KEEP_BEFORE_S = 1.0
 _EPS = 1e-6
+# Language detection: one cheap pass of the model apart from the transcription (which
+# stays forced to English). A stream gets a pass at most each ``DETECT_EVERY_S`` of its audio
+# time, on the newest ``DETECT_AUDIO_S`` of the clip, and only when the voice filter keeps at
+# least ``DETECT_MIN_SPEECH_S`` of that audio. The rule that turns passes into a verdict is in
+# ``launch_liftoff.language`` (``LANGUAGE_PASSES``, ``LANGUAGE_MIN_PROBABILITY``).
+DETECT_EVERY_S = 60.0
+DETECT_AUDIO_S = 30.0
+DETECT_MIN_SPEECH_S = 5.0
+VoiceFilter = Callable[[Any], Any]
+
 # A clip that starts this much after the end of the last one is not a continuation of it.
 _GAP_S = 0.5
 # The audio that must be in both clips for the second to continue the first.
@@ -100,6 +114,10 @@ class _RunMemory:
         self.covered_to = 0.0  # the end of the newest whole window
         self.done: list[Segment] = []  # the segments of the finished windows
         self._prev = b""  # the PCM of the newest clip, to check that the next one continues it
+        # The language of the stream. A new run (``start_clip``) does not clear them: the
+        # passes that came before still count for this stream.
+        self.language = LanguageTracker()
+        self.detected_to: datetime | None = None  # the audio time of the newest detection pass
 
     def start_clip(self, started_at: datetime, pcm: bytes) -> float:
         """Seconds from the anchor to the clip start.
@@ -164,6 +182,8 @@ class FasterWhisperTranscriber:
         step_s: float = STEP_S,
         dedupe_s: float = DEDUPE_S,
         max_streams: int = MAX_STREAMS,
+        detect_every_s: float = DETECT_EVERY_S,
+        voice_filter: VoiceFilter | None = None,
     ):
         if window_s <= 0 or step_s <= 0:
             raise ValueError("window_s and step_s must be above 0")
@@ -176,6 +196,8 @@ class FasterWhisperTranscriber:
         self._margin = max(0.0, (window_s - step_s) / 2)
         self._dedupe_s = dedupe_s
         self._max_streams = max(1, max_streams)
+        self._detect_every = timedelta(seconds=detect_every_s)
+        self._voice_filter = voice_filter or _silero_speech
         self._model: Any = None
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -225,7 +247,33 @@ class FasterWhisperTranscriber:
                 else:
                     fresh = [*final, *tail]
             memory.end_clip(offset, pcm)
-            return _from_clip([*memory.done, *fresh], offset)
+            result = _from_clip([*memory.done, *fresh], offset)
+            self._detect_language(model, memory, clip, pcm)
+            return result
+
+    def spoken_language(self, stream: Hashable = None) -> SpokenLanguage:
+        """The newest language verdict of ``stream``: ``unknown`` for a stream not seen yet."""
+        with self._state_lock:
+            memory = self._run_memory.get(stream)
+            return memory.language.verdict() if memory else SpokenLanguage()
+
+    def _detect_language(self, model: Any, memory: _RunMemory, clip: AudioClip, pcm: bytes) -> None:
+        """One detection pass on the newest audio of the clip, when one is due and the voice
+        filter finds speech in it. A fault gives no pass: the transcription is not affected."""
+        end = clip.started_at + timedelta(seconds=len(pcm) / 2 / MODEL_RATE)
+        last = memory.detected_to
+        if last is not None and last <= end < last + self._detect_every:
+            return
+        try:
+            tail = pcm[-round(DETECT_AUDIO_S * MODEL_RATE) * 2 :]
+            speech = self._voice_filter(_float_audio(tail))
+            if len(speech) < DETECT_MIN_SPEECH_S * MODEL_RATE:
+                return
+            memory.detected_to = end
+            code, probability, *_ = model.detect_language(audio=speech, vad_filter=False)
+            memory.language.observe(str(code), float(probability))
+        except Exception as exc:
+            logger.warning("language detection failed: %s", type(exc).__name__)
 
     def _memory_for(self, stream: Hashable) -> _RunMemory:
         """The run memory of ``stream``; the least recently used one goes past ``max_streams``."""
@@ -311,6 +359,16 @@ class FasterWhisperTranscriber:
             _normal(w.text) == key and abs(w.start_s - word.start_s) <= self._dedupe_s
             for w in earlier
         )
+
+
+def _silero_speech(audio: Any) -> Any:
+    """The parts of ``audio`` that the voice filter of faster-whisper keeps, joined (empty when
+    it finds none). This is the filter that ``transcribe(vad_filter=True)`` uses."""
+    import numpy as np
+    from faster_whisper.vad import collect_chunks, get_speech_timestamps
+
+    chunks, _meta = collect_chunks(audio, get_speech_timestamps(audio))
+    return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
 
 
 def _read_wav(clip: AudioClip) -> tuple[bytes, int]:

@@ -304,7 +304,7 @@ never ends the watch and never counts as a scrub.
 The speech comes from the host's `Transcriber` (`Deps.transcriber`; the stream's `audio()`
 gives the clip). A `Transcriber` is `transcribe(clip, *, stream=None)`: `stream` names the stream of the clip (the speech witness passes its own name), so a transcriber with state keeps it for each stream. The speech witness sends the strong model a text read of the last minutes when
 new speech holds a liftoff, scrub, hold or resume phrase (`phrases.speech_triggers`). A call
-counts only with its quote.
+counts only with its quote. The transcriber is forced to English and writes English for any speech, so the words cannot tell that the commentary is not English. A `Transcriber` may also have `spoken_language(stream)` (`FasterWhisperTranscriber` does): it runs one language-detection pass about each 60 s of audio on the speech that the voice filter keeps, and says "not English" only after 3 passes in a row agree on one other language, each above 0.6; the speech note of a `silent` verdict then reads `commentary is not English (<language>)`.
 
 ## When a site refuses a stream
 
