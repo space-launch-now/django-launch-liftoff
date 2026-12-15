@@ -1092,7 +1092,9 @@ def _longest_gap(clips):
 
 
 def _assert_no_time_changes_in_a_run(clips):
-    seen = {}
+    """No sample changes its time inside a run, and no two samples share a time (not in one run,
+    and not across runs: a new run starts after the end of the one before)."""
+    seen, owner = {}, {}
     for _, clip, runs in clips:
         if clip is None:
             continue
@@ -1100,6 +1102,7 @@ def _assert_no_time_changes_in_a_run(clips):
             if (runs, label) in seen:
                 assert seen[(runs, label)] == at, (runs, label)
             seen[(runs, label)] = at
+            assert owner.setdefault(at, label) == label, (at, owner[at], label, runs)
 
 
 @pytest.mark.parametrize("every_s", [6.0, 8.0, 12.0, 15.0])
@@ -1112,14 +1115,96 @@ def test_rises_of_the_lag_that_keep_coming_do_not_hold_the_clips_back_for_ever(e
     _assert_no_time_changes_in_a_run(clips)
 
 
+def _hold_and_burst(period_s, high_s, low_s, quiet_s=60):
+    """Delivery of 1 s lumps for a stream that is on time for ``quiet_s`` and then ``high_s`` late,
+    except for one lump in each ``period_s``, which is ``low_s`` late: the lumps before it come with
+    it (a burst), and the trough of the lag falls to ``low_s`` for the 10 s of the window and then
+    rises to ``high_s``: a fall and a rise again and again, all over the older troughs."""
+    count = 800
+    natural = [
+        k + 1.0 + (0.0 if k < quiet_s else low_s if (k - quiet_s) % period_s == 0 else high_s)
+        for k in range(count)
+    ]
+    for k in range(count - 2, -1, -1):  # lumps keep their order: a burst brings the earlier ones
+        natural[k] = min(natural[k], natural[k + 1])
+    return lambda k: natural[k]
+
+
+def test_a_trough_that_falls_and_rises_again_and_again_cannot_hold_the_clips_back_for_ever():
+    # Tasks#1975: each rise that followed a fall started the 30 s cap again, so a listen that came
+    # in step with the rises (each 15 s, here) met a suspect state every time and got no clip.
+    sim = Sim(1.0, delivery=_hold_and_burst(15, 6.0, 4.0))
+    clips = _clips(sim, 15.0, 600.0, ask_s=30.0, begin_s=71.0)
+    assert _longest_gap(clips) <= ytdlp.AUDIO_SUSPECT_MAX_S + 15.0, _longest_gap(clips)
+    assert sim.stream._pcm.runs >= 2  # the cap started a new run
+    _assert_no_time_changes_in_a_run(clips)
+
+
+def _suspect_lines(caplog):
+    """The (start, end) INFO lines of the suspect state, in order."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == ytdlp.__name__ and "audio time suspect" in r.getMessage()
+    ]
+
+
+def test_a_late_segment_logs_when_the_suspect_state_starts_and_that_it_settled(caplog):
+    sim = Sim(LUMP_S, delivery=hold_windows(segment_rhythm(5.0, 5), [(100.0, 105.0)], 0.03))
+    with caplog.at_level(logging.INFO, logger=ytdlp.__name__):
+        _clips(sim, 1.0, 200.0, ask_s=20.0)
+    lines = _suspect_lines(caplog)
+    assert len(lines) == 2, lines
+    assert lines[0].startswith("audio time suspect: the lag rose")
+    assert lines[1].startswith("audio time suspect ended after ")
+    assert lines[1].endswith(": settled")
+    assert 0 <= int(lines[1].split("after ")[1].split(" s")[0]) <= 12
+
+
+@pytest.mark.parametrize("skip_s", [16.0, 40.0])
+def test_a_skip_logs_one_suspect_period_that_ends_in_a_new_run(caplog, skip_s):
+    stall = (100.0, 100.0 + skip_s)
+    sim = _rhythm_sim(5.0, seed=2, stall=stall, mode="skip")
+    with caplog.at_level(logging.INFO, logger=ytdlp.__name__):
+        _clips(sim, 1.0, stall[1] + 60.0, ask_s=20.0)
+    lines = _suspect_lines(caplog)
+    assert len(lines) == 2, lines
+    assert lines[1].endswith(": new run")
+    assert 9 <= int(lines[1].split("after ")[1].split(" s")[0]) <= 15  # about RUN_SETTLE_S
+    assert sim.stream._pcm.runs == 2
+
+
+def test_rises_that_keep_coming_log_a_suspect_period_that_ends_at_the_cap(caplog):
+    sim = Sim(1.0, natural=lambda k: k + 1.0 + 2.0 * (k // 8.0))
+    with caplog.at_level(logging.INFO, logger=ytdlp.__name__):
+        _clips(sim, 1.0, 120.0)
+    lines = _suspect_lines(caplog)
+    assert len(lines) >= 2 and len(lines) % 2 == 0, lines
+    assert lines[0].startswith("audio time suspect: ")
+    assert lines[1].endswith(": cap")
+    assert int(lines[1].split("after ")[1].split(" s")[0]) == int(ytdlp.AUDIO_SUSPECT_MAX_S)
+    # a start and an end for each period, and never two starts or two ends in a row
+    assert all(
+        line.startswith("audio time suspect ended") == (i % 2 == 1) for i, line in enumerate(lines)
+    )
+
+
+def test_a_hold_stall_with_a_catch_up_gives_no_time_to_two_samples():
+    sim = _rhythm_sim(5.0, seed=3, stall=(100.0, 140.0), mode="hold", catch_up_s=LUMP_S / 4.8)
+    clips = _clips(sim, 1.0, 260.0, ask_s=20.0)
+    assert sim.stream._pcm.runs == 1
+    _assert_no_time_changes_in_a_run(clips)
+
+
 def test_a_reader_that_runs_slow_for_good_is_never_more_than_the_limit_behind():
     # 0.95 times real time for 2 hours: the lag grows 3 s a minute, and a new run starts each
     # time the trough is AUDIO_MAX_LAG_S over the first of the run
     sim = Sim(5.0, natural=lambda k: (k + 1) * 5.0 / 0.95)
-    worst, t = 0.0, 6.0
+    worst, t, clips = 0.0, 6.0, []
     while t <= 7200.0:
         sim.advance_to(t)
         clip = sim.stream.audio(10.0)
+        clips.append((t, clip, sim.stream._pcm.runs))
         if clip is not None:
             end = clip.started_at + timedelta(seconds=clip.duration_s)
             worst = max(worst, (sim.clock() - end).total_seconds())
@@ -1127,6 +1212,7 @@ def test_a_reader_that_runs_slow_for_good_is_never_more_than_the_limit_behind():
     assert worst <= ytdlp.AUDIO_MAX_LAG_S + ytdlp.AUDIO_TROUGH_WINDOW_S + 5.0
     # 15 s of lag at 0.05 s per s is 300 s, and each run needs the window before it can see it
     assert 20 <= sim.stream._pcm.runs <= 26, sim.stream._pcm.runs
+    _assert_no_time_changes_in_a_run(clips)
 
 
 @pytest.mark.parametrize("skip_s", [4.0, 6.0, 9.0])
@@ -1165,6 +1251,7 @@ def test_a_skip_in_a_stream_of_segments_of_10_seconds_is_seen_and_the_clips_come
     labels = _label_times([c for _, c, _ in clips if c is not None][-1])
     label = max(labels)
     assert abs((labels[label] - NET).total_seconds() - (label - 1)) <= 3.0
+    _assert_no_time_changes_in_a_run(clips)
 
 
 @pytest.mark.parametrize("skip_at_s", [2.0, 6.0, 12.0, 25.0])
@@ -1177,6 +1264,7 @@ def test_a_skip_in_the_first_seconds_of_a_run_is_seen_though_late(skip_at_s):
     label = max(labels)
     error = (labels[label] - NET).total_seconds() - (label - 1)
     assert abs(error) <= 3.0, (error, last[1])
+    _assert_no_time_changes_in_a_run(clips)
 
 
 def test_a_skip_in_the_first_seconds_after_a_reopen_is_seen_though_late():
@@ -1189,3 +1277,4 @@ def test_a_skip_in_the_first_seconds_after_a_reopen_is_seen_though_late():
     label = max(labels)
     error = (labels[label] - NET).total_seconds() - (label - 1)
     assert abs(error) <= 3.0
+    _assert_no_time_changes_in_a_run(clips)
