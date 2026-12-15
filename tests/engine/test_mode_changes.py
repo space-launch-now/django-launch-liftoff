@@ -7,11 +7,10 @@ are scripted, the trees are the real ones.
 
 from __future__ import annotations
 
-from dataclasses import replace
-from datetime import datetime
-
 import logging
 import threading
+from dataclasses import replace
+from datetime import datetime
 
 import pytest
 
