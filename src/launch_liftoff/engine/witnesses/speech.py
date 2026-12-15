@@ -31,6 +31,7 @@ from launch_liftoff.errors import StreamEnded
 from launch_liftoff.phrases import speech_triggers
 from launch_liftoff.types import (
     AudioClip,
+    LanguageDetecting,
     Segment,
     SpokenLanguage,
     Transcriber,
@@ -335,20 +336,13 @@ class SpeechWitness(Witness):
         except Exception as exc:  # the commentary of a notice must never stop the listening
             logger.warning("speech on_heard failed: %s", type(exc).__name__)
 
-    @property
-    def language(self) -> SpokenLanguage:
-        """The newest language verdict for this stream (``unknown`` when the transcriber gives
-        none)."""
-        return self._language
-
     def _tell_language(self) -> None:
-        """Ask the transcriber for the language verdict of this stream and pass a change on
-        (Tasks#1973). A transcriber without ``spoken_language`` gives ``unknown``, silently."""
-        ask = getattr(self._transcriber, "spoken_language", None)
-        if ask is None:
+        """Ask the transcriber for the language verdict of this stream and pass a change on.
+        A transcriber without ``spoken_language`` gives ``unknown``, silently."""
+        if not isinstance(self._transcriber, LanguageDetecting):
             return
         try:
-            verdict = ask(self._stream)
+            verdict = self._transcriber.spoken_language(self._stream)
             if not isinstance(verdict, SpokenLanguage) or verdict == self._language:
                 return
             self._language = verdict

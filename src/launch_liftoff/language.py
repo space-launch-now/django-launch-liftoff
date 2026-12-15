@@ -1,4 +1,4 @@
-"""The language of the commentary (Tasks#1973). Pure code: no model, no Django.
+"""The language of the commentary. Pure code: no model, no Django.
 
 The transcriber is forced to English, and for speech in another language it writes a rough
 English rendering anyway, so the words cannot say that the commentary is not English. A

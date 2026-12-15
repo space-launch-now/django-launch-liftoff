@@ -433,11 +433,11 @@ def test_the_witness_reports_a_language_verdict_once_when_it_changes():
     witness = language_witness(transcriber, told)
 
     witness.step(lambda pulse: None)
-    assert told == [] and witness.language == SpokenLanguage()
+    assert told == []
     witness.step(lambda pulse: None)
     witness.step(lambda pulse: None)
 
-    assert told == [NOT_ENGLISH] and witness.language == NOT_ENGLISH
+    assert told == [NOT_ENGLISH]
     assert len(transcriber.asked) == 3
 
 
@@ -449,7 +449,7 @@ def test_a_transcriber_without_a_language_gives_unknown_and_no_log_line(caplog):
         for _ in range(3):
             witness.step(lambda pulse: None)
 
-    assert told == [] and witness.language == SpokenLanguage()
+    assert told == []
     assert [r for r in caplog.records if "language" in r.getMessage()] == []
 
 

@@ -699,7 +699,7 @@ class _Watch:
         self._calls: list[dict[str, Any]] = []
         self._memory: deque[Event] = deque(maxlen=PULSE_MEMORY_MAX)  # for the reasons of a call
         self._heard = HeardLog()  # what the speech witness heard, for the commentary of a call
-        self._language = SpokenLanguage()  # its verdict on the language of the audio (Tasks#1973)
+        self._language = SpokenLanguage()  # its verdict on the language of the audio
         self._frames_seen = _Counter()
         self._unsubscribe_frames: Callable[[], None] | None = None
         self._stream: LiveStream | None = None

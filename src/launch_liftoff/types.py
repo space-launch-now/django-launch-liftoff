@@ -285,7 +285,7 @@ class Transcriber(Protocol):
         ...
 
 
-# The language of the commentary (Tasks#1973). The transcriber writes English whatever it hears,
+# The language of the commentary. The transcriber writes English whatever it hears,
 # so only a detection pass of the model can say that the commentary is not English.
 LANGUAGE_ENGLISH = "english"
 LANGUAGE_NOT_ENGLISH = "not_english"

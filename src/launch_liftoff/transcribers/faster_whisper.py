@@ -75,7 +75,7 @@ MODEL_RATE = 16000
 # A kept word that ends this long before a clip starts can no longer match a repeat.
 _KEEP_BEFORE_S = 1.0
 _EPS = 1e-6
-# Language detection (Tasks#1973), one cheap pass of the model apart from the transcription (which
+# Language detection: one cheap pass of the model apart from the transcription (which
 # stays forced to English). A stream gets a pass at most each ``DETECT_EVERY_S`` of its audio
 # time, on the newest ``DETECT_AUDIO_S`` of the clip, and only when the voice filter keeps at
 # least ``DETECT_MIN_SPEECH_S`` of that audio. The rule that turns passes into a verdict is in
@@ -83,6 +83,7 @@ _EPS = 1e-6
 DETECT_EVERY_S = 60.0
 DETECT_AUDIO_S = 30.0
 DETECT_MIN_SPEECH_S = 5.0
+VoiceFilter = Callable[[Any], Any]
 
 # A clip that starts this much after the end of the last one is not a continuation of it.
 _GAP_S = 0.5
@@ -360,22 +361,14 @@ class FasterWhisperTranscriber:
         )
 
 
-VoiceFilter = Callable[[Any], Any]
-
-
 def _silero_speech(audio: Any) -> Any:
     """The parts of ``audio`` that the voice filter of faster-whisper keeps, joined (empty when
     it finds none). This is the filter that ``transcribe(vad_filter=True)`` uses."""
+    import numpy as np
     from faster_whisper.vad import collect_chunks, get_speech_timestamps
 
     chunks, _meta = collect_chunks(audio, get_speech_timestamps(audio))
-    return chunks[0] if len(chunks) == 1 else _join(chunks)
-
-
-def _join(chunks: list[Any]) -> Any:
-    import numpy as np
-
-    return np.concatenate(chunks)
+    return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
 
 
 def _read_wav(clip: AudioClip) -> tuple[bytes, int]:
