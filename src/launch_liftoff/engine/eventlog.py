@@ -49,6 +49,7 @@ from launch_liftoff.engine.decider import Decider
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event, from_json, to_json
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
+from launch_liftoff.mode_changes import ENGINE_WITNESS
 
 __all__ = [
     "EngineParts",
@@ -445,6 +446,8 @@ def replay_calls(events: Iterable[Event], decider: Decider) -> Iterator[tuple[Ev
     calls are the ones of the live run of the same events.
     """
     for event in events:
+        if event.pulse.witness == ENGINE_WITNESS:
+            continue  # a mode change that the run kept (Tasks#1974): not a pulse, no tree reads it
         for action in decider.feed(event):
             if isinstance(action, Call):
                 yield event, action

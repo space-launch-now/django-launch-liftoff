@@ -233,6 +233,9 @@ class Notification:
     speech_note: str = (
         ""  # one plain line of why, for example ``heard liftoff words 2 s after ...``
     )
+    # The newest mode changes of the watch, oldest first, at most 20, each one line such as
+    # ``07:25:10 COUNTDOWN -> HOLD (launch record status changed)`` (time in UTC). Tasks#1974.
+    mode_changes: tuple[str, ...] = ()
 
 
 Clock = Callable[[], datetime]

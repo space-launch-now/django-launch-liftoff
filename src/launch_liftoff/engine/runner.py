@@ -68,7 +68,7 @@ from typing import Any
 
 from launch_liftoff import conf
 from launch_liftoff.engine import hook
-from launch_liftoff.engine.actions import Call, EndWatch, EnterMode
+from launch_liftoff.engine.actions import Action, Call, EndWatch, EnterMode
 from launch_liftoff.engine.commentary import HeardLog
 from launch_liftoff.engine.decider import Decider, TreeError
 from launch_liftoff.engine.eventlog import EngineParts, EventLogError, EventWriter, read_events
@@ -80,7 +80,7 @@ from launch_liftoff.engine.evidence import (
 )
 from launch_liftoff.engine.feeds import OK, FrameFeedLike
 from launch_liftoff.engine.intake import Intake
-from launch_liftoff.engine.modes import DEFAULT_ROWS, HOLD, ModeError
+from launch_liftoff.engine.modes import DEFAULT_ROWS, ENDED, HOLD, ModeError
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.persist import WatchRow
 from launch_liftoff.engine.pulses import Event, Pulse, Sequencer
@@ -100,6 +100,14 @@ from launch_liftoff.engine.witnesses.speech import SPEECH, speech_factory
 from launch_liftoff.engine.witnesses.tick import Ticker
 from launch_liftoff.engine.witnesses.wires import FPS, blind_kind, light_factory, motion_factory
 from launch_liftoff.errors import BudgetExceeded, NotLive, StreamError, StreamRefused
+from launch_liftoff.mode_changes import (
+    ENGINE_WITNESS,
+    MODE_CHANGES_KEY,
+    MODE_KIND,
+    append_change,
+    make_change,
+    saved_changes,
+)
 from launch_liftoff.scorer import score_detection
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
 from launch_liftoff.truth import TruthTracker
@@ -664,7 +672,9 @@ class _Watch:
             _last_seq_in(path) if path else 0,
             row.last_stored_seq() if store_events else 0,
         )
-        self._intake = Intake(_sequencer_after(last_seq))
+        self._sequencer = _sequencer_after(last_seq)
+        self._intake = Intake(self._sequencer)
+        self._mode_changes = saved_changes(saved.get(MODE_CHANGES_KEY))
         self._truth = TruthTracker(detection=row.detection) if store_events else None
         self._writer = EventWriter(path).start() if path is not None else None
         self._stored = row.event_writer().start() if store_events else None
@@ -1050,6 +1060,7 @@ class _Watch:
                 failure = self._tree_failed(exc)
                 continue
             self._tree_errors = 0
+            self._note_mode_changes(mode, actions, event)  # before a hold call sends its notice
             for action in actions:
                 if isinstance(action, Call):
                     action = self._with_feeds_note(action)
@@ -1061,6 +1072,7 @@ class _Watch:
                         # In the loop, as before Tasks#1957: the notice goes out at once. The
                         # memory holds every pulse the tree has read, so the evidence has the
                         # signals the call names.
+                        self._checkpoint(self._clock())  # the notice reads the mode changes
                         self._row.open_hold(action, self._evidence(action))
                 elif isinstance(action, EndWatch):
                     end = end or action
@@ -1099,6 +1111,28 @@ class _Watch:
                 self._decider.mode,
             )
         return None
+
+    def _note_mode_changes(self, old: str, actions: list[Action], cause: Event) -> None:
+        """Keep each mode change that ``actions`` bring (Tasks#1974), from mode ``old``: on the
+        list that the row saves, and as an event in the event file and the table. A hold call
+        comes before its move in the list, so this runs first and the hold notice shows the
+        move. The event takes the next number and goes to the writers only: it never reaches the
+        decider, so it cannot change a call. A replay stores no event but keeps the list."""
+        pulse = cause.pulse
+        for action in actions:
+            if not isinstance(action, EnterMode | EndWatch):
+                continue
+            new = ENDED if isinstance(action, EndWatch) else action.mode
+            change = make_change(iso(pulse.frame_at), old, new, pulse.witness, pulse.kind)
+            old = new
+            append_change(self._mode_changes, change)
+            event = self._sequencer.stamp(
+                Pulse(ENGINE_WITNESS, MODE_KIND, change, pulse.frame_at, pulse.arrived_at)
+            )
+            if self._writer is not None:
+                self._writer.put(event)
+            if self._stored is not None:
+                self._stored.put(event)
 
     def _note_audio_end(self, reason: str) -> None:
         """The speech witness says its audio ended for good (witness thread)."""
@@ -1266,6 +1300,8 @@ class _Watch:
             state["in_flight_seen_at"] = iso(self._in_flight_seen_at)
         if self._calls:
             state["calls"] = list(self._calls)
+        if self._mode_changes:
+            state[MODE_CHANGES_KEY] = list(self._mode_changes)
         if end is not None:
             state["end"] = end
         return state
