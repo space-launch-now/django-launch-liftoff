@@ -91,6 +91,8 @@ def no_real_sleep(monkeypatch):
 
 
 def run(directory, *extra, backend=BACKEND):
+    if "--witnesses" not in extra:
+        extra = ("--witnesses", "look", *extra)  # a backend by call number: the looks alone
     out = StringIO()
     call_command(
         "liftoff_replay",
@@ -660,3 +662,132 @@ def test_allow_near_now_lets_a_net_near_now_through(recording):
         _replay_near(recording, datetime.now(UTC), "--allow-near-now")
     except CommandError as exc:
         assert "--allow-near-now" not in str(exc)
+
+
+# --- Tasks#1917: the clock, text and wire witnesses run in a replay too -------------------------
+
+
+def slow_never_yes(directory) -> SlowVision:
+    return SlowVision([NO] * 400, tokens_in=1000, tokens_out=100)
+
+
+def pulses_of(events_file, witness):
+    return [e.pulse for e in read_events(events_file).events if e.pulse.witness == witness]
+
+
+def test_the_default_replay_runs_the_clock_and_the_wires_and_says_speech_is_left_out(
+    recording, tmp_path
+):
+    events = tmp_path / "events.jsonl"
+
+    text = run(
+        recording,
+        "--witnesses",
+        "all",
+        "--events-out",
+        str(events),
+        backend="tests.test_replay_modes.never_yes",
+    )
+
+    assert "witnesses replayed: look, look_slow, clock, text, light, motion" in text
+    assert "not speech (a recording has no audio)" in text
+    for name in ("clock", "light", "motion"):
+        assert pulses_of(events, name), f"the {name} witness did not run"
+    assert not pulses_of(events, "speech")
+
+
+def test_the_option_look_runs_the_look_witnesses_alone(recording, tmp_path):
+    events = tmp_path / "events.jsonl"
+
+    text = run(recording, "--events-out", str(events), backend="tests.test_replay_modes.never_yes")
+
+    assert "witnesses replayed: look, look_slow (not clock, text, light, motion, speech)" in text
+    assert not any(pulses_of(events, name) for name in ("clock", "light", "motion"))
+
+
+def test_a_clock_pulse_arrives_after_the_real_seconds_of_its_model_call(
+    recording, tmp_path, slow_looks
+):
+    events = tmp_path / "events.jsonl"
+
+    run(
+        recording,
+        "--witnesses",
+        "all",
+        "--events-out",
+        str(events),
+        backend="tests.test_replay_modes.slow_never_yes",
+    )
+
+    clock_pulses = pulses_of(events, "clock")
+    assert clock_pulses
+    assert all((p.arrived_at - p.frame_at).total_seconds() == LOOK_TIME_S for p in clock_pulses)
+
+
+def test_a_replayed_clock_reads_each_clock_read_every_s_of_simulated_time(recording, tmp_path):
+    from launch_liftoff.engine.params import EngineParams
+
+    events = tmp_path / "events.jsonl"
+
+    run(
+        recording,
+        "--witnesses",
+        "all",
+        "--events-out",
+        str(events),
+        backend="tests.test_replay_modes.never_yes",
+    )
+
+    gaps = {
+        round((b.frame_at - a.frame_at).total_seconds())
+        for a, b in zip(pulses_of(events, "clock"), pulses_of(events, "clock")[1:], strict=False)
+    }
+    assert gaps == {round(EngineParams().clock_read_every_s)}
+
+
+def test_the_replay_waits_for_the_text_witness_and_stamps_its_pulses(monkeypatch):
+    """The builder drives a text witness on the simulated clock: it reads each ``every_s`` of
+    simulated time, the clock waits for each read, and a pulse arrives after the real seconds of
+    its call."""
+    from functools import partial
+
+    from launch_liftoff.engine.params import EngineParams
+    from launch_liftoff.engine.runner import WitnessContext, Witnesses
+    from launch_liftoff.engine.spend import SpendMeter
+    from launch_liftoff.engine.witnesses.text import TextWitness
+    from launch_liftoff.management.commands import liftoff_replay as command
+    from launch_liftoff.management.commands.liftoff_replay import _Tally
+    from launch_liftoff.types import Deps
+
+    frames = [stub_frame(at(s)) for s in range(0, 40)]
+    settle = _Settle(timeout_s=10.0)
+    clock = _SimClock(at(0), settle)
+    feed = FileFrameSource(frames, clock).open(StreamRef("youtube", "u")).open_feed()
+    wall["now"] = 0.0
+    monkeypatch.setattr(command, "_wall", lambda: wall["now"])
+    backend = _Tally(SlowVision([NO] * 20))
+    ctx = WitnessContext(
+        stream=None,
+        deps=Deps([], backend, clock),
+        params=EngineParams(),
+        meter=SpendMeter({}, 100),
+        clock=clock,
+    )
+    text = partial(TextWitness, feed, backend, 5.0, clock=clock)
+    monkeypatch.setattr(command, "default_witnesses", lambda c: Witnesses({"text": text}, feed))
+
+    built = command._replay_witnesses(settle, clock, backend)(ctx)
+    witness = built.factories["text"]()
+    pulses, stop = [], threading.Event()
+    thread = threading.Thread(target=witness.run, args=(pulses.append, stop))
+    thread.start()
+    try:
+        clock.sleep(1)  # waits until the first read has ended
+        assert [p.frame_at for p in pulses] == [at(0)]
+        clock.sleep(11)  # 12 s in all: reads at 0, 5 and 10 s
+        assert [p.frame_at for p in pulses] == [at(0), at(5), at(10)]
+        assert all((p.arrived_at - p.frame_at).total_seconds() == LOOK_TIME_S for p in pulses)
+    finally:
+        stop.set()
+        thread.join(5)
+    assert not thread.is_alive()

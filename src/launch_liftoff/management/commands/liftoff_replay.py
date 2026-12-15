@@ -16,8 +16,11 @@ event log for ``liftoff_replay_events``. The rows are rolled back at the end unl
 a stub (nothing is sent or posted); ``--notify live`` prints the notice it would send.
 ``--notifier dotted.path`` names the host's own notifier (the three forms of ``--backend``): each
 notice goes to it with ``replay=True``, and ``NOTIFY`` acts as ``live`` for the run. The replay
-reads no speech. Only the look witnesses run (see
-``REPLAYED_WITNESSES``): the clock, text and speech witnesses poll in real time.
+reads no speech: a recording is frames only, so the speech witness has no audio to hear. The look,
+clock, text, light and motion witnesses run (see ``REPLAYED_WITNESSES``); ``--witnesses look``
+runs the look witnesses alone, so a backend that answers by call number keeps its numbering. The
+clock, text and wire witnesses poll on a timer; the replay gives each one the simulated clock for
+that timer and waits for it, as it waits for a look (see ``_drive``).
 """
 
 from __future__ import annotations
@@ -51,7 +54,10 @@ from launch_liftoff.engine.runner import (
     engine_parts,
     run_modes_watch,
 )
+from launch_liftoff.engine.witnesses.clock import ClockWitness
 from launch_liftoff.engine.witnesses.look import LookWitness
+from launch_liftoff.engine.witnesses.text import TextWitness
+from launch_liftoff.engine.witnesses.wires import WireWitness
 from launch_liftoff.models import LiftoffDetection
 from launch_liftoff.services import model_price
 from launch_liftoff.sources.file import FileFrameSource, load_frames
@@ -66,11 +72,12 @@ from launch_liftoff.types import (
     VisionReply,
 )
 
-# The witnesses a replay runs. The clock, text and speech witnesses poll on a real-time timer
-# (``stop.wait(every_s)``) and call the backend, so a replay faster than real time cannot give
-# them the simulated cadence, and their calls would use up the stub's replies. Until the runner
-# lets a replay drive them, they do not run here.
-REPLAYED_WITNESSES = ("look", "look_slow")
+# The witnesses a replay runs. The speech witness is not here: a recording has no audio (and the
+# witness is not changed without an audio replay). The clock, text and wire witnesses poll on a
+# timer (``stop.wait(every_s)``); ``_drive`` gives them the simulated clock for it.
+LOOK_WITNESSES = ("look", "look_slow")
+REPLAYED_WITNESSES = (*LOOK_WITNESSES, "clock", "text", "light", "motion")
+STOP_POLL_S = 0.05  # real seconds between two looks of a sleeping witness at its stop flag
 _wall = time.perf_counter  # the real-time clock that times a look; a test replaces it
 SETTLE_TIMEOUT_S = 600.0  # real seconds to wait for one look; longer than the claude command's own
 
@@ -255,6 +262,8 @@ class _Settle:
         self._cond = threading.Condition()
         self._unsubscribed: set[object] = set()
         self._looks: dict[object, int] = {}
+        self._busy: set[object] = set()  # driven witnesses that are not asleep (see ``_drive``)
+        self._asleep: dict[object, datetime] = {}  # driven witness -> the simulated time it wakes
 
     def expect(self, witness: object) -> None:
         with self._cond:
@@ -279,11 +288,55 @@ class _Settle:
         with self._cond:
             self._unsubscribed.discard(witness)
             self._looks.pop(witness, None)
+            self._busy.discard(witness)
+            self._asleep.pop(witness, None)
             self._cond.notify_all()
+
+    def expect_driver(self, witness: object) -> None:
+        """A driven witness is about to start: it is busy until its first sleep."""
+        with self._cond:
+            self._busy.add(witness)
+
+    def sleep_until(
+        self, witness: object, until: datetime, now: Callable[[], datetime], stop: threading.Event
+    ) -> bool:
+        """Put a driven witness to sleep until the simulated time ``until`` (``release_due`` wakes
+        it) or until ``stop`` is set. Return whether ``stop`` is set, like ``Event.wait``."""
+        with self._cond:
+            if until > now() and not stop.is_set():
+                self._busy.discard(witness)
+                self._asleep[witness] = until
+                self._cond.notify_all()
+                try:
+                    while witness in self._asleep and not stop.is_set():
+                        self._cond.wait(STOP_POLL_S)
+                finally:
+                    if self._asleep.pop(witness, None) is not None:
+                        self._busy.add(witness)  # woken by the stop, not by the clock
+        return stop.is_set()
+
+    def release_due(self, now: datetime) -> None:
+        """Wake the sleeping witnesses that are due at ``now``, one at a time and in a fixed order
+        (wake time, then name), and wait for each to read and fall asleep again: the order of
+        their pulses and model calls is then the same in each run."""
+        while True:
+            with self._cond:
+                due = [
+                    (until, getattr(witness, "name", ""), witness)
+                    for witness, until in self._asleep.items()
+                    if until <= now
+                ]
+                if not due:
+                    return
+                _, _, woken = min(due, key=lambda entry: entry[:2])
+                del self._asleep[woken]
+                self._busy.add(woken)
+                self._cond.notify_all()
+            self.wait()
 
     def wait(self) -> None:
         def quiet() -> bool:
-            return not self._unsubscribed and not any(self._looks.values())
+            return not self._unsubscribed and not self._busy and not any(self._looks.values())
 
         with self._cond:
             if not self._cond.wait_for(quiet, self._timeout_s):
@@ -341,6 +394,86 @@ def _instrument(witness: LookWitness, settle: _Settle, tally: _Tally | None = No
     return witness
 
 
+class _SimStop:
+    """The stop flag a driven witness gets: ``is_set`` is the real one, but ``wait`` sleeps on the
+    simulated clock, so a witness that polls with ``stop.wait(every_s)`` polls each ``every_s``
+    of simulated time and no real time passes."""
+
+    def __init__(
+        self, stop: threading.Event, witness: object, settle: _Settle, clock: Callable[[], datetime]
+    ):
+        self._stop, self._witness, self._settle, self._clock = stop, witness, settle, clock
+
+    def is_set(self) -> bool:
+        return self._stop.is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if timeout is None:
+            return self._stop.wait()
+        until = self._clock() + timedelta(seconds=timeout)
+        return self._settle.sleep_until(self._witness, until, self._clock, self._stop)
+
+
+def _arrival_after_the_call(witness: ClockWitness | TextWitness, tally: _Tally) -> None:
+    """The ``arrived_at`` of each pulse of a clock or text witness is the simulated time plus the
+    real seconds its backend call took (as for a look: see ``_instrument``). A read that makes no
+    call waited 0 s."""
+    if isinstance(witness, ClockWitness):
+        now, step = witness._now, witness.step
+
+        def timed_step():
+            tally.begin_look()
+            return step()
+
+        witness.step = timed_step
+        witness._now = lambda: now() + timedelta(seconds=tally.waited_s())
+        return
+    read_once, pulse = witness.read_once, witness._pulse
+
+    def timed_read(emit):
+        tally.begin_look()
+        return read_once(emit)
+
+    def timed_pulse(*args, **kwargs):
+        made = pulse(*args, **kwargs)
+        return replace(made, arrived_at=made.arrived_at + timedelta(seconds=tally.waited_s()))
+
+    witness.read_once = timed_read
+    witness._pulse = timed_pulse
+
+
+def _drive(
+    witness: ClockWitness | TextWitness | WireWitness,
+    settle: _Settle,
+    clock: _SimClock,
+    tally: _Tally | None = None,
+) -> ClockWitness | TextWitness | WireWitness:
+    """Run a polling witness on the simulated clock, and make the replay wait for it.
+
+    The clock, text and wire witnesses poll with ``stop.wait(every_s)``. Here that wait is a sleep
+    on the simulated clock (``_SimStop``): the clock wakes the witness when its time comes, one
+    witness at a time, and waits until it has read and slept again, so a slow model call holds
+    the clock as a slow look does. With a ``tally``, a clock or text pulse arrives after the
+    real seconds of its call.
+
+    It uses ``run`` and, for the clock and text witnesses, ``step``, ``_now``, ``read_once`` and
+    ``_pulse``; the replay tests fail if one is renamed.
+    """
+    settle.expect_driver(witness)
+    run = witness.run
+
+    def run_on_the_simulated_clock(emit, stop) -> None:
+        try:
+            run(emit, _SimStop(stop, witness, settle, clock))
+        finally:
+            settle.forget(witness)
+
+    witness.run = run_on_the_simulated_clock
+    if tally is not None and isinstance(witness, ClockWitness | TextWitness):
+        _arrival_after_the_call(witness, tally)
+    return witness
+
+
 class _SimClock:
     """The simulated clock. ``sleep`` moves it one second at a time (a longer sleep is several
     steps) and, after each step, shows the new frames to the witnesses and waits for them."""
@@ -360,13 +493,20 @@ class _SimClock:
             remaining -= step
             self._settle.wait()  # a witness started in the last step must be listening
             self.now += timedelta(seconds=step)
+            self._settle.release_due(self.now)
             for feed in self.feeds:
                 feed.advance()
             self._settle.wait()
 
 
-def _replay_witnesses(settle: _Settle, clock: _SimClock, tally: _Tally | None = None):
-    """The witness builder of the replay: the runner's own, with each look witness instrumented."""
+def _replay_witnesses(
+    settle: _Settle,
+    clock: _SimClock,
+    tally: _Tally | None = None,
+    names: tuple[str, ...] = REPLAYED_WITNESSES,
+):
+    """The witness builder of the replay: the runner's own, limited to ``names``, with each look
+    witness instrumented and each clock, text or wire witness driven by the simulated clock."""
 
     def build(ctx: WitnessContext) -> Witnesses:
         built = default_witnesses(ctx)
@@ -380,19 +520,15 @@ def _replay_witnesses(settle: _Settle, clock: _SimClock, tally: _Tally | None = 
         def instrumented(factory: WitnessFactory) -> WitnessFactory:
             def make():
                 witness = factory()
-                return (
-                    _instrument(witness, settle, tally)
-                    if isinstance(witness, LookWitness)
-                    else witness
-                )
+                if isinstance(witness, LookWitness):
+                    return _instrument(witness, settle, tally)
+                if isinstance(witness, ClockWitness | TextWitness | WireWitness):
+                    return _drive(witness, settle, clock, tally)
+                return witness
 
             return make
 
-        factories = {
-            name: instrumented(f)
-            for name, f in built.factories.items()
-            if name in REPLAYED_WITNESSES
-        }
+        factories = {name: instrumented(f) for name, f in built.factories.items() if name in names}
         return Witnesses(factories, feed)
 
     return build
@@ -487,6 +623,14 @@ class Command(BaseCommand):
             "--allow-near-now",
             action="store_true",
             help=f"Replay although --net is within {NEAR_NOW_HOURS} hours of the real time.",
+        )
+        parser.add_argument(
+            "--witnesses",
+            choices=["all", "look"],
+            default="all",
+            help="all: the look, clock, text, light and motion witnesses (the speech witness "
+            "needs audio, which a recording has not). look: the look witnesses alone, for a "
+            "backend that answers by call number.",
         )
         parser.add_argument("--key", default="replay")
         parser.add_argument("--name", default="Replay")
@@ -609,9 +753,11 @@ class Command(BaseCommand):
         else:
             shown = f"stub, nothing is sent; NOTIFY={options['notify']}"
         self.stdout.write(f"engine: modes (notifier: {shown})")
-        self.stdout.write(
-            f"witnesses replayed: {', '.join(REPLAYED_WITNESSES)} (not clock, text, speech)"
-        )
+        names = REPLAYED_WITNESSES if options["witnesses"] == "all" else LOOK_WITNESSES
+        skipped = "speech (a recording has no audio)"
+        if options["witnesses"] == "look":
+            skipped = "clock, text, light, motion, speech"
+        self.stdout.write(f"witnesses replayed: {', '.join(names)} (not {skipped})")
         with tempfile.TemporaryDirectory(prefix="liftoff-replay-") as scratch:
             events_path = out or Path(scratch) / "events.jsonl"
             events_path.parent.mkdir(parents=True, exist_ok=True)
@@ -625,7 +771,7 @@ class Command(BaseCommand):
                     deps,
                     clock=clock,
                     sleep=clock.sleep,
-                    witnesses=_replay_witnesses(settle, clock, backend),
+                    witnesses=_replay_witnesses(settle, clock, backend, names),
                     event_path=events_path,
                     replay=True,
                     # Without --keep the detection row is not committed until the block ends, so the
