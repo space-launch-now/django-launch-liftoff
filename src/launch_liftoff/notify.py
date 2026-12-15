@@ -12,7 +12,7 @@ from django.db import transaction
 from launch_liftoff import conf
 from launch_liftoff.mode_changes import mode_change_lines
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSiteBreaker
-from launch_liftoff.timeutil import to_utc
+from launch_liftoff.timeutil import parse_iso, to_utc
 from launch_liftoff.types import Deps, Notification, NotificationKind, notification_kind_for
 
 __all__ = [
@@ -23,10 +23,13 @@ __all__ = [
     "finish_and_notify",
     "is_replay",
     "lag_note",
+    "lost_stream_run",
     "notify_event",
     "retry_event_notification",
     "retry_notification",
 ]
+
+STREAM_ENDED = "stream_ended"  # the outcome of a lost stream; attempts.py imports it
 
 NO_RESULT_REASONS = {
     "window_closed": "the window closed with no liftoff and no scrub",
@@ -115,11 +118,94 @@ def is_replay(row: LiftoffDetection) -> bool:
     return extra_of(row).get(REPLAY_KEY) is True
 
 
+LOST_STREAMS_KEY = "lost_streams"  # in ``svc``: the run of lost streams that ended at this row
+CAP_HIT_KEY = "lost_stream_cap_hit"  # in ``svc``: True when no new attempt follows that run
+
+
+def _same_net(net: datetime, found: LiftoffDetection) -> bool:
+    """True when the row watched this NET: its stored ``net0`` is within the module's own
+    tolerance for a NET move (``LONG_DELAY``, and the same UTC day: ``runner`` ends a watch
+    ``net_moved`` past either). A row with no stored NET is not the same NET."""
+    stored = svc_of(found).get("net0")
+    if not stored:
+        return False
+    try:
+        net0 = parse_iso(stored)
+    except ValueError:
+        return False
+    return abs(net - net0) <= conf.get("LONG_DELAY") and (to_utc(net).date() == to_utc(net0).date())
+
+
+def lost_stream_run(key: str, net: datetime, cap: int, up_to: int | None = None) -> int:
+    """The unbroken run of live ``stream_ended`` rows for this NET at the newest end of the key's
+    history (or, with ``up_to``, ending at that attempt).
+
+    A kept replay row is skipped (it neither counts nor breaks the run). Any other live outcome,
+    a row still watching, or a row of another NET (or with none stored) ends the run.
+
+    The read is one bounded slice, newest first, with only the fields used (never
+    ``evidence_sheet``), and no server-side cursor (the database sits behind a pooler in
+    transaction mode). A run longer than the cap gives the same answer, so ``cap + 1`` live rows
+    are enough; the slice adds room for kept replay rows, which it skips.
+    """
+    limit = max(20, cap + 5)
+    found_rows = LiftoffDetection.objects.filter(launch_key=key)
+    if up_to is not None:
+        found_rows = found_rows.filter(attempt__lte=up_to)
+    rows = list(found_rows.only("attempt", "outcome", "progress").order_by("-attempt")[:limit])
+    run = 0
+    for found in rows:
+        if is_replay(found):
+            continue
+        if found.outcome != STREAM_ENDED or not _same_net(net, found):
+            break
+        run += 1
+    return run
+
+
+def _lost_stream_run_of(row: LiftoffDetection) -> int:
+    """How many live ``stream_ended`` rows in a row end at this one, for the NET the row stored
+    (``net0``). 0 for a row that did not end ``stream_ended`` or has no stored NET. The notice of
+    the row uses it to say that the cap was hit (``notify.finish_and_notify``)."""
+    stored = svc_of(row).get("net0")
+    if row.outcome != STREAM_ENDED or not stored:
+        return 0
+    try:
+        net = parse_iso(stored)
+    except ValueError:
+        return 0
+    return lost_stream_run(
+        row.launch_key, net, conf.host_only("STREAM_LOST_MAX_ATTEMPTS"), row.attempt
+    )
+
+
+def _keep_lost_stream_count(row: LiftoffDetection) -> None:
+    """Keep the run of lost streams on a ``stream_ended`` row, once, and whether it hit the cap
+    (a cap of 0 turns the rule off, so it never does). The notice and a retry read it back."""
+    if is_replay(row) or row.outcome != STREAM_ENDED or LOST_STREAMS_KEY in svc_of(row):
+        return
+    run = _lost_stream_run_of(row)
+    if not run:
+        return
+    cap = conf.host_only("STREAM_LOST_MAX_ATTEMPTS")
+    progress = dict(row.progress or {})
+    extra = dict(progress.get("extra") or {})
+    svc = dict(extra.get("svc") or {})
+    svc[LOST_STREAMS_KEY] = run
+    svc[CAP_HIT_KEY] = cap > 0 and run > cap
+    extra["svc"] = svc
+    progress["extra"] = extra
+    row.progress = progress
+    row.save(update_fields=["progress"])
+
+
 def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Notification:
     svc = svc_of(row)
     detail = ""
     if kind == "no_result":
         detail = svc.get("detail") or NO_RESULT_REASONS.get(row.outcome or "", row.outcome or "")
+        if svc.get(CAP_HIT_KEY):
+            detail += f"\nStream lost {svc[LOST_STREAMS_KEY]} times. No more attempts for this NET."
     seen = row.event_seen_at or (row.ended_at if kind in ("liftoff", "scrub") else None)
     return Notification(
         kind=kind,
@@ -152,6 +238,7 @@ def finish_and_notify(detection: LiftoffDetection | int, deps: Deps) -> bool:
     kind = notification_kind_for(row.outcome)
     if row.state != LiftoffDetection.State.DONE or kind is None:
         return False
+    _keep_lost_stream_count(row)
     if row.outcome == "stream_refused":
         # The site breaker sends one notice per site per period. This row adds none.
         site = (svc_of(row).get("refused") or {}).get("site") or row.stream_kind

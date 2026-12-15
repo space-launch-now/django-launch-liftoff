@@ -21,14 +21,15 @@ from launch_liftoff.errors import NotLive, StreamEnded, StreamError, StreamRefus
 from launch_liftoff.live_check import UPCOMING_RECHECK_S, check_live
 from launch_liftoff.models import LiftoffDetection
 from launch_liftoff.notify import (
+    STREAM_ENDED,
     breaker_active,
     is_replay,
+    lost_stream_run,
     notify_refusal,
-    svc_of,
     trip_breaker,
 )
 from launch_liftoff.store import LEASE_MIN_S, open_streams, release_stream
-from launch_liftoff.timeutil import iso, parse_iso, to_utc
+from launch_liftoff.timeutil import iso, parse_iso
 from launch_liftoff.types import (
     RETRYABLE_OUTCOMES,
     Deps,
@@ -55,7 +56,6 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 LEASED = "leased"  # the detail of a step that did not run because another watch holds the lease
-STREAM_ENDED = "stream_ended"
 _CAP_LOGGED: set[tuple[str, int]] = set()  # (launch key, attempt) already logged as capped
 
 
@@ -94,7 +94,7 @@ def _lost_stream_retry(
         return False
     if now > spec.window_end + conf.get("GRACE"):
         return False
-    run = _lost_stream_run(spec, cap)
+    run = lost_stream_run(spec.key, spec.net, cap)
     if run <= cap:
         return True
     if (spec.key, row.attempt) not in _CAP_LOGGED:  # due_watches asks each tick; say it once
@@ -108,50 +108,6 @@ def _lost_stream_retry(
             cap,
         )
     return False
-
-
-def _same_net(spec: LaunchSpec, found: LiftoffDetection) -> bool:
-    """True when the row watched this spec's NET: its stored ``net0`` is within the module's own
-    tolerance for a NET move (``LONG_DELAY``, and the same UTC day: ``runner`` ends a watch
-    ``net_moved`` past either). A row with no stored NET is not the same NET."""
-    stored = svc_of(found).get("net0")
-    if not stored:
-        return False
-    try:
-        net0 = parse_iso(stored)
-    except ValueError:
-        return False
-    return abs(spec.net - net0) <= conf.get("LONG_DELAY") and (
-        to_utc(spec.net).date() == to_utc(net0).date()
-    )
-
-
-def _lost_stream_run(spec: LaunchSpec, cap: int) -> int:
-    """The unbroken run of live ``stream_ended`` rows for this NET at the newest end of the key's
-    history.
-
-    A kept replay row is skipped (it neither counts nor breaks the run). Any other live outcome,
-    a row still watching, or a row of another NET (or with none stored) ends the run.
-
-    The read is one bounded slice, newest first, with only the fields used (never
-    ``evidence_sheet``), and no server-side cursor (the database sits behind a pooler in
-    transaction mode). A run longer than the cap gives the same answer, so ``cap + 1`` live rows
-    are enough; the slice adds room for kept replay rows, which it skips.
-    """
-    limit = max(20, cap + 5)
-    rows = list(
-        LiftoffDetection.objects.filter(launch_key=spec.key)
-        .only("attempt", "outcome", "progress")
-        .order_by("-attempt")[:limit]
-    )
-    run = 0
-    for found in rows:
-        if is_replay(found):
-            continue
-        if found.outcome != STREAM_ENDED or not _same_net(spec, found):
-            break
-        run += 1
-    return run
 
 
 def latest_rows(keys: Sequence[str]) -> dict[str, LiftoffDetection]:
