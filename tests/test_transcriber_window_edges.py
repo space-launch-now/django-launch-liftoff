@@ -280,3 +280,77 @@ def test_a_word_at_8_5_s_reaches_the_caller_when_the_next_clip_starts_at_8_s():
     second = [(8 + s, t) for s, t in heard(transcriber.transcribe(timed_clip(8, 12)))]
     assert (8.5, "go") in first + second
     assert (8.5, "go") in first  # given at once, not by the second call
+
+
+STREAM_BASE = 10_000  # a second stream's samples count from here, so the two sound different
+
+
+def stream_clip(base: int, start_s: float, seconds: float) -> AudioClip:
+    clip = timed_clip(start_s, seconds)
+    with wave.open(io.BytesIO(clip.data), "rb") as wav:
+        units = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2") + base
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(RATE)
+        wav.writeframes(units.astype("<i2").tobytes())
+    return AudioClip(data=out.getvalue(), started_at=clip.started_at, duration_s=seconds)
+
+
+class TwoStreamModel:
+    """Hears the speech of the stream that the window comes from (told by the sample base)."""
+
+    def __init__(self, speech_by_base):
+        self.models = {base: EdgeModel(spoken) for base, spoken in speech_by_base.items()}
+
+    def transcribe(self, audio, **kwargs):
+        value = round(float(audio[0]) * 32768)
+        base = value - value % STREAM_BASE
+        shifted = (audio - np.float32(base / 32768)).astype(np.float32)
+        return self.models[base].transcribe(shifted, **kwargs)
+
+
+def listen(transcriber, base, end):
+    """One call of the listen at ``end`` seconds: a clip of up to 20 s of the stream ``base``."""
+    clip = stream_clip(base, max(0, end - 20), min(end, 20))
+    return heard(transcriber.transcribe(clip, stream=base))
+
+
+def test_two_streams_through_one_transcriber_give_what_each_gives_alone():
+    # Both streams share wall time and say the same word at the same second ("go" at 12.0 s), so
+    # one memory for both would drop one of them as a repeat and start a new run at each call.
+    speech = {
+        0: [(k * 1.3 + 0.2, k * 1.3 + 0.6, f"a{k}") for k in range(30)] + [(12.0, 12.4, "go")],
+        STREAM_BASE: [(k * 1.7 + 0.4, k * 1.7 + 0.9, f"b{k}") for k in range(22)]
+        + [(12.0, 12.4, "go")],
+    }
+    model = TwoStreamModel(speech)
+    ends = range(20, 41, 5)
+    alone = {
+        base: [listen(solo, base, end) for end in ends]
+        for base in speech
+        for solo in [FasterWhisperTranscriber(lambda: model)]
+    }
+    shared = FasterWhisperTranscriber(lambda: model)
+    together: dict[int, list] = {base: [] for base in speech}
+    for end in ends:  # the two streams take turns at each listen
+        for base in speech:
+            together[base].append(listen(shared, base, end))
+    assert together == alone
+    assert all(any(t == "go" for call in calls for _, t in call) for calls in together.values())
+
+
+def test_the_newest_streams_are_kept_and_an_old_one_that_comes_back_starts_clean():
+    cap = 3
+    spoken = [(k + 0.7, k + 1.3, f"w{k}") for k in range(15)]
+    model = EdgeModel(spoken)
+    transcriber = FasterWhisperTranscriber(lambda: model, max_streams=cap)
+    first = heard(transcriber.transcribe(timed_clip(0, 12), stream="s0"))
+    for name in ("s1", "s2", "s3"):  # one more than the cap: s0 is the oldest and goes
+        transcriber.transcribe(timed_clip(0, 12), stream=name)
+    assert list(transcriber._run_memory) == ["s1", "s2", "s3"]
+    again = heard(transcriber.transcribe(timed_clip(0, 12), stream="s0"))
+    assert again == first  # a clean run gives what the first run gave
+    assert len(transcriber._run_memory) == cap
+    assert "s1" not in transcriber._run_memory  # the oldest of the rest went in its turn

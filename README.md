@@ -292,7 +292,7 @@ notification for each episode; a scrub read of the speech ends the watch with `s
 never ends the watch and never counts as a scrub.
 
 The speech comes from the host's `Transcriber` (`Deps.transcriber`; the stream's `audio()`
-gives the clip). The speech witness sends the strong model a text read of the last minutes when
+gives the clip). A `Transcriber` is `transcribe(clip, *, stream=None)`: `stream` names the stream of the clip (the speech witness passes its own name), so a transcriber with state keeps it for each stream. The speech witness sends the strong model a text read of the last minutes when
 new speech holds a liftoff, scrub, hold or resume phrase (`phrases.speech_triggers`). A call
 counts only with its quote.
 

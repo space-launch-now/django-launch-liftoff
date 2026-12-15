@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -165,9 +165,11 @@ class FakeTranscriber:
     def __init__(self, scripts: Sequence[Sequence[Segment]] = ((),)):
         self._scripts = [list(s) for s in scripts]
         self.clips: list[AudioClip] = []
+        self.streams: list[Hashable] = []  # the ``stream`` of each call, in call order
 
-    def transcribe(self, clip: AudioClip) -> list[Segment]:
+    def transcribe(self, clip: AudioClip, *, stream: Hashable = None) -> list[Segment]:
         self.clips.append(clip)
+        self.streams.append(stream)
         return list(self._scripts.pop(0) if len(self._scripts) > 1 else self._scripts[0])
 
 

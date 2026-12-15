@@ -141,7 +141,7 @@ class Script:
         self.asked.append(seconds)
         return clip(0)
 
-    def transcribe(self, _clip: AudioClip) -> list[Segment]:
+    def transcribe(self, _clip: AudioClip, *, stream=None) -> list[Segment]:
         chunk = self.chunks.pop(0) if self.chunks else []
         return [
             Segment(
@@ -543,3 +543,23 @@ def test_a_spawn_that_fails_does_not_block_later_reads():
         step(witness, out)
     step(witness, out, clock, 20)
     assert kinds(out) == ["read"]
+
+
+def test_a_witness_names_its_stream_the_same_on_every_call_and_two_witnesses_differ():
+    from launch_liftoff.testing import FakeTranscriber
+
+    shared = FakeTranscriber()
+    clock = Clock()
+    out: list = []
+    first, second = (
+        SpeechWitness(lambda _s: clip(0), shared, RecordedVision([]), now=clock) for _ in range(2)
+    )
+    for witness in (first, second, first, second, first):
+        clock.seconds += 20
+        witness.step(out.append)
+    names = shared.streams
+    assert len(names) == 5
+    assert names[0] == names[2] == names[4]
+    assert names[1] == names[3]
+    assert names[0] != names[1]
+    assert all(name is not None for name in names)
