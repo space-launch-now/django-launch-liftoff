@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -12,12 +13,15 @@ from django.db import transaction
 from launch_liftoff import conf
 from launch_liftoff.mode_changes import mode_change_lines
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSiteBreaker
+from launch_liftoff.phrases import speech_triggers
 from launch_liftoff.timeutil import parse_iso, to_utc
 from launch_liftoff.types import Deps, Notification, NotificationKind, notification_kind_for
 
 __all__ = [
     "HOLD_SHEETS_KEEP",
+    "NO_ENGLISH_NOTE",
     "NO_RESULT_REASONS",
+    "has_english",
     "detection_notification",
     "event_notification",
     "finish_and_notify",
@@ -30,6 +34,33 @@ __all__ = [
 ]
 
 STREAM_ENDED = "stream_ended"  # the outcome of a lost stream; attempts.py imports it
+
+# The head of ``speech_note`` when the audio gave no English commentary (Tasks#1973).
+NO_ENGLISH_NOTE = "no English commentary heard"
+
+# Common English words. A line of commentary with one of them, or with a call word of the phrase
+# lists, counts as English (``has_english``). The transcriber runs with ``language="en"``, so
+# speech in another language comes out as other-script text, as nothing, or as Latin-letter noise
+# that holds none of these.
+_ENGLISH_WORDS = frozenset(
+    "the a an and or but of to in on at is are was were be been it its this that these those we "
+    "you they he she i our their for with from as by not no yes now all one two three four five "
+    "six seven eight nine ten zero have has had will would can could do does go going gone good "
+    "up down out over under here there then so very just about into after before again what "
+    "when where who which how".split()
+)
+
+
+def has_english(text: str) -> bool:
+    """True when ``text`` holds an English word: a common one, or a word of the speech phrase lists.
+
+    A stretch of other-script text, or of Latin letters with no English word in it, is not
+    English. The check is cheap (no model, no language detector) and tells "the commentary was
+    not English" from "the commentary did not agree".
+    """
+    words = (re.sub(r"[^a-z0-9]", "", word.lower()) for word in text.split())
+    return any(word in _ENGLISH_WORDS for word in words) or bool(speech_triggers(text))
+
 
 NO_RESULT_REASONS = {
     "window_closed": "the window closed with no liftoff and no scrub",
@@ -207,6 +238,7 @@ def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Not
         if svc.get(CAP_HIT_KEY):
             detail += f"\nStream lost {svc[LOST_STREAMS_KEY]} times. No more attempts for this NET."
     seen = row.event_seen_at or (row.ended_at if kind in ("liftoff", "scrub") else None)
+    heard = tuple(extra_of(row).get(HEARD_KEY) or ())
     return Notification(
         kind=kind,
         launch_key=row.launch_key,
@@ -221,9 +253,9 @@ def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Not
         detail=detail,
         reasons=tuple(extra_of(row).get(REASONS_KEY) or ()),
         replay=is_replay(row),
-        heard=tuple(extra_of(row).get(HEARD_KEY) or ()),
+        heard=heard,
         mode_changes=mode_change_lines(extra_of(row).get("engine")),
-        **_speech_fields(extra_of(row).get(SPEECH_KEY)),
+        **_speech_fields(extra_of(row).get(SPEECH_KEY), heard),
     )
 
 
@@ -274,9 +306,17 @@ def _hold_signals(detection: LiftoffDetection, event_pk: int) -> tuple[str, ...]
     return tuple(kept.get(str(event_pk)) or ())
 
 
-def _speech_fields(kept: Any) -> dict[str, str]:
-    """``speech_verdict`` and ``speech_note`` from the stored ``[verdict, note]`` pair."""
+def _speech_fields(kept: Any, heard: Sequence[str] = ()) -> dict[str, str]:
+    """``speech_verdict`` and ``speech_note`` from the stored ``[verdict, note]`` pair.
+
+    A ``silent`` verdict with no English word in ``heard`` (no words at all, or words of another
+    language) gets ``NO_ENGLISH_NOTE`` at the head of its note: the audio was not understood, which
+    is not the same as "the audio did not agree". The verdict stays ``silent``. ``agrees`` and
+    ``disagrees`` mean English trigger words were heard; ``not_run`` and ``""`` mean no listen.
+    """
     verdict, note = (list(kept) + ["", ""])[:2] if isinstance(kept, list | tuple) else ("", "")
+    if verdict == "silent" and not any(has_english(line) for line in heard):
+        note = f"{NO_ENGLISH_NOTE} ({note})" if note else NO_ENGLISH_NOTE
     return {"speech_verdict": verdict, "speech_note": note}
 
 
@@ -335,6 +375,7 @@ def _store_hold_signals(
 def event_notification(event: LiftoffEvent) -> Notification:
     detection = event.detection
     svc = svc_of(detection)
+    heard = tuple((extra_of(detection).get(HOLD_HEARD_KEY) or {}).get(str(event.pk)) or ())
     return Notification(
         kind="hold",
         launch_key=detection.launch_key,
@@ -349,9 +390,11 @@ def event_notification(event: LiftoffEvent) -> Notification:
         detail=event.clock_value,
         reasons=_hold_reasons(detection, event.pk),
         replay=is_replay(detection),
-        heard=tuple((extra_of(detection).get(HOLD_HEARD_KEY) or {}).get(str(event.pk)) or ()),
+        heard=heard,
         mode_changes=mode_change_lines(extra_of(detection).get("engine")),
-        **_speech_fields((extra_of(detection).get(HOLD_SPEECH_KEY) or {}).get(str(event.pk))),
+        **_speech_fields(
+            (extra_of(detection).get(HOLD_SPEECH_KEY) or {}).get(str(event.pk)), heard
+        ),
     )
 
 
