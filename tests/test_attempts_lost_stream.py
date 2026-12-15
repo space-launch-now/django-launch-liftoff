@@ -12,9 +12,10 @@ import pytest
 from launch_liftoff import attempts, conf, services
 from launch_liftoff.attempts import may_start_attempt
 from launch_liftoff.models import LiftoffDetection
+from launch_liftoff.notify import finish_and_notify, retry_notification
 from launch_liftoff.services import due_watches
 from launch_liftoff.timeutil import iso
-from launch_liftoff.types import StreamRef
+from launch_liftoff.types import Deps, StreamRef
 from tests.scenario import NET, Rig, timeline
 
 pytestmark = pytest.mark.django_db
@@ -301,3 +302,53 @@ def test_a_wrong_host_value_uses_the_default_and_warns_once(settings, caplog, na
     assert len(warnings) == 1
     assert name in warnings[0]
     conf._host_only_warned.clear()
+
+
+# --- The give-up line in the notice of the last attempt ---------------------------------------
+
+GIVE_UP = "No more attempts for this NET."
+
+
+def notices(*attempts_):
+    """Finish each attempt's row and return the notice sent for it, in order."""
+    sent = []
+    deps = Deps(frame_sources=(), vision=None, clock=lambda: NET, notifier=sent.append)
+    for n in attempts_:
+        assert finish_and_notify(LiftoffDetection.objects.get(attempt=n), deps)
+    return sent, deps
+
+
+def lost_rows(count):
+    for n in range(1, count + 1):
+        row(attempt=n, ended_at=NET + timedelta(minutes=1))
+
+
+def test_only_the_last_allowed_attempt_says_it_gave_up(liftoff_settings):
+    lost_rows(4)  # the first watch and the 3 new attempts the default cap allows
+    sent, _ = notices(1, 2, 3, 4)
+    assert [GIVE_UP in n.detail for n in sent] == [False, False, False, True]
+    assert "Stream lost 4 times." in sent[3].detail
+    assert sent[0].detail == "the stream ended with no result"
+    assert LiftoffDetection.objects.get(attempt=4).progress["extra"]["svc"]["lost_streams"] == 4
+
+
+def test_a_cap_of_0_gives_the_old_text(liftoff_settings):
+    liftoff_settings(STREAM_LOST_MAX_ATTEMPTS=0)
+    lost_rows(4)
+    sent, _ = notices(4)
+    assert sent[0].detail == "the stream ended with no result"
+
+
+def test_a_retry_sends_the_same_give_up_line(liftoff_settings):
+    lost_rows(4)
+    sent, deps = notices(4)
+    assert retry_notification(LiftoffDetection.objects.get(attempt=4).pk, deps)
+    assert sent[1].detail == sent[0].detail
+    assert GIVE_UP in sent[1].detail
+
+
+def test_another_ending_gets_no_give_up_line(liftoff_settings):
+    lost_rows(3)
+    row(attempt=4, outcome="timeout", ended_at=NET + timedelta(minutes=1))
+    sent, _ = notices(4)
+    assert GIVE_UP not in sent[0].detail
