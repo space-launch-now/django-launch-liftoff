@@ -9,14 +9,36 @@ def test_the_frame_prompt_carries_the_vocabulary_and_the_unsure_rule():
     for word in ("none", "pad", "ignition", "rising", "flying"):
         assert word in text
     assert 'call it "ignition", not "rising"' in text
-    assert "overlay_text" in text
-    assert "scrub_card" in text
-    assert "hold_card" in text
     assert "JSON" in text
     flat = " ".join(text.split())
-    assert "A scrub card is not a hold card" in flat
     assert "never from the clock" in flat  # the clock is a note, not a deciding input
     assert "replay, a render or an animation" in flat
+
+
+def test_the_frame_prompt_asks_for_no_card_answer_because_the_clock_witness_drops_it():
+    # Only the clock witness uses this prompt, and it reads the clock and nothing else. A card
+    # line here could never reach a decision, and it once lacked the same-day rule (a new time
+    # on the same day is a hold card, never a scrub card). The text witness owns the cards.
+    text = prompts.fast_frame_prompt()
+    for word in ("scrub_card", "hold_card", "overlay_text", "postponed"):
+        assert word not in text
+
+
+def test_the_speech_prompt_says_a_delay_is_not_called_off():
+    flat = " ".join(prompts.transcript_prompt("[3 s ago] we are recycling").split())
+    start = flat.index("2. called_off")
+    question = flat[start : flat.index("3. hold")]
+    assert "A delay is not a scrub" in question
+    for delay in (
+        "a new T-0 or a moved launch time on the same day",
+        '"we are recycling"',
+        "resetting the clock",
+    ):
+        assert delay in question
+    assert "answer false" in question
+    # the true cases stay
+    for scrub in ('"we are scrubbing today"', '"stand down for today"', '"no launch today"'):
+        assert scrub in question
 
 
 def test_transcript_prompt_asks_four_questions_and_rejects_hypothetical_past_and_replay():
