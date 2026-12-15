@@ -91,8 +91,6 @@ def no_real_sleep(monkeypatch):
 
 
 def run(directory, *extra, backend=BACKEND):
-    if "--witnesses" not in extra:
-        extra = ("--witnesses", "look", *extra)  # a backend by call number: the looks alone
     out = StringIO()
     call_command(
         "liftoff_replay",
@@ -791,3 +789,115 @@ def test_the_replay_waits_for_the_text_witness_and_stamps_its_pulses(monkeypatch
         stop.set()
         thread.join(5)
     assert not thread.is_alive()
+
+
+class Quiet:
+    """A detector that never fires."""
+
+    def update(self, jpeg):
+        return False
+
+
+def _driven(monkeypatch, factories, feed, settle, clock):
+    """The witnesses of ``factories`` as the replay builds them (driven on the simulated clock)."""
+    from launch_liftoff.engine.params import EngineParams
+    from launch_liftoff.engine.runner import WitnessContext, Witnesses
+    from launch_liftoff.engine.spend import SpendMeter
+    from launch_liftoff.management.commands import liftoff_replay as command
+    from launch_liftoff.types import Deps
+
+    ctx = WitnessContext(
+        stream=None,
+        deps=Deps([], None, clock),
+        params=EngineParams(),
+        meter=SpendMeter({}, 100),
+        clock=clock,
+    )
+    monkeypatch.setattr(command, "default_witnesses", lambda c: Witnesses(factories, feed))
+    built = command._replay_witnesses(settle, clock, None, tuple(factories))(ctx)
+    return {name: make() for name, make in built.factories.items()}
+
+
+def _run_threads(witnesses, pulses):
+    stop = threading.Event()
+    threads = [
+        threading.Thread(target=w.run, args=(pulses.append, stop)) for w in witnesses.values()
+    ]
+    for thread in threads:
+        thread.start()
+    return stop, threads
+
+
+def test_the_wire_witnesses_poll_on_the_simulated_clock_and_the_replay_waits_for_them(
+    monkeypatch,
+):
+    """Tasks#1917: a wire witness polls with ``stop.wait(0.2)`` on a real thread. Driven, it polls
+    once for each simulated second and the clock waits for it, so after ``clock.sleep(10)`` its
+    pulses are those of frames up to the 10th second, the same in each run. Undriven, the
+    pulses depend on thread timing."""
+    from launch_liftoff.engine.witnesses.wires import LightWitness, MotionWitness
+
+    frames = [stub_frame(at(i * 0.2)) for i in range(0, 300)]  # 5 frames a second to 60 s
+    settle = _Settle(timeout_s=10.0)
+    clock = _SimClock(at(0), settle)
+    feed = FileFrameSource(frames, clock).open(StreamRef("youtube", "u")).open_feed(5.0)
+    witnesses = _driven(
+        monkeypatch,
+        {
+            "light": lambda: LightWitness(feed, Quiet(), now=clock),
+            "motion": lambda: MotionWitness(feed, Quiet(), now=clock),
+        },
+        feed,
+        settle,
+        clock,
+    )
+    pulses = []
+    stop, threads = _run_threads(witnesses, pulses)
+    try:
+        clock.sleep(10)
+        by_wire = {name: [p.frame_at for p in pulses if p.witness == name] for name in witnesses}
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(5)
+    assert not any(thread.is_alive() for thread in threads)
+    for name in witnesses:
+        seen = by_wire[name]
+        assert len(seen) >= 9, f"{name} pulsed {len(seen)} times in 10 simulated seconds"
+        assert max(seen) <= at(10)
+        assert seen == sorted(seen)
+
+
+def test_two_witnesses_due_at_the_same_simulated_time_wake_in_name_order(monkeypatch):
+    """Tasks#1917: the clock wakes the witnesses due at one time one by one, by name, so the
+    order of their backend calls is the same in each run. ``clock`` comes before ``text``."""
+    from launch_liftoff.engine.prompts_text import text_frame_prompt
+    from launch_liftoff.engine.witnesses.clock import ClockWitness
+    from launch_liftoff.engine.witnesses.text import TextWitness
+
+    frames = [stub_frame(at(s)) for s in range(0, 40)]
+    settle = _Settle(timeout_s=10.0)
+    clock = _SimClock(at(0), settle)
+    feed = FileFrameSource(frames, clock).open(StreamRef("youtube", "u")).open_feed()
+    backend = RecordedVision([NO] * 40)
+    witnesses = _driven(
+        monkeypatch,
+        {
+            "text": lambda: TextWitness(feed, backend, 5.0, clock=clock),
+            "clock": lambda: ClockWitness(feed, backend, every_s=5.0, now=clock),
+        },
+        feed,
+        settle,
+        clock,
+    )
+    stop, threads = _run_threads(witnesses, [])
+    try:
+        clock.sleep(1)  # both made their first read (their order is a race: not tested)
+        assert len(backend.calls) == 2
+        clock.sleep(4)  # both are due at 5 s
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(5)
+    kinds = ["text" if c["prompt"] == text_frame_prompt() else "clock" for c in backend.calls]
+    assert kinds[2:] == ["clock", "text"]

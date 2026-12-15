@@ -16,9 +16,10 @@ event log for ``liftoff_replay_events``. The rows are rolled back at the end unl
 a stub (nothing is sent or posted); ``--notify live`` prints the notice it would send.
 ``--notifier dotted.path`` names the host's own notifier (the three forms of ``--backend``): each
 notice goes to it with ``replay=True``, and ``NOTIFY`` acts as ``live`` for the run. The replay
-reads no speech: a recording is frames only, so the speech witness has no audio to hear. The look,
-clock, text, light and motion witnesses run (see ``REPLAYED_WITNESSES``); ``--witnesses look``
-runs the look witnesses alone, so a backend that answers by call number keeps its numbering. The
+reads no speech: a recording is frames only, so the speech witness has no audio to hear. By
+default the look witnesses run alone, as before. ``--witnesses all`` adds the clock, text, light
+and motion witnesses (see ``REPLAYED_WITNESSES``); they use the backend's replies too, so a
+backend that answers by call number needs the default. The
 clock, text and wire witnesses poll on a timer; the replay gives each one the simulated clock for
 that timer and waits for it, as it waits for a look (see ``_drive``).
 """
@@ -383,15 +384,22 @@ def _instrument(witness: LookWitness, settle: _Settle, tally: _Tally | None = No
     witness._look_and_release = counted_release
     witness.run = run_then_forget
     if tally is not None:
-        now, look = witness._now, witness.look
-
-        def timed_look(frames):
-            tally.begin_look()
-            return look(frames)
-
-        witness.look = timed_look
-        witness._now = lambda: now() + timedelta(seconds=tally.waited_s())
+        _stamp_after_the_call(witness, "look", tally)
     return witness
+
+
+def _stamp_after_the_call(witness: Any, method: str, tally: _Tally) -> None:
+    """Make ``arrived_at`` the simulated time plus the real seconds that the backend call of
+    ``witness.<method>`` took. A call of the method that asks nothing waited 0 s. It needs the
+    witness to take ``arrived_at`` from ``_now``, as ``LookWitness`` and ``ClockWitness`` do."""
+    now, inner = witness._now, getattr(witness, method)
+
+    def timed(*args, **kwargs):
+        tally.begin_look()
+        return inner(*args, **kwargs)
+
+    setattr(witness, method, timed)
+    witness._now = lambda: now() + timedelta(seconds=tally.waited_s())
 
 
 class _SimStop:
@@ -419,14 +427,7 @@ def _arrival_after_the_call(witness: ClockWitness | TextWitness, tally: _Tally) 
     real seconds its backend call took (as for a look: see ``_instrument``). A read that makes no
     call waited 0 s."""
     if isinstance(witness, ClockWitness):
-        now, step = witness._now, witness.step
-
-        def timed_step():
-            tally.begin_look()
-            return step()
-
-        witness.step = timed_step
-        witness._now = lambda: now() + timedelta(seconds=tally.waited_s())
+        _stamp_after_the_call(witness, "step", tally)
         return
     read_once, pulse = witness.read_once, witness._pulse
 
@@ -627,10 +628,13 @@ class Command(BaseCommand):
         parser.add_argument(
             "--witnesses",
             choices=["all", "look"],
-            default="all",
-            help="all: the look, clock, text, light and motion witnesses (the speech witness "
-            "needs audio, which a recording has not). look: the look witnesses alone, for a "
-            "backend that answers by call number.",
+            default="look",
+            help="look (default): the look witnesses alone, as before. A recording whose "
+            "replies are in call order (replies.json) needs this. all: also the clock, text, "
+            "light and motion witnesses on the simulated clock. It costs one clock read each "
+            "2 s and one text read each 5 s of simulated time, and those reads use the "
+            "backend's replies too (a real backend is paid for them). The speech witness "
+            "never runs: a recording has no audio.",
         )
         parser.add_argument("--key", default="replay")
         parser.add_argument("--name", default="Replay")
