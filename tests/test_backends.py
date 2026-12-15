@@ -45,6 +45,7 @@ from launch_liftoff.types import (
     VisionReply,
 )
 
+from ._procs import pid_alive
 from .helpers import NET
 
 
@@ -302,32 +303,6 @@ def stand_in(tmp_path):
     build.record = lambda: json.loads((tmp_path / "record.json").read_text())
     build.dir = tmp_path
     return build
-
-
-def pid_alive(pid):
-    if sys.platform == "win32":
-        # ``tasklist`` still lists a terminated process while any handle to it stays open, so ask
-        # for its exit code: a process that has ended has one, a live one reports STILL_ACTIVE.
-        import ctypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return False
-        try:
-            code = ctypes.c_ulong()
-            return (
-                bool(kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)))
-                and code.value == 259
-            )
-        finally:
-            kernel32.CloseHandle(ctypes.c_void_p(handle))
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
 
 
 def test_claude_cli_vision_runs_the_documented_command_scoped_and_locked_down(stand_in):

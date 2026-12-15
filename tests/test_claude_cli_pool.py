@@ -13,6 +13,8 @@ from launch_liftoff.errors import LimitReached, NotLoggedIn, VisionError
 from launch_liftoff.testing import stub_jpeg
 from launch_liftoff.types import VisionBackend, VisionReply
 
+from ._procs import pid_alive
+
 FAKE_CHILD = r"""
 import json, os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
@@ -115,32 +117,6 @@ def _records(folder):
         except (OSError, ValueError):
             continue
     return found
-
-
-def pid_alive(pid):
-    if sys.platform == "win32":
-        # ``tasklist`` still lists a terminated process while any handle to it stays open, so ask
-        # for its exit code: a process that has ended has one, a live one reports STILL_ACTIVE.
-        import ctypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return False
-        try:
-            code = ctypes.c_ulong()
-            return (
-                bool(kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)))
-                and code.value == 259
-            )
-        finally:
-            kernel32.CloseHandle(ctypes.c_void_p(handle))
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
 
 
 def wait_until(check, seconds=60.0):  # an upper limit: it returns as soon as the check holds
