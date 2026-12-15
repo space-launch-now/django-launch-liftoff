@@ -1021,6 +1021,7 @@ def test_a_second_stall_while_the_first_catch_up_is_under_way_is_no_new_run(
     assert_on_the_wall_clock(watch, tolerance=1.5)
 
 
+# 260.0 is a control: the troughs are back at the base by then, so it passes on the old code too.
 @pytest.mark.parametrize("second_start", [190.0, 230.0, 260.0])
 def test_a_second_stall_60_to_130_s_into_a_slow_catch_up_is_no_new_run(caplog, second_start):
     # A hold of 30 s and a catch-up at 1.25 times real time (150 s): the troughs fall but stay

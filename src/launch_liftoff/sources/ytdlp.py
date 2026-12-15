@@ -386,6 +386,8 @@ class _SkipWatch:
         if t - self._since >= RUN_SETTLE_S:
             return True
         self._due_why = "cap"
+        # The total adds up over a whole episode: a long catch-up with several stalls whose suspect
+        # time sums to the cap forces a new run. That is rare, and the wait is still bounded.
         began = t if self._suspect_began is None else self._suspect_began
         return self.suspect and self._suspect_total + t - began >= AUDIO_SUSPECT_MAX_S
 
