@@ -39,7 +39,7 @@ import math
 import re
 import threading
 import wave
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Hashable, Iterator
 from datetime import datetime
 from typing import Any, NamedTuple
 
@@ -173,10 +173,14 @@ class FasterWhisperTranscriber:
         self._model: Any = None
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
-        self._run_memory = _RunMemory()
+        self._run_memory: dict[Hashable, _RunMemory] = {}  # one memory for each stream
 
-    def transcribe(self, clip: AudioClip) -> list[Segment]:
+    def transcribe(self, clip: AudioClip, *, stream: Hashable = None) -> list[Segment]:
         """The segments of ``clip``, timed from the start of the clip.
+
+        ``stream`` names the stream that the clip comes from. The run memory is kept for each
+        name, so one transcriber can serve several streams and the words of one never touch the
+        memory of another. Calls without a name share one memory.
 
         A call transcribes only the windows that an earlier call did not finish. A window
         counts as finished when the clip holds all of it; the last window of a clip that stops
@@ -190,7 +194,7 @@ class FasterWhisperTranscriber:
             raise LiftoffError(f"the transcriber needs {MODEL_RATE} Hz audio, not {rate} Hz")
         model = self._load()
         with self._state_lock:
-            memory = self._run_memory
+            memory = self._run_memory.setdefault(stream, _RunMemory())
             offset = memory.start_clip(clip.started_at, pcm)
             kept = [w for seg in memory.done for w in seg.words or ()]  # for the repeat check
             fresh: list[Segment] = []  # segments of the windows of this call
