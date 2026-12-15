@@ -352,3 +352,45 @@ def test_another_ending_gets_no_give_up_line(liftoff_settings):
     row(attempt=4, outcome="timeout", ended_at=NET + timedelta(minutes=1))
     sent, _ = notices(4)
     assert GIVE_UP not in sent[0].detail
+
+
+def test_a_kept_replay_row_gets_no_give_up_line_and_saves_nothing(liftoff_settings):
+    lost_rows(4)
+    row(attempt=5, ended_at=NET + timedelta(minutes=1), replay=True)
+    sent, _ = notices(5)
+    assert GIVE_UP not in sent[0].detail
+    assert "lost_streams" not in LiftoffDetection.objects.get(attempt=5).progress["extra"]["svc"]
+
+
+def test_a_cap_of_1_says_it_on_attempt_2(liftoff_settings):
+    liftoff_settings(STREAM_LOST_MAX_ATTEMPTS=1)
+    lost_rows(2)
+    sent, _ = notices(1, 2)
+    assert GIVE_UP not in sent[0].detail
+    assert "Stream lost 2 times." in sent[1].detail
+
+
+def test_a_run_broken_by_another_outcome_starts_again(liftoff_settings):
+    ended = NET + timedelta(minutes=1)
+    row(attempt=1, ended_at=ended)
+    row(attempt=2, ended_at=ended)
+    row(attempt=3, outcome="net_moved", ended_at=ended)
+    for n in (4, 5, 6, 7):
+        row(attempt=n, ended_at=ended)
+    sent, _ = notices(6, 7)
+    assert GIVE_UP not in sent[0].detail  # a run of 3 since the break
+    assert "Stream lost 4 times." in sent[1].detail  # a run of 4: the count starts after the break
+
+
+def test_rows_of_another_net_are_not_counted(liftoff_settings):
+    old = NET - timedelta(days=1)
+    ended = NET + timedelta(minutes=1)
+    row(attempt=1, ended_at=ended, net0=old)
+    row(attempt=2, ended_at=ended, net0=old)
+    for n in (3, 4, 5):
+        row(attempt=n, ended_at=ended)
+    sent, _ = notices(5)
+    assert GIVE_UP not in sent[0].detail  # 3 on this NET, 5 rows in all
+    row(attempt=6, ended_at=ended)
+    sent, _ = notices(6)
+    assert "Stream lost 4 times." in sent[0].detail

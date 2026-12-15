@@ -21,6 +21,7 @@ from launch_liftoff.errors import NotLive, StreamEnded, StreamError, StreamRefus
 from launch_liftoff.live_check import UPCOMING_RECHECK_S, check_live
 from launch_liftoff.models import LiftoffDetection
 from launch_liftoff.notify import (
+    STREAM_ENDED,
     breaker_active,
     is_replay,
     lost_stream_run,
@@ -55,7 +56,6 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 LEASED = "leased"  # the detail of a step that did not run because another watch holds the lease
-STREAM_ENDED = "stream_ended"
 _CAP_LOGGED: set[tuple[str, int]] = set()  # (launch key, attempt) already logged as capped
 
 

@@ -29,6 +29,8 @@ __all__ = [
     "retry_notification",
 ]
 
+STREAM_ENDED = "stream_ended"  # the outcome of a lost stream; attempts.py imports it
+
 NO_RESULT_REASONS = {
     "window_closed": "the window closed with no liftoff and no scrub",
     "budget": "the cost cap for this attempt was reached",
@@ -155,18 +157,18 @@ def lost_stream_run(key: str, net: datetime, cap: int, up_to: int | None = None)
     for found in rows:
         if is_replay(found):
             continue
-        if found.outcome != "stream_ended" or not _same_net(net, found):
+        if found.outcome != STREAM_ENDED or not _same_net(net, found):
             break
         run += 1
     return run
 
 
-def lost_stream_run_of(row: LiftoffDetection) -> int:
+def _lost_stream_run_of(row: LiftoffDetection) -> int:
     """How many live ``stream_ended`` rows in a row end at this one, for the NET the row stored
     (``net0``). 0 for a row that did not end ``stream_ended`` or has no stored NET. The notice of
     the row uses it to say that the cap was hit (``notify.finish_and_notify``)."""
     stored = svc_of(row).get("net0")
-    if row.outcome != "stream_ended" or not stored:
+    if row.outcome != STREAM_ENDED or not stored:
         return 0
     try:
         net = parse_iso(stored)
@@ -180,9 +182,9 @@ def lost_stream_run_of(row: LiftoffDetection) -> int:
 def _keep_lost_stream_count(row: LiftoffDetection) -> None:
     """Keep the run of lost streams on a ``stream_ended`` row, once, and whether it hit the cap
     (a cap of 0 turns the rule off, so it never does). The notice and a retry read it back."""
-    if row.outcome != "stream_ended" or LOST_STREAMS_KEY in svc_of(row):
+    if is_replay(row) or row.outcome != STREAM_ENDED or LOST_STREAMS_KEY in svc_of(row):
         return
-    run = lost_stream_run_of(row)
+    run = _lost_stream_run_of(row)
     if not run:
         return
     cap = conf.host_only("STREAM_LOST_MAX_ATTEMPTS")
