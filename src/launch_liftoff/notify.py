@@ -91,12 +91,35 @@ def _claim_and_send(
     return True
 
 
+def progress_of(row: LiftoffDetection | None) -> dict[str, Any]:
+    """The ``progress`` JSON of a row, ready to change: a copy that holds ``signals`` and ``extra``.
+
+    A modes row keeps only these two keys (a new row has no others; ``signals`` and ``extra`` are
+    the keys that the module and the host read). A row written before the change still holds the
+    keys of the removed rules engine (``mode``, ``tiles``, ``hold`` and the like): they are left
+    as they are, never read and never written back with a new value. It never raises: a
+    ``progress`` or an ``extra`` that is not a dict, or ``signals`` that is not a list or a tuple,
+    gives the empty shape."""
+    stored = row.progress if row is not None else None
+    data = dict(stored) if isinstance(stored, dict) else {}
+    signals = data.get("signals")
+    data["signals"] = list(signals) if isinstance(signals, (list, tuple)) else []
+    extra = data.get("extra")
+    data["extra"] = dict(extra) if isinstance(extra, dict) else {}
+    return data
+
+
 def extra_of(row: LiftoffDetection) -> dict[str, Any]:
-    return (row.progress or {}).get("extra") or {}
+    """``progress["extra"]`` of a row, read only; ``{}`` for a damaged row (see ``progress_of``).
+    No copy: the readers of a list of rows call it often."""
+    progress = row.progress
+    extra = progress.get("extra") if isinstance(progress, dict) else None
+    return extra if isinstance(extra, dict) else {}
 
 
 def svc_of(row: LiftoffDetection) -> dict[str, Any]:
-    return extra_of(row).get("svc") or {}
+    svc = extra_of(row).get("svc")
+    return svc if isinstance(svc, dict) else {}
 
 
 # What a watch keeps on its row so that a retry of a notice sends the same picture and lines. All
@@ -188,13 +211,10 @@ def _keep_lost_stream_count(row: LiftoffDetection) -> None:
     if not run:
         return
     cap = conf.host_only("STREAM_LOST_MAX_ATTEMPTS")
-    progress = dict(row.progress or {})
-    extra = dict(progress.get("extra") or {})
-    svc = dict(extra.get("svc") or {})
+    progress = progress_of(row)
+    svc = progress["extra"]["svc"] = dict(svc_of(row))
     svc[LOST_STREAMS_KEY] = run
     svc[CAP_HIT_KEY] = cap > 0 and run > cap
-    extra["svc"] = svc
-    progress["extra"] = extra
     row.progress = progress
     row.save(update_fields=["progress"])
 
@@ -216,7 +236,7 @@ def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Not
         event_seen_at=row.event_seen_at,
         stream_kind=row.stream_kind,
         lag_note=lag_note(seen, row.lag_s) if kind in ("liftoff", "scrub") else "",
-        signals=tuple((row.progress or {}).get("signals") or ()),
+        signals=tuple(progress_of(row)["signals"]),
         sheet=bytes(row.evidence_sheet) if row.evidence_sheet else None,
         detail=detail,
         reasons=tuple(extra_of(row).get(REASONS_KEY) or ()),

@@ -12,7 +12,8 @@ import pytest
 from launch_liftoff.engine import hook
 from launch_liftoff.engine.runner import MODEL_CALLS_KEY
 from launch_liftoff.models import LiftoffDetection
-from launch_liftoff.store import new_row, progress_of
+from launch_liftoff.notify import progress_of
+from launch_liftoff.store import new_row
 from tests.engine.test_runner_call_cap import CallingHarness, capped
 from tests.engine.test_runner_evidence import liftoff_launch
 

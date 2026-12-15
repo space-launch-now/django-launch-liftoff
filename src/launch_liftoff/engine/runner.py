@@ -27,7 +27,8 @@ and stops witnesses.
 A call has no level of its own (U29, D35): each call the runner takes goes into
 ``progress["extra"]["engine"]["calls"]`` with its kind, its frame time and the state of the light
 and motion wires at that time (the newest pulse at or before it: ``true``, ``false``, or ``null``
-when the wire never pulsed). The row of a liftoff keeps no confidence; a scrub keeps its level.
+when the wire never pulsed). The row of a liftoff and of a scrub keeps its level
+(``persist.liftoff_level``).
 The same pair goes to the columns ``wire_light`` and ``wire_motion`` of the call row (U32). The
 ``progress`` list stays on purpose: the table holds only the three kinds of ``CallKind``, and the
 list also keeps a call of any other kind (the ``wires_blind_exit`` note of the tree), which has no
@@ -856,6 +857,7 @@ class _Watch:
             model_calls=self._model_calls.count,
             call=ending.call,
             evidence=self._final_evidence(ending),
+            wires=self._wires.at(ending.call.at) if ending.call else None,
         )
         self._shutdown()  # the notice is out: close the writers before the tail
         self._close_truth(ending)
