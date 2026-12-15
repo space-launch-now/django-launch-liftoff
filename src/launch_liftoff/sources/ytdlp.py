@@ -263,13 +263,17 @@ class _SkipWatch:
     While a rise is watched and has not fallen yet, the audio may be a skip, and a clip would be
     stamped on the old time line: ``suspect`` says so, and the buffer gives no clip. Rises that
     keep coming (a stream at 0.8 times real time, or a small skip each 15 s) restart the wait
-    each time, so the decision is also forced ``AUDIO_SUSPECT_MAX_S`` after the first rise of the
-    episode (the rises since the troughs were last within ``AUDIO_SKIP_MIN_S`` of the older ones):
-    a new run starts, which is a forward jump like a skip. A fall and a rise again does not start
+    each time, so the decision is also forced when the time spent in the suspect state adds up to
+    ``AUDIO_SUSPECT_MAX_S``: a new run starts, which is a forward jump like a skip. The total
+    grows only while the state is suspect, and is cleared at a new run and when the troughs are
+    back within ``AUDIO_SKIP_MIN_S`` of the older ones. A fall and a rise again does not start
     the count again (Tasks#1975: a trough that falls and rises in step with the listens held the
-    clips back for ever). The audio is then without a clip for about that long at the most.
+    clips back for ever), and a long catch-up with a second stall in it is left alone (the time
+    since its first rise is no bound). The audio is without a clip for about ``AUDIO_SUSPECT_MAX_S``
+    divided by the share of time that it is suspect, at the most.
     ``observe`` logs one INFO line when the suspect state starts and one when it ends (its length
-    and why: ``settled``, ``cap`` or ``new run``).
+    and why: ``fell`` (a catch-up),
+    ``settled`` (the troughs are back at the base), ``cap`` or ``new run``).
 
     A lag that creeps up without a rise (a reader that is a little slow) shows as the trough
     over the first trough of the run: more than ``AUDIO_MAX_LAG_S`` of it starts a new run, so a
@@ -307,7 +311,7 @@ class _SkipWatch:
         self._floor: float | None = None  # the least trough since the rise began
         self._since = 0.0  # when the troughs last fell, or rose
         self._began = 0.0  # when the rise began, or rose again
-        self._suspect_since = 0.0  # the first rise of the episode: the cap counts from here
+        self._suspect_total = 0.0  # seconds spent suspect since the troughs left the base
         self._fell = False
         self._suspect_began: float | None = None  # when the suspect state started (a log line)
         self._now = 0.0  # the stream time of the newest ``observe``
@@ -316,6 +320,7 @@ class _SkipWatch:
     def reset(self) -> None:
         if self._suspect_began is not None:  # a new run (or a re-open) ends the suspect state
             self._end_suspect(self._now, "new run")
+        self._suspect_total = 0.0
         self._seen.clear()
         self._floor = None
         self._fell = False
@@ -347,13 +352,17 @@ class _SkipWatch:
             )
             self._suspect_began = t
         if self._suspect_began is not None and (due or not self.suspect):
-            self._end_suspect(t, self._due_why if due else "settled")
+            self._end_suspect(
+                t, self._due_why if due else "fell" if self._floor is not None else "settled"
+            )
+        if self._floor is None:  # the troughs are back at the base: a new episode
+            self._suspect_total = 0.0
         return due
 
     def _end_suspect(self, t: float, why: str) -> None:
-        logger.info(
-            "audio time suspect ended after %.0f s: %s", t - (self._suspect_began or t), why
-        )
+        length = t - (self._suspect_began or t)
+        logger.info("audio time suspect ended after %.0f s: %s", length, why)
+        self._suspect_total += length
         self._suspect_began = None
 
     def _step(self, t: float, position: int) -> bool:
@@ -377,7 +386,8 @@ class _SkipWatch:
         if t - self._since >= RUN_SETTLE_S:
             return True
         self._due_why = "cap"
-        return self.suspect and t - self._suspect_since >= AUDIO_SUSPECT_MAX_S
+        began = t if self._suspect_began is None else self._suspect_began
+        return self.suspect and self._suspect_total + t - began >= AUDIO_SUSPECT_MAX_S
 
     def _split(self, t: float) -> tuple[int, int]:
         """Where the window starts in ``_seen`` (the samples before it are older than it), and
@@ -401,10 +411,9 @@ class _SkipWatch:
         if self._floor is None:  # a rise begins: note where the audio after it starts
             self._jump = self._last_low(first, cut)
             self._floor, self._since, self._began, self._fell = top, t, t, False
-            self._suspect_since = t
         elif top > self._floor + AUDIO_SKIP_RISE_S:  # a second stall: the wait starts again
             self._floor, self._since, self._began = top, t, t
-            self._fell = False  # suspect again: the cap still counts from the first rise
+            self._fell = False  # suspect again; the cap adds up the suspect time
         elif top < self._floor - AUDIO_FALL_S:
             # The group that carries the rise falls by a segment as it arrives: no catch-up yet.
             self._floor, self._since = top, t

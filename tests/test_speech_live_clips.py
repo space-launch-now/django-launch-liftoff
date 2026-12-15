@@ -1021,6 +1021,22 @@ def test_a_second_stall_while_the_first_catch_up_is_under_way_is_no_new_run(
     assert_on_the_wall_clock(watch, tolerance=1.5)
 
 
+@pytest.mark.parametrize("second_start", [190.0, 230.0, 260.0])
+def test_a_second_stall_60_to_130_s_into_a_slow_catch_up_is_no_new_run(caplog, second_start):
+    # A hold of 30 s and a catch-up at 1.25 times real time (150 s): the troughs fall but stay
+    # over the older ones. A second stall 60, 100 or 130 s into it must not start a new run:
+    # the cap counts the time spent suspect, not the time since the first rise.
+    natural = segment_rhythm(5.0, 3)
+    windows = [(100.0, 130.0), (second_start, second_start + 12.0)]
+    sim = Sim(LUMP_S, delivery=hold_windows(natural, windows, 0.1))
+    watch = Watch(sim)
+    with caplog.at_level(logging.WARNING, logger=speech.__name__):
+        watch.run(5.0, 420.0)
+    assert sim.stream._pcm.runs == 1
+    assert not _lost_lines(caplog)
+    assert_on_the_wall_clock(watch, tolerance=1.5)
+
+
 def test_a_late_segment_is_no_skip(caplog):
     # a segment that comes 5 s late, with the next on time: the troughs rise and fall again
     sim = Sim(LUMP_S, delivery=hold_windows(segment_rhythm(5.0, 5), [(100.0, 105.0)], 0.03))
@@ -1130,12 +1146,21 @@ def _hold_and_burst(period_s, high_s, low_s, quiet_s=60):
     return lambda k: natural[k]
 
 
-def test_a_trough_that_falls_and_rises_again_and_again_cannot_hold_the_clips_back_for_ever():
+@pytest.mark.parametrize(
+    ("period_s", "begin_s", "suspect_s"), [(15, 75.0, 5), (15, 79.0, 5), (13, 77.0, 3)]
+)
+def test_a_trough_that_falls_and_rises_again_and_again_cannot_hold_the_clips_back_for_ever(
+    period_s, begin_s, suspect_s
+):
     # Tasks#1975: each rise that followed a fall started the 30 s cap again, so a listen that came
-    # in step with the rises (each 15 s, here) met a suspect state every time and got no clip.
-    sim = Sim(1.0, delivery=_hold_and_burst(15, 6.0, 4.0))
-    clips = _clips(sim, 15.0, 600.0, ask_s=30.0, begin_s=71.0)
-    assert _longest_gap(clips) <= ytdlp.AUDIO_SUSPECT_MAX_S + 15.0, _longest_gap(clips)
+    # in step with the rises met a suspect state every time and got no clip (525 s of 600 s).
+    # The cap now adds up the suspect time: the gap is at most the cap over the share of the time
+    # that the state is suspect (3 s of 13 at the least, as a fall counts 3 s after its rise), and
+    # the worst of these cases is 117 s.
+    sim = Sim(1.0, delivery=_hold_and_burst(period_s, 6.0, 4.0))
+    clips = _clips(sim, float(period_s), 700.0, ask_s=30.0, begin_s=begin_s)
+    bound = ytdlp.AUDIO_SUSPECT_MAX_S * period_s / suspect_s + period_s
+    assert _longest_gap(clips) <= bound, _longest_gap(clips)
     assert sim.stream._pcm.runs >= 2  # the cap started a new run
     _assert_no_time_changes_in_a_run(clips)
 
@@ -1147,6 +1172,17 @@ def _suspect_lines(caplog):
         for r in caplog.records
         if r.name == ytdlp.__name__ and "audio time suspect" in r.getMessage()
     ]
+
+
+def test_a_catch_up_logs_a_suspect_period_that_ends_with_the_fall_of_the_troughs(caplog):
+    sim = Sim(LUMP_S, delivery=hold_windows(segment_rhythm(5.0, 3), [(100.0, 130.0)], 0.1))
+    with caplog.at_level(logging.INFO, logger=ytdlp.__name__):
+        _clips(sim, 1.0, 330.0, ask_s=20.0)
+    ends = [line for line in _suspect_lines(caplog) if "ended" in line]
+    assert ends, _suspect_lines(caplog)
+    assert ends[0].endswith(": fell")
+    assert not [line for line in ends if line.endswith((": cap", ": new run"))]
+    assert sim.stream._pcm.runs == 1
 
 
 def test_a_late_segment_logs_when_the_suspect_state_starts_and_that_it_settled(caplog):
