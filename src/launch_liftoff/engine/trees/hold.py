@@ -1,15 +1,21 @@
-"""The ``HOLD`` tree (build unit U19; design D18, D21, D22, P23, P29, P30).
+"""The ``HOLD`` tree (build unit U19; design D18, D21, D22, P23, P29, P30; Tasks#1862).
 
 A pure function, ``hold_tree(window, mode, params)``. No Django import, no clock, no state, no
 thread. It never logs a pulse value or a quote, and it puts none in a call.
 
-Four things end a hold:
+A scrub is a notice first and a call second (Tasks#1862, ``scrub.py``). In ``HOLD`` with no scrub
+open, a called-off read gives ``Call(scrub_pending)`` and the watch stays in ``HOLD``: one read is
+never the scrub call. With a scrub open ("called, not confirmed") four things can end the hold:
 
-* a scrub (D18): a speech ``read`` with ``called_off`` gives ``Call(scrub)`` and ``SCRUBBED``.
-  The level is ``medium``; a text ``scrub_card`` in the same minute makes it ``high``;
-* the count is on again: the clock ``moving`` after a ``stopped`` (D21), or a spoken
-  ``resumed`` (P23), gives ``COUNTDOWN``;
-* the NET changes in the record (D22): ``EndWatch("net_moved")`` and the mode ``ENDED`` (P30);
+* a scrub is confirmed by a second signal: the words again in a later sentence, a scrub card in
+  the same minute, a NET move to another day, or the end of the broadcast. It gives
+  ``Call(scrub)`` and ``SCRUBBED``. The level is ``high`` when a signal that is not speech agrees
+  and ``medium`` when the second signal is the words again;
+* the count is on again: the clock ``moving`` after a ``stopped`` (D21), a spoken ``resumed``
+  (P23) or a slow look that says yes gives ``COUNTDOWN``. With a scrub open it also gives
+  ``Call(count_resumed)``, so the watch says that the scrub was a false alarm;
+* the NET changes in the record (D22): ``EndWatch("net_moved")`` and the mode ``ENDED`` (P30). A
+  move to another day while a scrub is open is the second signal and gives the scrub;
 * a slow look says yes (U23, P24, D36, guess G20): ``COUNTDOWN``, with no call. A climb is called
   only in ``COUNTDOWN`` (P34) and by two yes in a row (P6), so one slow yes only opens the mode
   where the look runs each second. The look witness of ``HOLD`` runs at ``hold_look_every_s``.
@@ -39,23 +45,31 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 
-from launch_liftoff.engine.actions import Action, Call, EndWatch, EnterMode
+from launch_liftoff.engine.actions import Action, EndWatch, EnterMode
 from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import COUNTDOWN, HOLD, SCRUBBED
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event
 from launch_liftoff.engine.table import TreeRegistry
+from launch_liftoff.engine.trees import scrub
 from launch_liftoff.engine.trees.countdown import LOOK_KIND, LOOK_WITNESS, YES_KEY
+from launch_liftoff.engine.trees.scrub import (
+    CALL_SCRUB,
+    LEVEL_HIGH,
+    LEVEL_MEDIUM,
+    SCRUB_CARD_WINDOW_S,
+    SPEECH_CALLED_OFF_KEY,
+    TEXT_SCRUB_CARD_KEY,
+    Pending,
+)
 from launch_liftoff.engine.trees.signals import (
     CLOCK_STOPPED_KIND,
     CLOCK_WITNESS,
     RECORD_WITNESS,
+    SIGNAL_CLOCK,
     SIGNAL_SPEECH,
-    SIGNAL_TEXT,
     SPEECH_READ_KIND,
     SPEECH_WITNESS,
-    TEXT_KIND,
-    TEXT_WITNESS,
 )
 
 __all__ = [
@@ -65,6 +79,9 @@ __all__ = [
     "LEVEL_HIGH",
     "LEVEL_MEDIUM",
     "SCRUB_CARD_WINDOW_S",
+    "SIGNAL_LOOK",
+    "SPEECH_CALLED_OFF_KEY",
+    "TEXT_SCRUB_CARD_KEY",
     "TREE_NAME",
     "hold_tree",
     "register",
@@ -74,23 +91,13 @@ __all__ = [
 TREE_NAME = "hold"
 
 # What the tree returns.
-CALL_SCRUB = "scrub"
 END_NET_MOVED = "net_moved"
-LEVEL_MEDIUM = "medium"
-LEVEL_HIGH = "high"
-
-# "In the same minute" (D18): a scrub card this close to the called-off words, before or after,
-# lifts the level. A guess: the design gives the word "minute" and no number. The decider keeps
-# events for 30 s unless the runner raises its ``late_limit_s``, so a card older than that is
-# gone from the window.
-SCRUB_CARD_WINDOW_S = 60.0
+SIGNAL_LOOK = "look"  # the signal name of a slow look that opens the count again
 
 # Witness names and kinds that U17 (signals.py) already holds are imported; the rest are new here.
 # The witnesses are other units; tests compare the names with them.
 CLOCK_MOVING_KIND = "moving"
 SPEECH_RESUMED_KEY = "resumed"
-SPEECH_CALLED_OFF_KEY = "called_off"
-TEXT_SCRUB_CARD_KEY = "scrub_card"
 RECORD_NET_KIND = "record.net"
 LOOK_SLOW_KEY = "slow"  # in the value of a look of the slow witness (look.SLOW_KEY)
 
@@ -132,25 +139,13 @@ def _flag(event: Event, witness: str, kind: str, key: str) -> bool:
     return _is(event, witness, kind) and event.pulse.value.get(key) is True
 
 
-def _scrub_exit(window: tuple[Event, ...], since: datetime | None) -> _Exit | None:
-    called = [
-        e
-        for e in window
-        if _flag(e, SPEECH_WITNESS, SPEECH_READ_KIND, SPEECH_CALLED_OFF_KEY) and _fresh(e, since)
-    ]
-    if not called:
+def _scrub_exit(window: tuple[Event, ...], found: Pending, mode: ModeState) -> _Exit | None:
+    """The scrub call, when a second signal confirms the scrub that is open."""
+    confirmed = scrub.confirmations(window, found, mode.calls)
+    if not confirmed:
         return None
-    first = min(called, key=lambda e: (e.pulse.frame_at, e.seq))
-    at = first.pulse.frame_at
-    carded = any(
-        _flag(e, TEXT_WITNESS, TEXT_KIND, TEXT_SCRUB_CARD_KEY)
-        and abs((e.pulse.frame_at - at).total_seconds()) <= SCRUB_CARD_WINDOW_S
-        for e in window
-    )
-    signals = (SIGNAL_SPEECH, SIGNAL_TEXT) if carded else (SIGNAL_SPEECH,)
-    level = LEVEL_HIGH if carded else LEVEL_MEDIUM
-    call = Call(CALL_SCRUB, at, signals, {"level": level})
-    return _Exit(at, _RANK_SCRUB, (call, EnterMode(SCRUBBED)))
+    call = scrub.scrub_call(found, confirmed)
+    return _Exit(confirmed[0].at, _RANK_SCRUB, (call, EnterMode(SCRUBBED)))
 
 
 def _net_exit(window: tuple[Event, ...], since: datetime | None) -> _Exit | None:
@@ -161,10 +156,10 @@ def _net_exit(window: tuple[Event, ...], since: datetime | None) -> _Exit | None
     return _Exit(first.pulse.frame_at, _RANK_NET, (EndWatch(END_NET_MOVED),))
 
 
-def _resume_times(window: tuple[Event, ...], since: datetime | None) -> list[datetime]:
-    """Frame times at which the count is on again, oldest first."""
+def _resume_times(window: tuple[Event, ...], since: datetime | None) -> list[tuple[datetime, str]]:
+    """Frame times at which the count is on again, oldest first, each with its signal name."""
     times = [
-        e.pulse.frame_at
+        (e.pulse.frame_at, SIGNAL_SPEECH)
         for e in window
         if _flag(e, SPEECH_WITNESS, SPEECH_READ_KIND, SPEECH_RESUMED_KEY) and _fresh(e, since)
     ]
@@ -176,22 +171,34 @@ def _resume_times(window: tuple[Event, ...], since: datetime | None) -> list[dat
     if stops:
         stopped_at = min(stops)
         times += [
-            e.pulse.frame_at
+            (e.pulse.frame_at, SIGNAL_CLOCK)
             for e in window
             if _is(e, CLOCK_WITNESS, CLOCK_MOVING_KIND) and e.pulse.frame_at > stopped_at
         ]
     return sorted(times)
 
 
-def _resume_exit(window: tuple[Event, ...], since: datetime | None) -> _Exit | None:
+def _count_on(at: datetime, signal: str, found: Pending | None) -> tuple[Action, ...]:
+    """The move back to ``COUNTDOWN``. With a scrub open it brings ``Call(count_resumed)``."""
+    if found is None:
+        return (EnterMode(COUNTDOWN),)
+    return (scrub.count_resumed_call(at, signal, found), EnterMode(COUNTDOWN))
+
+
+def _resume_exit(
+    window: tuple[Event, ...], since: datetime | None, found: Pending | None
+) -> _Exit | None:
     times = _resume_times(window, since)
     if not times:
         return None
-    return _Exit(times[0], _RANK_RESUME, (EnterMode(COUNTDOWN),))
+    at, signal = times[0]
+    return _Exit(at, _RANK_RESUME, _count_on(at, signal, found))
 
 
-def _look_exit(window: tuple[Event, ...], since: datetime | None) -> _Exit | None:
-    """The first slow look that says yes after the entry into the hold: ``COUNTDOWN``, no call.
+def _look_exit(
+    window: tuple[Event, ...], since: datetime | None, found: Pending | None
+) -> _Exit | None:
+    """The first slow look that says yes after the entry into the hold: ``COUNTDOWN``.
 
     Only a look marked ``slow`` counts: the slow witness runs in ``HOLD`` and nothing else makes
     that mark. "After" is strict: a look stamped at the entry frame is not newer than the hold
@@ -205,7 +212,7 @@ def _look_exit(window: tuple[Event, ...], since: datetime | None) -> _Exit | Non
     ]
     if not yes:
         return None
-    return _Exit(min(yes), _RANK_LOOK, (EnterMode(COUNTDOWN),))
+    return _Exit(min(yes), _RANK_LOOK, _count_on(min(yes), SIGNAL_LOOK, found))
 
 
 def hold_tree(
@@ -213,23 +220,27 @@ def hold_tree(
 ) -> list[Action]:
     """The decision tree of ``HOLD``: the earliest exit in the window, or ``[]``.
 
-    Returns ``[Call(scrub), EnterMode(SCRUBBED)]``, ``[EnterMode(COUNTDOWN)]`` (the count is on
-    again, or a slow look said yes) or ``[EndWatch("net_moved")]``. It returns nothing in any
-    other mode: a scrub call is possible only in ``HOLD`` (D18).
+    With no scrub open, a called-off read gives ``[Call(scrub_pending)]`` and nothing else (the
+    watch stays in ``HOLD``). Otherwise it returns ``[Call(scrub), EnterMode(SCRUBBED)]`` (a
+    second signal confirms an open scrub), ``[EnterMode(COUNTDOWN)]`` (the count is on again, or a
+    slow look said yes; with a scrub open also ``Call(count_resumed)`` first) or
+    ``[EndWatch("net_moved")]``. It returns nothing in any other mode.
     """
     if mode.name != HOLD:
         return []
     events = tuple(window)
-    exits = [
-        found
-        for found in (
-            _scrub_exit(events, mode.entered_at),
-            _net_exit(events, mode.entered_at),
-            _resume_exit(events, mode.entered_at),
-            _look_exit(events, mode.entered_at),
-        )
-        if found is not None
-    ]
+    found = scrub.pending(mode.calls)
+    if found is None:
+        started = scrub.pending_call_in_hold(events, mode)
+        if started:
+            return started
+    candidates = (
+        _scrub_exit(events, found, mode) if found is not None else None,
+        _net_exit(events, mode.entered_at),
+        _resume_exit(events, mode.entered_at, found),
+        _look_exit(events, mode.entered_at, found),
+    )
+    exits = [found_exit for found_exit in candidates if found_exit is not None]
     if not exits:
         return []
     return list(min(exits, key=lambda e: e.order).actions)

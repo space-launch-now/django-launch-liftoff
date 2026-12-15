@@ -7,6 +7,15 @@ It listens to the audio of the stream and puts out two kinds of pulse (witness `
 - ``read``: the strong model's read of the last minute of speech found a ``hold``, a
   ``resumed`` or a ``called_off`` (P31, see ``speech_read``). Speech never calls a liftoff (P5).
 
+A read starts for one of three reasons (Tasks#1862: a scrub can be said in any words, so the phrase
+list is a fast path and no gate): a listed phrase in new words; the timer (``timed_read_s``, 30 s
+after the last read, whatever the words say); or a request from the watch loop through
+``ReadTrigger`` when another witness sees something strange (the clock stops or goes away, a card
+shows, the record changes, T-0 passes with no liftoff). Every reason waits for new words: the
+same transcript gets the same answer, so a read of words that an earlier read held is skipped.
+Each read covers the last ``speech_window_s`` (60 s) and reads start at most 30 s apart while
+words come, so the reads leave no gap in the audio.
+
 Each listen asks for the audio since the last listen and an overlap (see ``CLIP_S``). Most of it
 is audio that the last listen saw, and the witness stores each stretch of speech once.
 
@@ -43,6 +52,7 @@ __all__ = [
     "OVERLAP_S",
     "READ_GAP_S",
     "SPEECH",
+    "ReadTrigger",
     "SpeechWitness",
     "find_countdowns",
     "speech_factory",
@@ -185,6 +195,34 @@ def _same_word(a: HeardWord, b: HeardWord) -> bool:
     return overlap > 0 and overlap >= _SAME_SPAN * max(lengths)
 
 
+class ReadTrigger:
+    """A hand from the watch loop to the speech witness: "read the transcript now".
+
+    The loop thread calls ``request`` when another witness sees something strange. The witness
+    attaches its own ``request_read`` while it runs. ``request`` never blocks and never raises: it
+    takes a lock for a moment, and the read itself runs on a thread of its own. With no witness
+    attached (it does not run, or has not started) a request does nothing.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._target: Callable[[str], None] | None = None
+
+    def attach(self, target: Callable[[str], None] | None) -> None:
+        with self._lock:
+            self._target = target
+
+    def request(self, reason: str) -> None:
+        with self._lock:
+            target = self._target
+        if target is None:
+            return
+        try:
+            target(reason)
+        except Exception as exc:  # a request is a hint: it must never stop the loop
+            logger.warning("speech read request failed: %s", type(exc).__name__)
+
+
 def _spawn(task: Callable[[], None]) -> None:
     thread = threading.Thread(target=task, name="liftoff-speech-read", daemon=True)
     thread.start()
@@ -202,7 +240,9 @@ class SpeechWitness(Witness):
     model for the read; only its strong tier is used and no picture is sent. ``now`` is the
     clock (inject it in tests). ``spawn`` runs a model read: the default starts a daemon thread
     so a slow model does not stop the listening; a test passes ``lambda task: task()``.
-    ``read_gap_s`` is the least time between the starts of two reads. ``on_heard`` is called
+    ``read_gap_s`` is the least time between the starts of two reads. ``timed_read_s`` is the
+    longest time between two reads while words come (``EngineParams.speech_timed_read_s``).
+    ``trigger`` is the ``ReadTrigger`` that the loop uses to ask for a read at once. ``on_heard`` is called
     after each listen that got a clip (also one that heard nothing) with the words the witness
     keeps (a copy, oldest first); the runner keeps them for the commentary of a notice. It runs
     on the witness thread and must not raise (a fault is logged and ignored). ``on_audio_end`` is
@@ -210,8 +250,10 @@ class SpeechWitness(Witness):
     the witness then stops, and logs one INFO line.
 
     A read starts when new words hold a hold, scrub or resume phrase (``speech_triggers``; a
-    liftoff phrase does not start one). A trigger that comes while a read is in flight, or
-    inside the gap, waits and starts the next read when both allow it.
+    liftoff phrase does not start one), when ``timed_read_s`` have passed since the last read, or
+    when the loop asks for one. A reason that comes while a read is in flight, or inside the gap,
+    waits and starts the next read when both allow it. No read starts with no word that an
+    earlier read has not held.
     """
 
     name = SPEECH
@@ -226,6 +268,8 @@ class SpeechWitness(Witness):
         now: Callable[[], datetime] | None = None,
         spawn: Callable[[Callable[[], None]], object] = _spawn,
         read_gap_s: float = READ_GAP_S,
+        timed_read_s: float | None = None,
+        trigger: ReadTrigger | None = None,
         clip_s: float = CLIP_S,
         listen_every_s: float | None = None,
         on_heard: Callable[[list[HeardWord]], None] | None = None,
@@ -243,6 +287,11 @@ class SpeechWitness(Witness):
         self._now = now or (lambda: datetime.now(UTC))
         self._spawn = spawn
         self._read_gap = timedelta(seconds=read_gap_s)
+        self._timed = timedelta(seconds=params.speech_timed_read_s if timed_read_s is None else timed_read_s)
+        self._trigger = trigger
+        self._emit: Emit | None = None
+        self._started_at: datetime | None = None  # the first listen: the first timed read waits
+        self._read_upto: datetime | None = None  # the newest word that the last read held
         self._clip_s = clip_s
         self._listen_every_s = (
             max(MIN_LISTEN_S, params.speech_chunk_s) if listen_every_s is None else listen_every_s
@@ -259,13 +308,33 @@ class SpeechWitness(Witness):
         self._last_read: datetime | None = None
 
     def run(self, emit: Emit, stop: threading.Event) -> None:
-        while not stop.is_set():
-            try:
-                self.step(emit)
-            except StreamEnded as exc:
-                self._audio_ended(str(exc))
-                return
-            stop.wait(self._listen_every_s)
+        self._emit = emit
+        if self._trigger is not None:
+            self._trigger.attach(self.request_read)
+        try:
+            while not stop.is_set():
+                try:
+                    self.step(emit)
+                except StreamEnded as exc:
+                    self._audio_ended(str(exc))
+                    return
+                stop.wait(self._listen_every_s)
+        finally:
+            if self._trigger is not None:
+                self._trigger.attach(None)
+            self._emit = None
+
+    def request_read(self, reason: str) -> None:
+        """Ask for a read now (the watch loop calls it, through ``ReadTrigger``, when another
+        witness sees something strange). The read starts when it is due: no read in flight, the
+        gap passed, new words held. A request that is not due yet waits for the next listen."""
+        logger.info("speech read requested: %s", reason[:40])
+        emit = self._emit
+        if emit is None:
+            with self._lock:
+                self._pending = True
+            return
+        self._start_read_if_due(emit, self._now(), triggered=True)
 
     def _audio_ended(self, reason: str) -> None:
         """The audio ended for good: log it once, and tell the host so a notice can say it."""
@@ -284,6 +353,8 @@ class SpeechWitness(Witness):
         or the transcriber gives one ``audio_error`` pulse.
         """
         listened_at = self._now()
+        if self._started_at is None:
+            self._started_at = listened_at
         try:
             clip = self._audio(self._clip_length(listened_at))
             heard = (
@@ -406,11 +477,19 @@ class SpeechWitness(Witness):
                 )
             )
 
+    def _timer_due(self, now: datetime) -> bool:
+        """True when ``timed_read_s`` have passed since the last read (or the first listen)."""
+        since = self._last_read or self._started_at
+        return since is not None and now - since >= self._timed
+
     def _start_read_if_due(self, emit: Emit, now: datetime, *, triggered: bool) -> None:
         with self._lock:
             self._pending = self._pending or triggered
+            newest = max((w.end for w in self._words), default=None)
+            new_words = newest is not None and (self._read_upto is None or newest > self._read_upto)
             due = (
-                self._pending
+                (self._pending or self._timer_due(now))
+                and new_words
                 and not self._in_flight
                 and (self._last_read is None or now - self._last_read >= self._read_gap)
             )
@@ -419,6 +498,7 @@ class SpeechWitness(Witness):
             self._pending = False
             self._in_flight = True
             self._last_read = now
+            self._read_upto = newest
             words = list(self._words)
         try:
             self._spawn(lambda: self._read(emit, words, now))

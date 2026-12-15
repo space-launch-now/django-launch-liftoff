@@ -24,6 +24,21 @@ SCRUB_PHRASES: tuple[str, ...] = (
     "aborted",
     "aborting",
     "window tomorrow",
+    # The plain misses (Tasks#1862): the list is a fast path, not a gate. The timed reads of the
+    # speech witness hear a scrub in any words, so this list need not be complete.
+    "won't launch",
+    "will not launch",
+    "not going to launch",
+    "not gonna launch",
+    "not launching",
+    "not going to fly",
+    "not gonna fly",
+    "no launch tonight",
+    "no launch this evening",
+    "call it for today",
+    "done for the day",
+    "done for tonight",
+    "scrubs",
 )
 
 # A hold is a pause, not a scrub. These never start a scrub check; they start a hold check.
@@ -95,7 +110,7 @@ def speech_triggers(text: str) -> set[str]:
 
     Hold phrases are cut out before the scrub search: a hold is a pause, not a scrub.
     """
-    lowered = text.lower()
+    lowered = text.lower().replace("’", "'")  # a curly apostrophe is a plain one
     found = {kind for kind, regex in _KINDS.items() if kind != "scrub" and regex.search(lowered)}
     if _SCRUB_RE.search(_HOLD_RE.sub(" ", lowered)):
         found.add("scrub")

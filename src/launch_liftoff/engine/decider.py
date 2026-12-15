@@ -15,8 +15,10 @@ What a tree must meet (the contract of units U15 to U19)
 * ``window`` is a tuple of every event the decider still holds, sorted by ``(frame_at, seq)``.
   The tree reads the whole window each time: it runs again on each new event, and a late event
   can change what the window shows.
-* ``mode`` is a ``ModeState``: the mode name, and the frame time of the event that moved the
-  watch into it (None for the start mode).
+* ``mode`` is a ``ModeState``: the mode name, the frame time of the event that moved the
+  watch into it (None for the start mode) and the calls the decider has returned so far. A tree
+  that needs a state that outlives the 30 s window ("a scrub was called and is not confirmed")
+  reads it from these calls.
 * ``params`` is the ``EngineParams`` the decider was made with.
 * It returns ``EnterMode``, ``Call`` and ``EndWatch`` objects, or nothing. It is a pure function
   of its three arguments: it reads no clock, keeps no state between runs, changes nothing it
@@ -34,7 +36,7 @@ import logging
 from bisect import insort
 from collections import deque
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from numbers import Real
 from typing import Protocol
@@ -66,10 +68,13 @@ class TreeError(ModeError):
 @dataclass(frozen=True)
 class ModeState:
     """The mode a tree runs in. ``entered_at`` is the frame time of the event that moved the
-    watch into this mode (None for the start mode)."""
+    watch into this mode (None for the start mode). ``calls`` is every call returned so far, in
+    order, with the ones of the same run before a mode change; the decider fills it for each tree
+    run, so a mode that a test builds by hand has none."""
 
     name: str
     entered_at: datetime | None = None
+    calls: tuple[Call, ...] = ()
 
 
 class Tree(Protocol):
@@ -230,7 +235,8 @@ class Decider:
                 break
             visited.add(mode.name)
             moved = False
-            for action in self._run_tree(row.tree, window, mode):
+            seen = (*self._calls, *new_calls)
+            for action in self._run_tree(row.tree, window, replace(mode, calls=seen)):
                 if isinstance(action, Call):
                     key = _call_key(action)
                     if key in self._issued or key in new_keys:
