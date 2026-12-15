@@ -541,4 +541,8 @@ def test_a_hold_before_the_first_checkpoint_keeps_the_list_on_resume(live, monke
     holds = [n for n in second.sent if n.kind == "hold"]
     assert len(holds) == 1
     kept = second.row().progress["extra"]["engine"]["mode_changes"]
-    assert kept[: len(before)] == before  # the saved list is kept, with its first times
+    # The saved list is kept with its first times; the resume adds only the real move out of the
+    # hold (the record's hold ends), and derives the move into HOLD again as no second entry.
+    assert kept[: len(before)] == before
+    assert [(c["from"], c["to"]) for c in kept[len(before) :]] == [("HOLD", "COUNTDOWN")]
+    assert [(c["from"], c["to"]) for c in kept].count(("PRE_LAUNCH", "HOLD")) == 1
