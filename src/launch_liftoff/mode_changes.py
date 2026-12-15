@@ -25,6 +25,7 @@ __all__ = [
     "MODE_CHANGES_KEY",
     "MODE_KIND",
     "append_change",
+    "is_repeat",
     "format_change",
     "make_change",
     "mode_change_lines",
@@ -55,6 +56,16 @@ def make_change(at: str, old: str, new: str, witness: str, kind: str) -> dict[st
         "cause": _CAUSES.get(kind, f"{witness} {kind}"),
         "by": f"{witness}/{kind}",
     }
+
+
+def is_repeat(changes: list[dict[str, str]], change: dict[str, str]) -> bool:
+    """True when ``change`` has the same ``from`` and ``to`` as the last one of ``changes``.
+
+    Safe to skip: two moves in a row of one watch never share both, because each move starts in
+    the mode the last one ended in. Only a resume from an older checkpoint derives a move again
+    (its time is later, so ``at`` is not compared).
+    """
+    return bool(changes) and all(changes[-1][name] == change[name] for name in ("from", "to"))
 
 
 def append_change(changes: list[dict[str, str]], change: dict[str, str]) -> None:

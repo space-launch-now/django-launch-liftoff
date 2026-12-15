@@ -216,6 +216,17 @@ def test_the_list_keeps_only_the_newest_changes():
     )
 
 
+def test_a_move_with_the_same_from_and_to_as_the_last_one_is_a_repeat():
+    first = mode_changes.make_change("2026-12-14T10:00:00+00:00", "A", "B", "w", "k")
+    later = mode_changes.make_change("2026-12-14T10:00:01+00:00", "A", "B", "w", "k")
+    back = mode_changes.make_change("2026-12-14T10:00:02+00:00", "B", "A", "w", "k")
+
+    assert not mode_changes.is_repeat([], first)
+    assert mode_changes.is_repeat([first], later)  # the time is not compared
+    assert not mode_changes.is_repeat([first], back)
+    assert not mode_changes.is_repeat([first, back], later)  # only the last entry counts
+
+
 def test_a_saved_list_that_is_damaged_is_cleaned_not_trusted():
     good = mode_changes.make_change("2026-12-14T10:00:00+00:00", "A", "B", "w", "k")
 
@@ -402,6 +413,14 @@ def test_a_watch_that_dies_before_the_hold_notice_makes_the_call_again_on_resume
     holds = [n for n in second.sent if n.kind == "hold"]
     assert len(holds) == 1
     assert " COUNTDOWN -> HOLD (launch record" in holds[0].mode_changes[-1]
+    # The resume derived the move again one second later: it is listed and logged once.
+    assert len([ln for ln in holds[0].mode_changes if "COUNTDOWN -> HOLD" in ln]) == 1
+    row_list = second.row().progress["extra"]["engine"]["mode_changes"]
+    assert [(c["from"], c["to"]) for c in row_list].count(("COUNTDOWN", "HOLD")) == 1
+    logged = LiftoffWitnessEvent.objects.filter(
+        detection=second.row(), witness="engine", value__from="COUNTDOWN", value__to="HOLD"
+    )
+    assert logged.count() == 1
 
 
 # --- Resume and bound at the runner -------------------------------------------------------------

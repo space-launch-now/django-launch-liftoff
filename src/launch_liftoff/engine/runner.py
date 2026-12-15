@@ -105,6 +105,7 @@ from launch_liftoff.mode_changes import (
     MODE_CHANGES_KEY,
     MODE_KIND,
     append_change,
+    is_repeat,
     make_change,
     saved_changes,
 )
@@ -1140,6 +1141,10 @@ class _Watch:
             new = ENDED if isinstance(action, EndWatch) else action.mode
             change = make_change(iso(pulse.frame_at), old, new, pulse.witness, pulse.kind)
             old = new
+            # Two moves in a row never share both modes in one watch (each starts where the last
+            # ended), so only a resume from an older checkpoint derives a move again: skip it.
+            if is_repeat(self._mode_changes, change):
+                continue
             append_change(self._mode_changes, change)
             event = self._sequencer.stamp(
                 Pulse(ENGINE_WITNESS, MODE_KIND, change, pulse.frame_at, pulse.arrived_at)
