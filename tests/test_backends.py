@@ -286,6 +286,13 @@ elif mode == "grandchild":
         fh.write(str(child.pid))
     os.replace(os.path.join(here, "grandchild.tmp"), os.path.join(here, "grandchild.pid"))
     time.sleep(60)
+elif mode == "spawner":
+    # Starts a process every few ms and notes its id, so one is always starting during a kill.
+    for _ in range(150):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(40)"])
+        with open(os.path.join(here, "spawned.txt"), "a") as fh:
+            fh.write(str(child.pid) + "\\n")
+    time.sleep(60)
 else:
     print(json.dumps({"type": "result", "is_error": False, "result": "{\\"climbing\\": true}"}))
 """
@@ -470,6 +477,37 @@ def test_claude_cli_vision_timeout_kills_the_whole_process_tree(stand_in, monkey
     while pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.1)
     assert not pid_alive(pid)
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows only: taskkill /T takes one snapshot of the tree; Linux kills the group",
+)
+def test_claude_cli_vision_timeout_kills_a_process_started_during_the_kill(stand_in, monkeypatch):
+    spawned = stand_in.dir / "spawned.txt"
+    real_kill_tree = claude_cli._kill_tree
+
+    def kill_while_it_spawns(proc):
+        deadline = time.monotonic() + 60
+        while not spawned.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        real_kill_tree(proc)
+
+    monkeypatch.setattr(claude_cli, "_kill_tree", kill_while_it_spawns)
+    survivors = []
+    try:
+        with pytest.raises(VisionError, match="timed out"):
+            stand_in("spawner", timeout=1.0).ask(b"", "p", "fast")
+        pids = [int(x) for x in spawned.read_text().split() if x.isdigit()]
+        assert pids
+        deadline = time.monotonic() + 10  # Windows ends a killed process late under load
+        while any(pid_alive(p) for p in pids) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        survivors = [p for p in pids if pid_alive(p)]
+        assert not survivors, f"{len(survivors)} of {len(pids)} processes outlived the kill"
+    finally:
+        for pid in survivors:  # only processes the stand-in started
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)
 
 
 @pytest.mark.django_db
