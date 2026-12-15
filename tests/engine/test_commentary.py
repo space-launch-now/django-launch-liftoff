@@ -23,8 +23,14 @@ from launch_liftoff.engine.commentary import (
 from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.engine.speech_read import HeardWord
 from launch_liftoff.engine.witnesses.speech import SpeechWitness
-from launch_liftoff.testing import FakeTranscriber, RecordedVision
-from launch_liftoff.types import AudioClip, Segment
+from launch_liftoff.testing import FakeLanguageTranscriber, FakeTranscriber, RecordedVision
+from launch_liftoff.types import (
+    LANGUAGE_ENGLISH,
+    LANGUAGE_NOT_ENGLISH,
+    AudioClip,
+    Segment,
+    SpokenLanguage,
+)
 from tests.engine.test_end_to_end import look
 from tests.engine.test_runner_evidence import FedLaunch
 from tests.helpers import NET, at
@@ -380,3 +386,123 @@ def test_a_fault_in_on_heard_never_stops_the_listening(caplog):
 
     assert "speech on_heard failed: RuntimeError" in caplog.text
     assert "no log today" not in caplog.text
+
+
+# --- The language of the commentary (Tasks#1973) ------------------------------------------------
+
+
+class LanguageLaunch(SpokenLaunch):
+    """A ``SpokenLaunch`` whose speech witness also reports a language verdict."""
+
+    def __init__(self, *args, language=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.language = language
+        self.on_language = None
+
+    def witnesses(self, ctx):
+        self.on_language = ctx.on_language
+        return super().witnesses(ctx)
+
+    def sleep(self, seconds):
+        if self.language is not None and self.on_language is not None:
+            self.on_language(self.language)
+            self.language = None
+        super().sleep(seconds)
+
+
+NOT_ENGLISH = SpokenLanguage(LANGUAGE_NOT_ENGLISH, "zh")
+
+
+def language_witness(transcriber, told):
+    clip = AudioClip(b"", NET - timedelta(seconds=30), 30.0, encoding="none")
+    return SpeechWitness(
+        lambda seconds: clip,
+        transcriber,
+        RecordedVision([]),
+        now=lambda: NET,
+        spawn=lambda task: task(),
+        on_language=told.append,
+    )
+
+
+def test_the_witness_reports_a_language_verdict_once_when_it_changes():
+    told = []
+    transcriber = FakeLanguageTranscriber(
+        [[Segment(20, 22, "one two")]], [SpokenLanguage(), NOT_ENGLISH]
+    )
+    witness = language_witness(transcriber, told)
+
+    witness.step(lambda pulse: None)
+    assert told == [] and witness.language == SpokenLanguage()
+    witness.step(lambda pulse: None)
+    witness.step(lambda pulse: None)
+
+    assert told == [NOT_ENGLISH] and witness.language == NOT_ENGLISH
+    assert len(transcriber.asked) == 3
+
+
+def test_a_transcriber_without_a_language_gives_unknown_and_no_log_line(caplog):
+    told = []
+    witness = language_witness(FakeTranscriber([[Segment(20, 22, "one two")]]), told)
+
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(3):
+            witness.step(lambda pulse: None)
+
+    assert told == [] and witness.language == SpokenLanguage()
+    assert [r for r in caplog.records if "language" in r.getMessage()] == []
+
+
+def test_a_fault_in_the_language_verdict_never_stops_the_listening(caplog):
+    class Broken(FakeTranscriber):
+        def spoken_language(self, stream=None):
+            raise RuntimeError("no verdict today")
+
+    told, out = [], []
+    witness = language_witness(Broken([[Segment(20, 22, "one two")]]), told)
+
+    with caplog.at_level(logging.WARNING):
+        witness.step(out.append)
+
+    assert "speech language verdict failed: RuntimeError" in caplog.text
+    assert "no verdict today" not in caplog.text and told == []
+
+
+def test_a_silent_audio_verdict_with_another_language_says_so_in_the_notice(liftoff_settings):
+    launch = LanguageLaunch(
+        -60,
+        {"look": [look(1, True), look(2, True)]},
+        words=say("good evening everyone", 1),
+        language=NOT_ENGLISH,
+    )
+
+    launch.run()
+
+    (notice,) = launch.sent
+    assert notice.speech_verdict == "silent"
+    assert notice.speech_note == "commentary is not English (Chinese)"
+    assert launch.row().progress["extra"]["speech"] == [
+        "silent",
+        "commentary is not English (Chinese)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("words", "language", "verdict"),
+    [
+        (say("and liftoff of the rocket", 1), NOT_ENGLISH, "agrees"),
+        (say("good evening everyone", 1), SpokenLanguage(LANGUAGE_ENGLISH, "en"), "silent"),
+        (say("good evening everyone", 1), SpokenLanguage(), "silent"),
+        (say("good evening everyone", 1), None, "silent"),
+    ],
+)
+def test_any_other_case_keeps_the_notice_note(liftoff_settings, words, language, verdict):
+    launch = LanguageLaunch(
+        -60, {"look": [look(1, True), look(2, True)]}, words=words, language=language
+    )
+
+    launch.run()
+
+    (notice,) = launch.sent
+    assert notice.speech_verdict == verdict
+    assert "not English" not in notice.speech_note
