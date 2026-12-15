@@ -38,6 +38,7 @@ from datetime import datetime, timedelta
 
 from launch_liftoff import conf
 from launch_liftoff.engine import statuses
+from launch_liftoff.engine.statuses import STATUS_IDS
 from launch_liftoff.models import LiftoffDetection, LiftoffTruth
 from launch_liftoff.types import LaunchSpec
 
@@ -47,30 +48,19 @@ logger = logging.getLogger(__name__)
 
 SOURCE = "host_model"  # way A: the host's model gives the edit time with the spec
 
-# The Launch Library status ids (guess G25), by the engine's name. "Payload Deployed" is not an
-# engine status, so it is listed by its Launch Library name.
-STATUS_IDS: dict[str, int] = {
-    statuses.GO_FOR_LAUNCH: 1,
-    statuses.TBD: 2,
-    statuses.SUCCESS: 3,
-    statuses.FAILURE: 4,
-    statuses.HOLD: 5,
-    statuses.IN_FLIGHT: 6,
-    statuses.PARTIAL_FAILURE: 7,
-    statuses.TBC: 8,
-    "Payload Deployed": 9,
-}
 _NAMES_BY_LOWER = {name.lower(): name for name in STATUS_IDS}
 # A status after liftoff: the change a liftoff call is waiting for.
 TAIL_STATUSES: frozenset[str] = frozenset(
     {statuses.IN_FLIGHT, statuses.SUCCESS, statuses.FAILURE, statuses.PARTIAL_FAILURE}
 )
 _NAME_MAX = 32  # LiftoffTruth.status_name
+_FAULT_LOG_EVERY = timedelta(minutes=1)  # a reader that keeps failing logs at most this often
 
 
 @dataclass(frozen=True)
 class TruthNote:
-    """A note for the log. ``detail`` is an exception class name, never a message."""
+    """A note for the log. ``detail`` is an exception class name, never a message. After the
+    first fault of a run, it also tells how many faults the note stands for."""
 
     kind: str
     detail: str = ""
@@ -109,6 +99,8 @@ class TruthTracker:
         self._last: LaunchSpec | None = None
         self._tail_until: datetime | None = None
         self._notes: list[TruthNote] = []
+        self._faults = 0  # faults since the last one that was logged
+        self._fault_logged_at: datetime | None = None
 
     # -- one snapshot -----------------------------------------------------------------------
 
@@ -186,17 +178,40 @@ class TruthTracker:
     def poll(self, reader: Callable[[], LaunchSpec | None], now: datetime) -> list[LiftoffTruth]:
         """Call the reader and observe what it gives.
 
-        A reader or a write that raises gives one ``truth_error`` note and no rows; the tracker
-        goes on. A reader that gives ``None`` is not an error. A naive ``now`` still raises.
+        A reader or a write that raises gives no rows and the tracker goes on. The first fault of
+        a run gives a ``truth_error`` note; a reader that keeps failing gives one more a minute,
+        with the count in ``detail``. A reader that gives ``None`` is not an error. A naive
+        ``now`` still raises.
         """
         _require_aware(now, "now")  # outside the try: a naive clock is a bug, not a read error
         try:
             spec = reader()
-            return [] if spec is None else self.observe(spec, now)
+            rows = [] if spec is None else self.observe(spec, now)
         except Exception as exc:
-            self._notes.append(TruthNote("truth_error", type(exc).__name__))
-            logger.warning("truth tracker read failed: %s", type(exc).__name__)
+            self._note_fault(exc, now)
             return []
+        # A read that works ends the run: the next fault logs at once and counts from one.
+        self._fault_logged_at = None
+        self._faults = 0
+        return rows
+
+    def _note_fault(self, exc: Exception, now: datetime) -> None:
+        """Log the first fault of a run, then one line a minute with the count since the last.
+
+        Faults held back after the last logged line (up to 59 s of them) get no closing line when
+        the tail ends. The count mixes fault types when the type changes inside a run; the line
+        names the type of the fault that is logged.
+        """
+        self._faults += 1
+        last = self._fault_logged_at
+        if last is not None and now - last < _FAULT_LOG_EVERY:
+            return
+        name = type(exc).__name__
+        count, self._faults = self._faults, 0
+        self._fault_logged_at = now
+        detail = name if count == 1 else f"{name} x{count}"
+        self._notes.append(TruthNote("truth_error", detail))
+        logger.warning("truth tracker read failed: %s", detail)
 
     def take_notes(self) -> list[TruthNote]:
         """The notes since the last call, oldest first."""

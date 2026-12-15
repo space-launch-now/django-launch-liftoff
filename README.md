@@ -283,6 +283,16 @@ them in the host's `LAUNCH_LIFTOFF` dict; they change with a restart. Read them 
 `conf.host_only(name)`. A value of the wrong type or a negative one is not an error: the default
 is used and one WARNING with the setting name goes to the log.
 
+### Scheduled commands
+
+- `python manage.py liftoff_score <id>... [--launch-key KEY] [--all] [--rule RULE] [--decider NAME]`
+  scores detections again, for example after a rule change. The default rule and decider are the
+  live ones; a new `--rule` adds score rows and keeps the old rule's rows. Name ids, a launch
+  key or `--all`.
+- `python manage.py liftoff_prune_events` deletes the witness events older than `EVENT_LOG_DAYS`
+  and prints the count. The module has no scheduler: run it from the host's own (for example once
+  a day). Calls, truth rows and scores stay.
+
 ## How a liftoff, a scrub and a hold are decided
 
 The `modes` engine decides (see "The modes engine" below for its modes, witnesses and calls). In
