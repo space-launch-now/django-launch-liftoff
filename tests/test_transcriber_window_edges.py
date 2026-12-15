@@ -339,3 +339,18 @@ def test_two_streams_through_one_transcriber_give_what_each_gives_alone():
             together[base].append(listen(shared, base, end))
     assert together == alone
     assert all(any(t == "go" for call in calls for _, t in call) for calls in together.values())
+
+
+def test_the_newest_streams_are_kept_and_an_old_one_that_comes_back_starts_clean():
+    cap = 3
+    spoken = [(k + 0.7, k + 1.3, f"w{k}") for k in range(15)]
+    model = EdgeModel(spoken)
+    transcriber = FasterWhisperTranscriber(lambda: model, max_streams=cap)
+    first = heard(transcriber.transcribe(timed_clip(0, 12), stream="s0"))
+    for name in ("s1", "s2", "s3"):  # one more than the cap: s0 is the oldest and goes
+        transcriber.transcribe(timed_clip(0, 12), stream=name)
+    assert list(transcriber._run_memory) == ["s1", "s2", "s3"]
+    again = heard(transcriber.transcribe(timed_clip(0, 12), stream="s0"))
+    assert again == first  # a clean run gives what the first run gave
+    assert len(transcriber._run_memory) == cap
+    assert "s1" not in transcriber._run_memory  # the oldest of the rest went in its turn

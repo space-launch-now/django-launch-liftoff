@@ -6,7 +6,7 @@ these names.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -274,7 +274,10 @@ class VisionBackend(Protocol):
 
 @runtime_checkable
 class Transcriber(Protocol):
-    def transcribe(self, clip: AudioClip) -> list[Segment]: ...
+    def transcribe(self, clip: AudioClip, *, stream: Hashable = None) -> list[Segment]:
+        """The segments of ``clip``. ``stream`` names the stream of the clip, so a transcriber
+        that keeps state between calls can keep it for each stream."""
+        ...
 
 
 @dataclass

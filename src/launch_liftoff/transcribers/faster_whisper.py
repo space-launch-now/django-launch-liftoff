@@ -39,6 +39,7 @@ import math
 import re
 import threading
 import wave
+from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterator
 from datetime import datetime
 from typing import Any, NamedTuple
@@ -61,6 +62,9 @@ DEFAULT_SIZE = "tiny"
 # The same word from two windows (same text, starts within this gap) counts once. A zone seam
 # rarely needs it: it stays as a guard for a window that hears a word twice.
 DEDUPE_S = 0.3
+# The run memories kept at once, one for each stream. The least recently used goes first, so a
+# process that runs for days does not grow without end; a stream that comes back starts clean.
+MAX_STREAMS = 8
 
 # faster-whisper reads a numpy array as 16 kHz mono; it cannot resample an array.
 MODEL_RATE = 16000
@@ -159,6 +163,7 @@ class FasterWhisperTranscriber:
         window_s: float = WINDOW_S,
         step_s: float = STEP_S,
         dedupe_s: float = DEDUPE_S,
+        max_streams: int = MAX_STREAMS,
     ):
         if window_s <= 0 or step_s <= 0:
             raise ValueError("window_s and step_s must be above 0")
@@ -170,10 +175,11 @@ class FasterWhisperTranscriber:
         # that do not overlap have no edge to keep away from.
         self._margin = max(0.0, (window_s - step_s) / 2)
         self._dedupe_s = dedupe_s
+        self._max_streams = max(1, max_streams)
         self._model: Any = None
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
-        self._run_memory: dict[Hashable, _RunMemory] = {}  # one memory for each stream
+        self._run_memory: OrderedDict[Hashable, _RunMemory] = OrderedDict()  # least recent first
 
     def transcribe(self, clip: AudioClip, *, stream: Hashable = None) -> list[Segment]:
         """The segments of ``clip``, timed from the start of the clip.
@@ -194,7 +200,7 @@ class FasterWhisperTranscriber:
             raise LiftoffError(f"the transcriber needs {MODEL_RATE} Hz audio, not {rate} Hz")
         model = self._load()
         with self._state_lock:
-            memory = self._run_memory.setdefault(stream, _RunMemory())
+            memory = self._memory_for(stream)
             offset = memory.start_clip(clip.started_at, pcm)
             kept = [w for seg in memory.done for w in seg.words or ()]  # for the repeat check
             fresh: list[Segment] = []  # segments of the windows of this call
@@ -220,6 +226,14 @@ class FasterWhisperTranscriber:
                     fresh = [*final, *tail]
             memory.end_clip(offset, pcm)
             return _from_clip([*memory.done, *fresh], offset)
+
+    def _memory_for(self, stream: Hashable) -> _RunMemory:
+        """The run memory of ``stream``; the least recently used one goes past ``max_streams``."""
+        memory = self._run_memory.pop(stream, None) or _RunMemory()
+        self._run_memory[stream] = memory  # now the newest
+        while len(self._run_memory) > self._max_streams:
+            self._run_memory.popitem(last=False)
+        return memory
 
     def _window_segments(
         self,

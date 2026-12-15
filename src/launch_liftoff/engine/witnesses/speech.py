@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 
@@ -235,6 +236,10 @@ class SpeechWitness(Witness):
         self._on_audio_end = on_audio_end
         self._audio = audio
         self._transcriber = transcriber
+        # The name of this witness's stream for the transcriber, which keeps one run memory per
+        # name. A random id is unique in every process, so two witnesses (two streams of one
+        # watch, or two watches) never share a name, and a new witness starts a clean run.
+        self._stream = uuid.uuid4().hex
         self._now = now or (lambda: datetime.now(UTC))
         self._spawn = spawn
         self._read_gap = timedelta(seconds=read_gap_s)
@@ -281,7 +286,11 @@ class SpeechWitness(Witness):
         listened_at = self._now()
         try:
             clip = self._audio(self._clip_length(listened_at))
-            heard = words_from_segments(clip, self._transcriber.transcribe(clip)) if clip else []
+            heard = (
+                words_from_segments(clip, self._transcriber.transcribe(clip, stream=self._stream))
+                if clip
+                else []
+            )
             new = self._remember(heard)
         except StreamEnded:
             raise
