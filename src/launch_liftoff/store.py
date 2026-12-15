@@ -9,7 +9,7 @@ from typing import Any
 from django.db import transaction
 
 from launch_liftoff.models import LiftoffDetection
-from launch_liftoff.notify import finish_and_notify, svc_of
+from launch_liftoff.notify import finish_and_notify, progress_of, svc_of
 from launch_liftoff.timeutil import iso
 from launch_liftoff.types import (
     Deps,
@@ -21,24 +21,6 @@ from launch_liftoff.types import (
 
 LEASE_MIN_S = 180.0
 EVIDENCE_KEEP = 20
-
-
-def progress_of(row: LiftoffDetection | None) -> dict[str, Any]:
-    """The ``progress`` JSON of a row, ready to change: a copy that holds ``signals`` and ``extra``.
-
-    A modes row keeps only these two keys (a new row has no others; ``signals`` and ``extra`` are
-    the keys that the module and the host read). A row written before the change still holds the
-    keys of the removed rules engine (``mode``, ``tiles``, ``hold`` and the like): they are left
-    as they are, never read and never written back with a new value. It never raises: a
-    ``progress`` or an ``extra`` that is not a dict, or ``signals`` that is not a list or a tuple,
-    gives the empty shape."""
-    stored = row.progress if row is not None else None
-    data = dict(stored) if isinstance(stored, dict) else {}
-    signals = data.get("signals")
-    data["signals"] = list(signals) if isinstance(signals, (list, tuple)) else []
-    extra = data.get("extra")
-    data["extra"] = dict(extra) if isinstance(extra, dict) else {}
-    return data
 
 
 def round_money(value: Decimal) -> Decimal:

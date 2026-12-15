@@ -107,7 +107,9 @@ def run(directory, *extra, backend=BACKEND):
 
 
 def field(text: str, name: str) -> str:
-    return re.search(rf"^{name}: (.*)$", text, re.M).group(1)
+    value = re.search(rf"^{name}: (.*)$", text, re.M).group(1)
+    # The outcome line of a liftoff or a scrub ends with its level, "liftoff (medium)".
+    return re.sub(r" \((medium|high)\)$", "", value) if name == "outcome" else value
 
 
 def call_lines(text: str) -> list[str]:
