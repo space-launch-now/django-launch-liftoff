@@ -1,7 +1,9 @@
 """Parse the model's JSON replies (plan 7 and 9). Junk raises ``VisionError``.
 
-``parse_frame`` reads the one-frame reply of ``prompts.fast_frame_prompt`` (the look, clock and
-text witnesses); ``parse_speech_call`` reads the reply of ``prompts.transcript_prompt``.
+``parse_frame`` reads the one-frame reply of ``prompts.fast_frame_prompt`` (the clock witness) and
+of ``engine.prompts_text.text_frame_prompt`` (the text witness); the card fields (``overlay_text``,
+``scrub_card``, ``hold_card``) are optional and read as empty or false when missing.
+``parse_speech_call`` reads the reply of ``prompts.transcript_prompt``.
 """
 
 from __future__ import annotations

@@ -1,8 +1,8 @@
 """Prompt text for the vision backends (plan 7, 9 and 14).
 
 The Render clip check owned the first form of these (plan 14). After this build the module
-owns the text. Every prompt asks for JSON only, and ``parse`` reads the reply. The look
-and clock witnesses use ``fast_frame_prompt``; the speech read uses ``transcript_prompt``.
+owns the text. Every prompt asks for JSON only, and ``parse`` reads the reply. Only the clock
+witness uses ``fast_frame_prompt``; the speech read uses ``transcript_prompt``.
 """
 
 from __future__ import annotations
