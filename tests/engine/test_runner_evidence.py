@@ -291,7 +291,9 @@ def test_the_log_tells_the_watch_the_modes_the_call_and_the_end(live, caplog):
     assert "watch start: launch launch-1 attempt 1 in mode PRE_LAUNCH" in lines
     assert any(
         re.fullmatch(
-            r"stream bound: launch launch-1 attempt 1, youtube stream, witnesses clock,speech,stream_live", m
+            r"stream bound: launch launch-1 attempt 1, youtube stream, "
+            r"witnesses clock,speech,stream_live",
+            m,
         )
         for m in lines
     )
