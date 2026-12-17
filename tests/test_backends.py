@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -277,6 +278,13 @@ if mode == "token_cut_in_stderr":  # the last 300 characters start inside the to
 if mode == "token_cut_in_result":  # the first 300 characters end inside the token
     print(json.dumps({"type": "result", "is_error": True, "result": ". " * 145 + token}))
     sys.exit(0)
+if mode == "key_as_output":
+    print("unexpected: sk-abcdefghijklmnop")
+    sys.exit(0)
+if mode == "key_cut_in_result":  # the first 300 characters end inside a key that is not the token
+    result = ". " * 145 + "sk-abcdefghijklmnop"
+    print(json.dumps({"type": "result", "is_error": True, "result": result}))
+    sys.exit(0)
 if mode == "garbage":
     print("this is not json")
 elif mode == "is_error":
@@ -293,7 +301,8 @@ elif mode == "list":
     print(json.dumps([{"type": "result", "is_error": False, "result": "from a list"}]))
 elif mode == "grandchild":
     # A grandchild keeps the pipes open and outlives the parent unless the whole tree is killed.
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    # It sleeps far longer than any test waits for its end, so only a kill can end it in time.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
     with open(os.path.join(here, "grandchild.tmp"), "w") as fh:
         fh.write(str(child.pid))
     os.replace(os.path.join(here, "grandchild.tmp"), os.path.join(here, "grandchild.pid"))
@@ -321,7 +330,12 @@ def stand_in(tmp_path):
 
     build.record = lambda: json.loads((tmp_path / "record.json").read_text())
     build.dir = tmp_path
-    return build
+    yield build
+    pid_file = tmp_path / "grandchild.pid"
+    if pid_file.exists():  # a failed test must not leave the sleeper: end only that process
+        pid = int(pid_file.read_text())
+        if pid_alive(pid):
+            os.kill(pid, signal.SIGTERM)
 
 
 def test_claude_cli_vision_runs_the_documented_command_scoped_and_locked_down(stand_in):
@@ -737,3 +751,56 @@ def test_ask_claude_timeout_kills_the_whole_process_tree(ask, stand_in, monkeypa
     while pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.1)
     assert not pid_alive(pid)
+
+
+def test_ask_claude_gives_the_child_its_own_process_group(ask, monkeypatch):
+    real_popen, started = subprocess.Popen, []
+
+    def spy(argv, **kwargs):
+        started.append(kwargs)
+        return real_popen(argv, **kwargs)
+
+    monkeypatch.setattr(claude_cli.subprocess, "Popen", spy)
+    ask()
+    [options] = started
+    if sys.platform == "win32":
+        assert options.get("creationflags", 0) & subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        assert options.get("start_new_session") is True
+
+
+def test_ask_claude_scrubs_the_log_before_it_cuts_it(ask, caplog):
+    with caplog.at_level("DEBUG", logger="launch_liftoff.backends.claude_cli"):
+        with pytest.raises(VisionError, match="reported an error"):
+            ask("key_cut_in_result")
+    assert "<removed>" in caplog.text
+    assert "sk-abc" not in caplog.text
+
+
+def test_ask_claude_logs_the_output_of_a_non_zero_exit_scrubbed(ask, caplog):
+    with caplog.at_level("DEBUG", logger="launch_liftoff.backends.claude_cli"):
+        with pytest.raises(VisionError, match="exit 3"):
+            ask("fail")
+    assert "not signed in, key <removed>" in caplog.text
+    assert "sk-abc" not in caplog.text
+
+
+def test_ask_claude_error_for_output_that_is_not_json_holds_none_of_it(ask):
+    with pytest.raises(VisionError, match="Unreadable output") as caught:
+        ask("key_as_output")
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    shown = "".join(traceback.format_exception(caught.value)) + repr(caught.value)
+    assert "unexpected" not in shown and "sk-abc" not in shown
+
+
+def test_ask_claude_timeout_error_keeps_no_child_output(monkeypatch):
+    class Stuck:  # on Linux the real ``TimeoutExpired`` carries what was read so far
+        def communicate(self, timeout):
+            raise subprocess.TimeoutExpired("claude", timeout, output=b"heard", stderr=b"warned")
+
+    monkeypatch.setattr(claude_cli, "_start", lambda *args, **kwargs: Stuck())
+    monkeypatch.setattr(claude_cli, "_kill_tree", lambda proc: None)
+    with pytest.raises(VisionError, match="timed out") as caught:
+        claude_cli.ask_claude("p", system="s")
+    cause = caught.value.__cause__
+    assert cause.output is None and cause.stderr is None

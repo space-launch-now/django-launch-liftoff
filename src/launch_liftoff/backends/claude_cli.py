@@ -101,13 +101,11 @@ def read_rule(folder: str) -> str:
     return f"Read(/{path.rstrip('/')}/**)"
 
 
-def _without_token(text: str) -> str:
-    token = os.environ.get(TOKEN_ENV)
-    return text.replace(token, "<removed>") if token else text
-
-
 def _scrub(text: str) -> str:
-    return _KEY_LIKE.sub("<removed>", _without_token(text))
+    token = os.environ.get(TOKEN_ENV)
+    if token:
+        text = text.replace(token, "<removed>")
+    return _KEY_LIKE.sub("<removed>", text)
 
 
 @functools.lru_cache(maxsize=1)
@@ -294,6 +292,7 @@ def _run(argv: list[str], folder: str, timeout: float) -> str:
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
+        exc.output = exc.stderr = None  # on Linux they hold what the child had printed
         _kill_tree(proc)
         try:
             proc.communicate(timeout=KILL_GRACE_S)
@@ -311,9 +310,8 @@ def _run(argv: list[str], folder: str, timeout: float) -> str:
     return out
 
 
-def _result_text(output: str) -> str:
-    """The ``result`` text of the command's JSON output (which may sit in a code fence)."""
-    data = extract_json(output)
+def _result_text(data: Any) -> str:
+    """The ``result`` text of the command's parsed JSON output."""
     if isinstance(data, list):  # a verbose run prints a list of events; the result is last
         data = next(
             (x for x in reversed(data) if isinstance(x, dict) and x.get("type") == "result"),
@@ -361,8 +359,11 @@ def ask_claude(
             stdout = _run(argv, d, timeout)
     except (OSError, ValueError) as exc:  # no folder, or a null byte in an argument
         raise VisionError(f"claude command could not run: {type(exc).__name__}") from exc
-    # An "is not JSON" error quotes the output, so the token leaves the output first.
-    return _result_text(_without_token(stdout))
+    try:
+        data = extract_json(stdout)  # it may sit in a code fence
+    except VisionError:  # its message quotes the output: drop it, and chain nothing to ours
+        data = None
+    return _result_text(data)
 
 
 class ClaudeCliVision:
@@ -395,7 +396,8 @@ class ClaudeCliVision:
                     fh.write(image)
                 text = f"{prompt}\n\nThe picture is the file {path}. Read it with the Read tool."
             stdout = _run(self._argv(text, d), d, self.timeout)
-        return VisionReply(text=_result_text(stdout), tokens_in=0, tokens_out=0, model=self.model)
+        reply = _result_text(extract_json(stdout))
+        return VisionReply(text=reply, tokens_in=0, tokens_out=0, model=self.model)
 
     def _argv(self, text: str, folder: str) -> list[str]:
         return [
