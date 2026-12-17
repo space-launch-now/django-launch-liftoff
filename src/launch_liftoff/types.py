@@ -69,7 +69,11 @@ StreamKind = Literal["youtube", "x"]
 Tier = Literal["fast", "strong"]
 Mode = Literal["far", "close"]
 Confidence = Literal["high", "medium"]
-NotificationKind = Literal["liftoff", "scrub", "hold", "no_result"]
+# ``scrub_pending`` and ``count_resumed`` (Tasks#1862) are notice forms only: a type, no stored
+# choice. They ride on a hold event row (``notify.EVENT_NOTICES_KEY`` tells them apart).
+NotificationKind = Literal[
+    "liftoff", "scrub", "hold", "no_result", "scrub_pending", "count_resumed"
+]
 # The Render vocabulary (plan section 14). When unsure the model answers "ignition".
 TileState = Literal["none", "pad", "ignition", "rising", "flying"]
 TILE_STATES: tuple[str, ...] = ("none", "pad", "ignition", "rising", "flying")

@@ -37,7 +37,7 @@ from launch_liftoff.engine import commentary
 from launch_liftoff.engine.feeds import pick_spaced
 from launch_liftoff.engine.pulses import Event
 from launch_liftoff.engine.speech_read import HeardWord
-from launch_liftoff.engine.trees import countdown, hold, signals
+from launch_liftoff.engine.trees import countdown, hold, scrub, signals
 from launch_liftoff.timeutil import to_utc
 from launch_liftoff.types import Frame
 
@@ -215,9 +215,9 @@ def _signal_events(
     """The pulses behind a hold or a scrub, among the signals the call names.
 
     A hold: the hold signals within ``signals.SAME_SECOND_S`` of the call time (the second that
-    the hold rule groups into one call). A scrub: the called-off speech and the scrub card within
-    ``hold.SCRUB_CARD_WINDOW_S`` of it."""
-    if call_kind == hold.CALL_SCRUB:
+    the hold rule groups into one call). A scrub, or a scrub that is not confirmed (Tasks#1862):
+    the called-off speech and the scrub card within ``hold.SCRUB_CARD_WINDOW_S`` of it."""
+    if call_kind in (hold.CALL_SCRUB, scrub.CALL_SCRUB_PENDING):
         return [
             e
             for e in events

@@ -249,12 +249,12 @@ class SpeechWitness(Witness):
     so a slow model does not stop the listening; a test passes ``lambda task: task()``.
     ``read_gap_s`` is the least time between the starts of two reads. ``timed_read_s`` is the
     longest time between two reads while words come (``EngineParams.speech_timed_read_s``).
-    ``trigger`` is the ``ReadTrigger`` that the loop uses to ask for a read at once. ``on_heard`` is called
-    after each listen that got a clip (also one that heard nothing) with the words the witness
-    keeps (a copy, oldest first); the runner keeps them for the commentary of a notice. It runs
-    on the witness thread and must not raise (a fault is logged and ignored). ``on_audio_end`` is
-    called once, with the cause, when the audio source says it ended for good (``StreamEnded``);
-    the witness then stops, and logs one INFO line.
+    ``trigger`` is the ``ReadTrigger`` that the loop uses to ask for a read at once. ``on_heard``
+    is called after each listen that got a clip (also one that heard nothing) with the words the
+    witness keeps (a copy, oldest first); the runner keeps them for the commentary of a notice.
+    It runs on the witness thread and must not raise (a fault is logged and ignored).
+    ``on_audio_end`` is called once, with the cause, when the audio source says it ended for good
+    (``StreamEnded``); the witness then stops, and logs one INFO line.
 
     A read starts when new words hold a hold, scrub or resume phrase (``speech_triggers``; a
     liftoff phrase does not start one), when ``timed_read_s`` have passed since the last read, or
@@ -297,7 +297,9 @@ class SpeechWitness(Witness):
         self._now = now or (lambda: datetime.now(UTC))
         self._spawn = spawn
         self._read_gap = timedelta(seconds=read_gap_s)
-        self._timed = timedelta(seconds=params.speech_timed_read_s if timed_read_s is None else timed_read_s)
+        self._timed = timedelta(
+            seconds=params.speech_timed_read_s if timed_read_s is None else timed_read_s
+        )
         self._trigger = trigger
         self._emit: Emit | None = None
         self._started_at: datetime | None = None  # the first listen: the first timed read waits

@@ -55,6 +55,7 @@ __all__ = [
     "confirmations",
     "count_resumed_call",
     "first_called_off",
+    "net_to_another_day",
     "pending",
     "pending_call_in_hold",
     "pending_rule",
@@ -180,7 +181,7 @@ def _is_scrub_card(event: Event) -> bool:
     )
 
 
-def _net_to_another_day(event: Event) -> bool:
+def net_to_another_day(event: Event) -> bool:
     """True for a ``record.net`` pulse that puts the NET on another UTC day than the old NET."""
     pulse = event.pulse
     if pulse.witness != RECORD_WITNESS or pulse.kind != RECORD_NET_KIND:
@@ -229,7 +230,7 @@ def confirmations(
         elif _is_scrub_card(event):
             if abs((at - found.at).total_seconds()) <= SCRUB_CARD_WINDOW_S:
                 out.append(Confirmation(at, SIGNAL_TEXT, True))
-        elif _net_to_another_day(event):
+        elif net_to_another_day(event):
             if at >= found.at:
                 out.append(Confirmation(at, SIGNAL_RECORD, True))
         elif _broadcast_ended(event) and at >= found.at:

@@ -16,6 +16,10 @@ never the scrub call. With a scrub open ("called, not confirmed") four things ca
   ``Call(count_resumed)``, so the watch says that the scrub was a false alarm;
 * the NET changes in the record (D22): ``EndWatch("net_moved")`` and the mode ``ENDED`` (P30). A
   move to another day while a scrub is open is the second signal and gives the scrub;
+* a liftoff, while a scrub is open: the look runs each second then (the runner swaps the slow look
+  for the look of ``COUNTDOWN``) and two yes looks in a row inside the climb span give
+  ``Call(liftoff)`` and ``LIFTOFF_CONFIRMED``, by the rule of ``COUNTDOWN`` (``liftoff_rule``).
+  No new mode: a scrub that is not confirmed must not make the liftoff slower;
 * a slow look says yes (U23, P24, D36, guess G20): ``COUNTDOWN``, with no call. A climb is called
   only in ``COUNTDOWN`` (P34) and by two yes in a row (P6), so one slow yes only opens the mode
   where the look runs each second. The look witness of ``HOLD`` runs at ``hold_look_every_s``.
@@ -45,14 +49,14 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 
-from launch_liftoff.engine.actions import Action, EndWatch, EnterMode
+from launch_liftoff.engine.actions import Action, Call, EndWatch, EnterMode
 from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import COUNTDOWN, HOLD, SCRUBBED
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event
 from launch_liftoff.engine.table import TreeRegistry
 from launch_liftoff.engine.trees import scrub
-from launch_liftoff.engine.trees.countdown import LOOK_KIND, LOOK_WITNESS, YES_KEY
+from launch_liftoff.engine.trees.countdown import LOOK_KIND, LOOK_WITNESS, YES_KEY, liftoff_rule
 from launch_liftoff.engine.trees.scrub import (
     CALL_SCRUB,
     LEVEL_HIGH,
@@ -109,10 +113,11 @@ KEEP_LATEST = (CLOCK_STOPPED_KIND,)
 # The exits, in the order that settles two at the same frame time (P29 gives no rule for a
 # tie; a guess): a scrub is a call and the record wants it, so it goes first; a NET move ends
 # the watch; the count on again comes last.
-_RANK_SCRUB = 0
-_RANK_NET = 1
-_RANK_RESUME = 2
-_RANK_LOOK = 3
+_RANK_LIFTOFF = 0
+_RANK_SCRUB = 1
+_RANK_NET = 2
+_RANK_RESUME = 3
+_RANK_LOOK = 4
 
 
 @dataclass(frozen=True)
@@ -148,8 +153,29 @@ def _scrub_exit(window: tuple[Event, ...], found: Pending, mode: ModeState) -> _
     return _Exit(confirmed[0].at, _RANK_SCRUB, (call, EnterMode(SCRUBBED)))
 
 
-def _net_exit(window: tuple[Event, ...], since: datetime | None) -> _Exit | None:
-    moved = [e for e in window if _is(e, RECORD_WITNESS, RECORD_NET_KIND) and _fresh(e, since)]
+def _liftoff_exit(window: tuple[Event, ...], mode: ModeState, params: EngineParams) -> _Exit | None:
+    """The liftoff call of ``COUNTDOWN`` while a scrub is open (the note of a pair outside the
+    climb span is dropped here: ``COUNTDOWN`` gives it, and this mode is not the place)."""
+    actions = liftoff_rule(window, mode, params)
+    if not any(isinstance(action, EnterMode) for action in actions):
+        return None
+    call = actions[0]
+    assert isinstance(call, Call)
+    return _Exit(call.at, _RANK_LIFTOFF, tuple(actions))
+
+
+def _net_exit(
+    window: tuple[Event, ...], since: datetime | None, found: Pending | None = None
+) -> _Exit | None:
+    """``EndWatch("net_moved")`` for the first NET change after the entry. With a scrub open, a
+    move to another day is the second signal of the scrub (``_scrub_exit``), not a NET move."""
+    moved = [
+        e
+        for e in window
+        if _is(e, RECORD_WITNESS, RECORD_NET_KIND)
+        and _fresh(e, since)
+        and not (found is not None and e.pulse.frame_at >= found.at and scrub.net_to_another_day(e))
+    ]
     if not moved:
         return None
     first = min(moved, key=lambda e: (e.pulse.frame_at, e.seq))
@@ -221,22 +247,26 @@ def hold_tree(
     """The decision tree of ``HOLD``: the earliest exit in the window, or ``[]``.
 
     With no scrub open, a called-off read gives ``[Call(scrub_pending)]`` and nothing else (the
-    watch stays in ``HOLD``). Otherwise it returns ``[Call(scrub), EnterMode(SCRUBBED)]`` (a
-    second signal confirms an open scrub), ``[EnterMode(COUNTDOWN)]`` (the count is on again, or a
+    watch stays in ``HOLD``). Otherwise it returns ``[Call(liftoff), EnterMode(
+    LIFTOFF_CONFIRMED)]`` (a scrub is open and two yes looks in a row show the climb),
+    ``[Call(scrub), EnterMode(SCRUBBED)]`` (a second signal confirms an open scrub),
+    ``[EnterMode(COUNTDOWN)]`` (the count is on again, or a
     slow look said yes; with a scrub open also ``Call(count_resumed)`` first) or
     ``[EndWatch("net_moved")]``. It returns nothing in any other mode.
     """
     if mode.name != HOLD:
         return []
     events = tuple(window)
+    params = params or EngineParams()
     found = scrub.pending(mode.calls)
     if found is None:
         started = scrub.pending_call_in_hold(events, mode)
         if started:
             return started
     candidates = (
+        _liftoff_exit(events, mode, params) if found is not None else None,
         _scrub_exit(events, found, mode) if found is not None else None,
-        _net_exit(events, mode.entered_at),
+        _net_exit(events, mode.entered_at, found),
         _resume_exit(events, mode.entered_at, found),
         _look_exit(events, mode.entered_at, found),
     )

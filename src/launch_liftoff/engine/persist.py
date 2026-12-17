@@ -517,8 +517,13 @@ class WatchRow:
         call: Call,
         evidence: Evidence | None = None,
         mode_changes: list[dict[str, str]] | None = None,
+        notice: str | None = None,
     ) -> bool:
         """Write the event row of a hold call and send its one notice. True when this call sent it.
+
+        ``notice`` is ``scrub_pending`` or ``count_resumed`` for a scrub that is not confirmed
+        (Tasks#1862): the row is still a hold row, and a marker on the watch row gives the notice
+        its form (no new column, no new choice).
 
         The row is found by the frame time of the call, so a replay of the same call makes no
         second row; a second hold at another time makes a second row. The claim sends the notice
@@ -556,6 +561,7 @@ class WatchRow:
             sheet=evidence.sheet,
             heard=evidence.heard,
             speech=(evidence.speech_verdict, evidence.speech_note),
+            notice=notice,
         )
 
     def close_holds(self, now: datetime) -> None:

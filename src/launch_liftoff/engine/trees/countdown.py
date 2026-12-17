@@ -69,6 +69,7 @@ __all__ = [
     "TREE_NAME",
     "YES_KEY",
     "countdown_tree",
+    "liftoff_rule",
     "newest_wire_pulse",
     "register",
 ]
@@ -121,16 +122,10 @@ def countdown_tree(
         return
     net = latest_net(window)
     now = now_of(window)
-    if net is not None:
-        pairs = _yes_pairs(window, params.look_every_s * LOOK_GAP_FACTOR)
-        start = late_go_entry(window, mode.entered_at, params)
-        inside = [t for t in pairs if _in_span(t, net, start, params)]
-        if inside:
-            yield _call(CALL_LIFTOFF, inside[0], net)
-            yield EnterMode(LIFTOFF_CONFIRMED)
-            return
-        if pairs:
-            yield _call(CALL_OUT_OF_SPAN, pairs[0], net)
+    found = liftoff_rule(window, mode, params)
+    yield from found
+    if any(isinstance(action, EnterMode) for action in found):
+        return
     moved = _net_moved(window, net, now, mode, params)
     wire_exit = _wire_exit(window, net, now, mode, params)
     if wire_exit == _BLIND_EXIT and not moved and now is not None and net is not None:
@@ -146,6 +141,24 @@ def countdown_tree(
         )
     if moved or wire_exit is not None:
         yield EnterMode(PRE_LAUNCH)
+
+
+def liftoff_rule(window: tuple[Event, ...], mode: ModeState, params: EngineParams) -> list[Action]:
+    """The liftoff rule of ``COUNTDOWN`` (P4, P6, D28): ``[Call(liftoff), EnterMode(
+    LIFTOFF_CONFIRMED)]`` for the first pair of yes looks inside the climb span; the one note
+    ``CALL_OUT_OF_SPAN`` for a pair outside it; ``[]`` with no pair or no NET. ``HOLD`` uses it
+    too while a scrub is not confirmed (Tasks#1862), so the liftoff is called the same way."""
+    net = latest_net(window)
+    if net is None:
+        return []
+    pairs = _yes_pairs(window, params.look_every_s * LOOK_GAP_FACTOR)
+    start = late_go_entry(window, mode.entered_at, params)
+    inside = [t for t in pairs if _in_span(t, net, start, params)]
+    if inside:
+        return [_call(CALL_LIFTOFF, inside[0], net), EnterMode(LIFTOFF_CONFIRMED)]
+    if pairs:
+        return [_call(CALL_OUT_OF_SPAN, pairs[0], net)]
+    return []
 
 
 def _call(kind: str, at: datetime, net: datetime) -> Call:

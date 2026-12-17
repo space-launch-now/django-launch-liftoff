@@ -122,6 +122,9 @@ DEFAULT_ROWS: tuple[ModeRow, ...] = (
         "hold",
         (
             ModeExit(SCRUBBED, ("D18", "D24")),
+            # Tasks#1862: while a scrub is not confirmed the look runs each second here and a
+            # liftoff it sees is called as in COUNTDOWN. No new mode.
+            ModeExit(LIFTOFF_CONFIRMED, ("P4",)),
             ModeExit(COUNTDOWN, ("D21", "P23")),
             ModeExit(ENDED, ("D22", "P30")),
         ),
