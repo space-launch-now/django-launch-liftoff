@@ -30,7 +30,6 @@ __all__ = [
     "HeardWord",
     "QuoteSpan",
     "SpeechReader",
-    "find_quote",
     "find_quote_span",
     "group_words",
     "token",
@@ -118,18 +117,12 @@ def _find_run(words: Sequence[HeardWord], quote: str) -> tuple[int, int] | None:
     return None
 
 
-def find_quote(words: Sequence[HeardWord], quote: str) -> datetime | None:
-    """The start of the newest run of words that spells ``quote``, or None.
+def find_quote_span(words: Sequence[HeardWord], quote: str) -> QuoteSpan | None:
+    """Where the newest run of words that spells ``quote`` stands, or None.
 
     Case, punctuation and spaces do not count. When the whole quote is not found, its first
     four words are tried.
     """
-    run = _find_run(words, quote)
-    return None if run is None else words[run[0]].start
-
-
-def find_quote_span(words: Sequence[HeardWord], quote: str) -> QuoteSpan | None:
-    """The same run as ``find_quote``, with its end and the end of its stretch of speech."""
     run = _find_run(words, quote)
     if run is None:
         return None

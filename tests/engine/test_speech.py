@@ -17,7 +17,7 @@ from launch_liftoff.engine.speech_read import (
     READ_ERROR_KIND,
     HeardWord,
     SpeechReader,
-    find_quote,
+    find_quote_span,
     transcript_lines,
 )
 from launch_liftoff.engine.witness import WitnessGroup
@@ -481,14 +481,14 @@ def test_the_read_covers_only_the_last_window_and_an_empty_window_asks_nothing()
 
 def test_find_quote_ignores_case_and_punctuation_and_takes_the_newest_match():
     words = say("hold hold hold", 10, 1.0) + say("then Hold, hold, hold again", 50, 1.0)
-    assert find_quote(words, "HOLD hold hold") == at(51)
-    assert find_quote(words, "nothing like it") is None
-    assert find_quote(words, "") is None
+    assert find_quote_span(words, "HOLD hold hold").start == at(51)
+    assert find_quote_span(words, "nothing like it") is None
+    assert find_quote_span(words, "") is None
 
 
 def test_find_quote_falls_back_to_the_first_four_words():
     words = say("we are in a hold now folks", 60, 1.0)
-    assert find_quote(words, "we are in a hold right now") == at(60)
+    assert find_quote_span(words, "we are in a hold right now").start == at(60)
 
 
 def test_a_quote_that_is_not_in_the_words_is_timed_at_the_read_and_marked():
