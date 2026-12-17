@@ -246,8 +246,8 @@ def hold_tree(
 ) -> list[Action]:
     """The decision tree of ``HOLD``: the earliest exit in the window, or ``[]``.
 
-    With no scrub open, a called-off read gives ``[Call(scrub_pending)]`` and nothing else (the
-    watch stays in ``HOLD``). Otherwise it returns ``[Call(liftoff), EnterMode(
+    With no scrub open, a called-off read gives ``Call(scrub_pending)`` first (the watch stays in
+    ``HOLD``; a second signal that is already in the window follows it in the same list). Then it returns ``[Call(liftoff), EnterMode(
     LIFTOFF_CONFIRMED)]`` (a scrub is open and two yes looks in a row show the climb),
     ``[Call(scrub), EnterMode(SCRUBBED)]`` (a second signal confirms an open scrub),
     ``[EnterMode(COUNTDOWN)]`` (the count is on again, or a
@@ -259,10 +259,13 @@ def hold_tree(
     events = tuple(window)
     params = params or EngineParams()
     found = scrub.pending(mode.calls)
+    started: list[Action] = []
     if found is None:
+        # The first called-off read: the notice. The signals already in the window are looked at
+        # in the same run (a scrub card that came first is a second signal), as in the run that
+        # follows the move of ``scrub.pending_rule`` into ``HOLD``.
         started = scrub.pending_call_in_hold(events, mode)
-        if started:
-            return started
+        found = scrub.pending(a for a in started if isinstance(a, Call))
     candidates = (
         _liftoff_exit(events, mode, params) if found is not None else None,
         _scrub_exit(events, found, mode) if found is not None else None,
@@ -272,8 +275,8 @@ def hold_tree(
     )
     exits = [found_exit for found_exit in candidates if found_exit is not None]
     if not exits:
-        return []
-    return list(min(exits, key=lambda e: e.order).actions)
+        return started
+    return [*started, *min(exits, key=lambda e: e.order).actions]
 
 
 def register(registry: TreeRegistry) -> None:
