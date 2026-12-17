@@ -201,6 +201,70 @@ def test_a_24_7_link_does_not_stop_the_watch_from_waiting_for_an_upcoming_link(l
     assert launch.live_check_calls == 4  # -30, +30, +90 upcoming; +150 live
 
 
+LINK_A = StreamRef(kind="youtube", url="https://example.invalid/link-a")
+LINK_B = StreamRef(kind="youtube", url="https://example.invalid/link-b")
+
+
+def test_a_link_added_after_the_net_is_found_by_the_same_watch(live):
+    # Link A stays upcoming. Launch Library adds link B at NET + 60 s, and B is live: the stream
+    # search reads the links of each step, not those of the watch start.
+    link_a = FakeStream(live_checks=[LiveCheck(live=False, status="upcoming")])
+    link_b = FakeStream(live_checks=[good(started_at=NET + timedelta(seconds=30))])
+    source = ByUrl({LINK_A.url: link_a, LINK_B.url: link_b})
+    harness = with_sources(Harness(-30), source, streams=(LINK_A,))
+    base = harness.spec_over
+
+    def add_b(spec, now):
+        spec = base(spec, now)
+        return replace(spec, streams=(LINK_A, LINK_B)) if now >= sec(60) else spec
+
+    harness.spec_over = add_b
+    harness.on_sleep = lambda h: h.stop.set() if h.now >= sec(200) else None
+
+    harness.run()
+
+    row = harness.row()
+    assert (row.state, row.stream_url) == ("watching", LINK_B.url)
+    assert row.progress["extra"]["svc"].get("dead", []) == []  # A is upcoming, not dead
+    assert source.opened[0] == LINK_A.url and LINK_B.url in source.opened
+    assert link_a.live_check_calls >= 2  # A was asked again after the NET: no dead list
+
+
+@pytest.mark.parametrize(
+    ("moved", "started"),
+    [
+        # The NET moves 4 minutes earlier: the lower limit (NET - 12 h) moves with it.
+        ({"net": NET - timedelta(minutes=4)}, NET - timedelta(hours=12, minutes=2)),
+        # The window end moves to NET + 3 h: the latest start (window end plus grace) moves too.
+        ({"window_end": NET + timedelta(hours=3)}, NET + timedelta(hours=2)),
+    ],
+    ids=["net", "window_end"],
+)
+def test_the_stream_search_uses_the_moved_net_and_window_end(live, moved, started):
+    # The link is upcoming at the first probe (NET - 60 s). At NET - 20 s Launch Library moves
+    # the record. At the next probe (NET) the source gives a start time that fails the start-time
+    # test with the record of the watch start and passes it with the moved one.
+    stream = FakeStream(
+        live_checks=[LiveCheck(live=False, status="upcoming"), good(started_at=started)]
+    )
+    harness = with_sources(Harness(-60), ByUrl({REF.url: stream}))
+    base = harness.spec_over
+
+    def move(spec, now):
+        spec = base(spec, now)
+        return replace(spec, **moved) if now >= sec(-20) else spec
+
+    harness.spec_over = move
+    harness.on_sleep = lambda h: h.stop.set() if h.now >= sec(10) else None
+
+    harness.run()
+
+    row = harness.row()
+    assert stream.live_check_calls == 2
+    assert (row.state, row.stream_url) == ("watching", REF.url)
+    assert row.progress["extra"]["svc"].get("dead", []) == []
+
+
 def test_a_link_still_upcoming_after_net_does_not_block_a_second_link_that_is_live(live):
     upcoming = FakeStream(live_checks=[LiveCheck(live=False, status="upcoming")])
     on_x = FakeStream(live_checks=[good()])

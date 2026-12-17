@@ -944,7 +944,7 @@ class _Watch:
             return None
         if self._next_acquire is not None and now < self._next_acquire:
             return None
-        found = self._row.acquire(now)
+        found = self._row.acquire(now, spec)
         if found.stream is None:
             self._unbind()
             if found.outcome is not None:
