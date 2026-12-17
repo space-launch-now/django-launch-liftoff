@@ -80,9 +80,25 @@ DEFAULTS: dict[str, Any] = {
     "TRUTH_TAIL_S": 600.0,
     "TRANSCRIBER": "faster_whisper",
     # USD per million tokens, by model name. One place, so a price change is one edit.
+    # ``input`` and ``output`` also price the cap (``MAX_COST_USD``). The three cache keys are
+    # optional in a stored table: only the API-price figure of a row reads them, and a model with
+    # none takes them from here.
     "PRICES": {
-        "claude-haiku-5-5": {"input": Decimal("0.10"), "output": Decimal("0.50")},
-        "claude-sonnet-5-5": {"input": Decimal("2.00"), "output": Decimal("10.00")},
+        # Haiku: the rates for prompts up to 100,000 tokens, which a look never passes.
+        "claude-haiku-5-5": {
+            "input": Decimal("0.10"),
+            "output": Decimal("0.50"),
+            "cache_write_5m": Decimal("0.125"),
+            "cache_write_1h": Decimal("0.20"),
+            "cache_read": Decimal("0.01"),
+        },
+        "claude-sonnet-5-5": {
+            "input": Decimal("2.00"),
+            "output": Decimal("10.00"),
+            "cache_write_5m": Decimal("2.50"),
+            "cache_write_1h": Decimal("4.00"),
+            "cache_read": Decimal("0.10"),
+        },
     },
 }
 

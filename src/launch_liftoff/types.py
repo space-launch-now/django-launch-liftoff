@@ -6,6 +6,7 @@ these names.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -39,6 +40,7 @@ __all__ = [
     "LiveCheck",
     "LiveStream",
     "Mode",
+    "ModelTokens",
     "Notification",
     "NotificationKind",
     "NotLive",
@@ -208,12 +210,125 @@ class LiveCheck:
     reason: str = ""
 
 
+# No count of one reply comes near this; a larger one is junk and must not reach a bigint column.
+MAX_TOKEN_COUNT = 10**9
+# A model name goes into a jsonb column: no NUL, no control character, no space.
+_MODEL_NAME = re.compile(r"[A-Za-z0-9._:/@\[\]+-]{1,100}")
+
+
+def _value(block: object, name: str) -> Any:
+    """``name`` of a usage block: a mapping, or an object such as the SDK's ``usage``."""
+    return block.get(name) if isinstance(block, Mapping) else getattr(block, name, None)
+
+
+def _is_count(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    return 0 <= value <= MAX_TOKEN_COUNT
+
+
+@dataclass(frozen=True)
+class ModelTokens:
+    """The tokens one model used for one reply, for their cost at API list prices (Tasks#2040).
+
+    The two ``from_`` readers never raise: a reply with tokens that cannot be read is still a
+    reply.
+    """
+
+    model: str
+    input_tokens: int
+    cache_write_5m_tokens: int
+    cache_write_1h_tokens: int
+    cache_read_tokens: int
+    output_tokens: int
+
+    @property
+    def valid(self) -> bool:
+        """True when the name is safe to store and every count is in range."""
+        counts = (
+            self.input_tokens,
+            self.cache_write_5m_tokens,
+            self.cache_write_1h_tokens,
+            self.cache_read_tokens,
+            self.output_tokens,
+        )
+        named = isinstance(self.model, str) and _MODEL_NAME.fullmatch(self.model) is not None
+        return named and all(map(_is_count, counts))
+
+    @classmethod
+    def from_usage(cls, model: object, usage: object) -> ModelTokens | None:
+        """From the ``usage`` block of one turn (the API's names), or None."""
+        try:
+            split = _value(usage, "cache_creation")
+            if isinstance(split, str | int | float | list):
+                return None
+            return cls._checked(
+                model,
+                _value(usage, "input_tokens"),
+                _value(usage, "output_tokens"),
+                cache_read=_value(usage, "cache_read_input_tokens"),
+                cache_write=_value(usage, "cache_creation_input_tokens"),
+                write_5m=_value(split, "ephemeral_5m_input_tokens"),
+                write_1h=_value(split, "ephemeral_1h_input_tokens"),
+            )
+        except Exception:  # noqa: BLE001 - never raises into a model call
+            return None
+
+    @classmethod
+    def from_model_usage(cls, model_usage: object) -> tuple[ModelTokens, ...]:
+        """From the ``modelUsage`` of the ``claude`` command, one entry for each model. ``()``
+        unless it is a mapping that is not empty and every entry of it can be read."""
+        try:
+            if not isinstance(model_usage, Mapping):
+                return ()
+            found = tuple(
+                cls._checked(
+                    model,
+                    _value(entry, "inputTokens"),
+                    _value(entry, "outputTokens"),
+                    cache_read=_value(entry, "cacheReadInputTokens"),
+                    cache_write=_value(entry, "cacheCreationInputTokens"),
+                    write_5m=_value(entry, "cacheCreationEphemeral5mInputTokens"),
+                    write_1h=_value(entry, "cacheCreationEphemeral1hInputTokens"),
+                )
+                for model, entry in model_usage.items()
+            )
+            return found if all(found) else ()
+        except Exception:  # noqa: BLE001 - never raises into a model call
+            return ()
+
+    @classmethod
+    def _checked(
+        cls,
+        model: Any,
+        input_tokens: Any,
+        output_tokens: Any,
+        *,
+        cache_read: Any,
+        cache_write: Any,
+        write_5m: Any,
+        write_1h: Any,
+    ) -> ModelTokens | None:
+        """The entry, or None. A cache count that is not there is 0; one that is there and is no
+        count gives None. The part of the whole cache write that no split names counts as a 5
+        minute write (the lower rate), so the cost stays a floor."""
+        cache = [0 if v is None else v for v in (cache_read, cache_write, write_5m, write_1h)]
+        if not all(map(_is_count, cache)):
+            return None
+        read, write, write_5m, write_1h = cache
+        write_5m = max(write_5m, write - write_1h)
+        found = cls(model, input_tokens, write_5m, write_1h, read, output_tokens)
+        return found if found.valid else None
+
+
 @dataclass(frozen=True)
 class VisionReply:
     text: str
-    tokens_in: int
+    tokens_in: int  # with ``tokens_out``, what ``MAX_COST_USD`` counts
     tokens_out: int
     model: str
+    # Every token of the reply by model, for the API-price figure of the row only (never the cap).
+    usage: tuple[ModelTokens, ...] = ()
 
 
 @dataclass(frozen=True)

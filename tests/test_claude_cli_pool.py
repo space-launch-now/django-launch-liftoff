@@ -5,15 +5,17 @@ import os
 import sys
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
 from launch_liftoff.backends.claude_cli import TOKEN_ENV, ClaudeCliPool
 from launch_liftoff.errors import LimitReached, NotLoggedIn, VisionError
 from launch_liftoff.testing import stub_jpeg
-from launch_liftoff.types import VisionBackend, VisionReply
+from launch_liftoff.types import ModelTokens, VisionBackend, VisionReply
 
 from ._procs import pid_alive
+from .test_model_tokens import MODEL_USAGE, REAL, USAGE
 
 FAKE_CHILD = r"""
 import json, os, sys, time
@@ -38,6 +40,15 @@ def result(text, **extra):
     emit({"type": "result", "subtype": "success", "is_error": False, "result": text, **extra})
 
 
+def scripted_extra():
+    # More keys for the ``result`` of a look, for example ``usage`` and ``modelUsage``.
+    try:
+        with open(os.path.join(here, "extra.json")) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {}
+
+
 SECRET = "sk-abcdefghijklmnopqrstuvwx MODELTEXT"  # what the child says; never in an error
 context = []
 clears = 0
@@ -50,7 +61,7 @@ for line in sys.stdin:
     if content == "/clear":
         context.clear()
         clears += 1
-        result("")
+        result("", total_cost_usd=0, modelUsage={})
         continue
     if mode == "die":
         sys.exit(1)
@@ -80,7 +91,7 @@ for line in sys.stdin:
     context.append(content)
     images = [b for b in content if b["type"] == "image"]
     result(json.dumps({"climbing": True, "ctx": len(context), "clears": clears, "pid": pid,
-                       "images": len(images), "prompt": content[0]["text"]}))
+                       "images": len(images), "prompt": content[0]["text"]}), **scripted_extra())
     if mode == "exit_after_answer":
         sys.exit(0)
 """
@@ -102,6 +113,7 @@ def pool(tmp_path):
 
     build.mode = lambda mode: (tmp_path / "mode.txt").write_text(mode)
     build.records = lambda: _records(tmp_path)
+    build.extra = lambda extra: (tmp_path / "extra.json").write_text(json.dumps(extra))
     build.asleep = lambda: list(tmp_path.glob("asleep-*"))
     yield build
     for built in made:
@@ -435,3 +447,39 @@ def test_the_conftest_guard_still_blocks_a_real_claude():
             backend.ask(b"", "p", "strong")
     finally:
         backend.close()
+
+
+def test_a_look_carries_the_tokens_of_its_own_turn_and_none_for_the_cap(pool):
+    pool.extra({"usage": USAGE, "modelUsage": MODEL_USAGE, "total_cost_usd": 0.0056889})
+    backend = pool(size=1)
+
+    replies = [look(backend)[0] for _ in range(2)]  # the second look sends ``/clear`` first
+
+    assert [r.usage for r in replies] == [(REAL,), (REAL,)]
+    assert [(r.tokens_in, r.tokens_out) for r in replies] == [(0, 0), (0, 0)]
+
+
+def test_a_turn_that_used_two_models_keeps_both(pool):
+    haiku = {"inputTokens": 10, "outputTokens": 3}
+    pool.extra({"usage": USAGE, "modelUsage": {**MODEL_USAGE, "claude-haiku-5-5": haiku}})
+
+    reply = look(pool())[0]
+
+    assert reply.usage == (REAL, ModelTokens("claude-haiku-5-5", 10, 0, 0, 0, 3))
+
+
+@pytest.mark.parametrize("model_usage", [None, {}, [1], {"m": None}])
+def test_without_a_model_usage_the_usage_counts_under_the_backend_model(pool, model_usage):
+    pool.extra({"usage": USAGE, "modelUsage": model_usage})
+
+    reply = look(pool(model="claude-test-1"))[0]
+
+    assert reply.usage == (replace(REAL, model="claude-test-1"),)
+
+
+def test_a_result_with_no_usage_still_returns_its_text(pool):
+    pool.extra({"usage": "x", "modelUsage": "y"})
+
+    reply, body = look(pool())
+
+    assert body["climbing"] is True and reply.usage == ()

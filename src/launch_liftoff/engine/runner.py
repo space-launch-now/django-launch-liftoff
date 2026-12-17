@@ -101,7 +101,7 @@ from launch_liftoff.engine.pulses import Event, Pulse, Sequencer
 from launch_liftoff.engine.read_requests import ReadRequester
 from launch_liftoff.engine.registry import WitnessFactory, WitnessRegistry
 from launch_liftoff.engine.speech_read import HeardWord
-from launch_liftoff.engine.spend import SpendMeter
+from launch_liftoff.engine.spend import SpendMeter, UsageMeter
 from launch_liftoff.engine.statuses import IN_FLIGHT, is_in_flight
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
 from launch_liftoff.engine.trees import countdown, hold, prelaunch, scrub, signals
@@ -631,16 +631,21 @@ class _CountedVision:
     """The vision backend of the host, with one count for each ``ask``.
 
     The count is taken when the call starts, so a call that fails still counts, and so does a
-    reply that has no cost (the ``claude`` command backend gives 0 tokens). Every witness reads
-    ``deps.vision``, so one wrapper counts them all (Tasks#1919)."""
+    reply that has no cost (the ``claude`` command backend gives 0 ``tokens_in``). The tokens of
+    each reply go to ``usage`` (Tasks#2040); ``record`` never raises and only computes. Every
+    witness reads ``deps.vision``, so one wrapper sees them all (Tasks#1919)."""
 
-    def __init__(self, inner: Any, calls: _ModelCalls) -> None:
+    def __init__(self, inner: Any, calls: _ModelCalls, usage: UsageMeter | None = None) -> None:
         self._inner = inner
         self._calls = calls
+        self._usage = usage
 
     def ask(self, *args: Any, **kwargs: Any) -> Any:
         self._calls.add()
-        return self._inner.ask(*args, **kwargs)
+        reply = self._inner.ask(*args, **kwargs)
+        if self._usage is not None:
+            self._usage.record(reply)
+        return reply
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -691,13 +696,20 @@ class _Watch:
         self._params = params
         self._build_witnesses = build_witnesses
         self._limits = _read_limits()
-        self._meter = SpendMeter(
-            conf.get("PRICES"), conf.get("MAX_COST_USD"), initial=row.base_cost
+        prices = conf.get("PRICES")
+        self._meter = SpendMeter(prices, conf.get("MAX_COST_USD"), initial=row.base_cost)
+        # The tokens and their cost at list prices. It is no part of the cap (Tasks#2040).
+        self._usage = UsageMeter(
+            prices,
+            defaults=conf.DEFAULTS["PRICES"],
+            saved=row.saved_model_usage,
+            priced_calls=row.saved_priced_calls,
         )
         saved = row.saved_engine if row.saved_engine.get("name") == hook.MODES else {}
         # The count never goes down: a row with calls in the column and no engine state keeps them.
         self._model_calls = _ModelCalls(max(_saved_model_calls(saved), row.saved_calls))
-        self._deps = replace(deps, vision=_CountedVision(deps.vision, self._model_calls))
+        vision = _CountedVision(deps.vision, self._model_calls, self._usage)
+        self._deps = replace(deps, vision=vision)
         saved_seq = saved.get("seq") if isinstance(saved.get("seq"), int) else 0
         self._table = parts.table
         self._decider = self._make_decider(parts, saved.get("mode"), saved.get(SCRUB_OPEN_KEY))
@@ -912,6 +924,8 @@ class _Watch:
             len(self._calls),
             self._model_calls.count,
         )
+        # Before the call count is read: a reply between the two then counts as unpriced.
+        usage = self._usage.snapshot()
         self._row.finish(
             ending.outcome,
             now,
@@ -919,6 +933,7 @@ class _Watch:
             engine=self._engine_state(now, self._end_record(ending, now)),
             cost=self._meter.cost,
             model_calls=self._model_calls.count,
+            usage=usage,
             call=ending.call,
             evidence=self._final_evidence(ending),
             wires=self._wires.at(ending.call.at) if ending.call else None,
@@ -1537,8 +1552,13 @@ class _Watch:
         return record
 
     def _checkpoint(self, now: datetime) -> None:
+        usage = self._usage.snapshot()  # before the call count, as in ``_end``
         if not self._row.checkpoint(
-            now, self._engine_state(now), self._meter.cost, self._model_calls.count
+            now,
+            self._engine_state(now),
+            self._meter.cost,
+            self._model_calls.count,
+            usage=usage,
         ):
             self._row_lost = True  # another process ended the row; the next step ends this watch
         self._next_checkpoint = now + timedelta(seconds=CHECKPOINT_EVERY_S)

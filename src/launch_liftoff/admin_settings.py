@@ -96,7 +96,9 @@ class LiftoffAdminSettings(SingletonModel):
         default=default_prices,
         validators=[valid_prices],
         help_text=_help(
-            "PRICES", "USD per million tokens, as strings", "Price of input and output by model."
+            "PRICES",
+            "USD per million tokens, as strings",
+            "Price of input and output by model, and optionally of cache writes and reads.",
         ),
     )
 

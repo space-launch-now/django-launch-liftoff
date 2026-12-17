@@ -43,6 +43,7 @@ from launch_liftoff.engine.eventlog import StoredEventWriter
 from launch_liftoff.engine.evidence import Evidence
 from launch_liftoff.engine.hook import MODES
 from launch_liftoff.engine.pulses import Event, Pulse
+from launch_liftoff.engine.spend import UsageSnapshot
 from launch_liftoff.engine.statuses import is_in_flight
 from launch_liftoff.engine.trees.hold import LEVEL_HIGH, LEVEL_MEDIUM
 from launch_liftoff.mode_changes import MODE_CHANGES_KEY
@@ -182,6 +183,23 @@ def prune_event_log(now: datetime) -> int:
         frame_at__lt=now - timedelta(days=days)
     ).delete()
     return deleted
+
+
+def _usage_columns(usage: UsageSnapshot | None, model_calls: int) -> dict[str, Any]:
+    """The token columns of the row (Tasks#2040). ``unpriced_calls`` is every model call whose
+    cost ``api_cost_usd`` does not fully hold: failed, unanswered, with no tokens or no price,
+    or made before the columns."""
+    if usage is None:
+        return {}
+    return {
+        "input_tokens": usage.input_tokens,
+        "cache_write_tokens": usage.cache_write_tokens,
+        "cache_read_tokens": usage.cache_read_tokens,
+        "output_tokens": usage.output_tokens,
+        "model_usage": usage.model_usage,
+        "api_cost_usd": usage.api_cost_usd,
+        "unpriced_calls": max(0, model_calls - usage.priced_calls),
+    }
 
 
 def _resumes_in_flight(spec: LaunchSpec, latest: LiftoffDetection | None) -> bool:
@@ -398,6 +416,19 @@ class WatchRow:
         return max(int(self._row.calls or 0), 0)
 
     @property
+    def saved_model_usage(self) -> Any:
+        """The ``model_usage`` column (None for a new row)."""
+        assert self._row is not None
+        return self._row.model_usage
+
+    @property
+    def saved_priced_calls(self) -> int:
+        """The model calls of earlier runs whose cost the saved columns hold in full."""
+        assert self._row is not None
+        unpriced = self._row.unpriced_calls
+        return 0 if unpriced is None or unpriced < 0 else max(self.saved_calls - unpriced, 0)
+
+    @property
     def base_cost(self) -> Decimal:
         """What earlier runs of this attempt already spent."""
         assert self._ctx is not None
@@ -595,10 +626,16 @@ class WatchRow:
     # -- saving -------------------------------------------------------------------------------
 
     def checkpoint(
-        self, now: datetime, engine: dict[str, Any], cost: Decimal, model_calls: int
+        self,
+        now: datetime,
+        engine: dict[str, Any],
+        cost: Decimal,
+        model_calls: int,
+        *,
+        usage: UsageSnapshot | None = None,
     ) -> bool:
-        """Save the engine state, the cost, the model calls and the lease. The row stays
-        ``watching``. ``model_calls`` goes to the ``calls`` column.
+        """Save the engine state, the cost, the model calls, the tokens and the lease. The row
+        stays ``watching``. ``model_calls`` goes to the ``calls`` column.
 
         The write is an update on the row that is still ``watching``: it never writes over a row
         that another process ended (``row.save()`` would write every field, ``state`` too, and
@@ -615,6 +652,7 @@ class WatchRow:
             "last_step_at": now,
             "lease_until": now + timedelta(seconds=LEASE_MIN_S),
             "cost_usd": round_money(cost),
+            **_usage_columns(usage, model_calls),
         }
         stream = ctx.svc.get("stream")
         if stream:
@@ -636,6 +674,7 @@ class WatchRow:
         engine: dict[str, Any],
         cost: Decimal,
         model_calls: int,
+        usage: UsageSnapshot | None = None,
         call: Call | None = None,
         evidence: Evidence | None = None,
         wires: Mapping[str, bool | None] | None = None,
@@ -663,6 +702,7 @@ class WatchRow:
             "last_step_at": now,
             "cost_usd": round_money(cost),
             "calls": model_calls,
+            **_usage_columns(usage, model_calls),
         }
         if call is not None:
             progress["signals"] = list(call.signals)

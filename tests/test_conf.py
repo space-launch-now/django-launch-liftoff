@@ -28,8 +28,12 @@ def test_defaults():
 
 def test_prices_follow_the_plan():
     prices = conf.get("PRICES")
-    assert prices["claude-haiku-5-5"] == {"input": Decimal("0.10"), "output": Decimal("0.50")}
-    assert prices["claude-sonnet-5-5"] == {"input": Decimal("2.00"), "output": Decimal("10.00")}
+    keys = ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")
+    for model, rates in (
+        ("claude-haiku-5-5", ("0.10", "0.50", "0.125", "0.20", "0.01")),
+        ("claude-sonnet-5-5", ("2.00", "10.00", "2.50", "4.00", "0.10")),
+    ):
+        assert prices[model] == dict(zip(keys, map(Decimal, rates), strict=True))
 
 
 def test_override(settings):

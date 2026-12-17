@@ -361,7 +361,8 @@ def test_there_is_one_new_migration_after_0002():
     assert names[:3] == ["0001_initial", "0002_liftoffadminsettings", names[2]]
     assert names[2].startswith("0003_")
     assert names[3].startswith("0004_")  # the engine default and a help text: no column changes
-    assert len(names) == 4
+    assert names[4].startswith("0005_")  # the token columns of a detection row (Tasks#2040)
+    assert len(names) == 5
 
 
 @pytest.mark.django_db(transaction=True)

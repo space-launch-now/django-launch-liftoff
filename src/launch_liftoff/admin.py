@@ -60,7 +60,16 @@ class LiftoffDetectionAdmin(admin.ModelAdmin):
     )
     list_filter = ("state", "outcome", "confidence")
     search_fields = ("launch_key",)
-    readonly_fields = ("evidence_sheet",)
+    readonly_fields = (
+        "evidence_sheet",
+        "input_tokens",
+        "cache_write_tokens",
+        "cache_read_tokens",
+        "output_tokens",
+        "model_usage",
+        "api_cost_usd",
+        "unpriced_calls",
+    )
     inlines = [LiftoffEventInline]
 
     @admin.display(boolean=True, description="replay")

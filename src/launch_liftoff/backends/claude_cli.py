@@ -6,8 +6,10 @@
 
 It proves plumbing, not accuracy: the command is slow (about 7.5 s a call) and its answers differ
 from the API's (Tasks#1865 part 2: they agreed on 50 of 60 looks). Never quote its answers as a
-result of the detector. It runs on the owner's subscription, so it reports no tokens and costs
-nothing. This module never reads Vault.
+result of the detector. It runs on the owner's subscription, so it costs nothing and reports 0
+``tokens_in`` and ``tokens_out``, which is what ``MAX_COST_USD`` counts. The tokens the command
+says it used go in ``VisionReply.usage``: they give the figure at API list prices on the row and
+never reach the cap. This module never reads Vault.
 
 The picture comes from a live stream, so it is untrusted: text in a frame may ask the model to
 read other files. The child is therefore locked down. Only the ``Read`` tool exists, a rule lets it
@@ -45,7 +47,7 @@ from typing import Any
 from launch_liftoff.backends.anthropic import DEFAULT_STRONG_MODEL
 from launch_liftoff.errors import LimitReached, NotLoggedIn, VisionError
 from launch_liftoff.parse import extract_json
-from launch_liftoff.types import Tier, VisionReply
+from launch_liftoff.types import ModelTokens, Tier, VisionReply
 
 logger = logging.getLogger(__name__)
 
@@ -310,8 +312,8 @@ def _run(argv: list[str], folder: str, timeout: float) -> str:
     return out
 
 
-def _result_text(data: Any) -> str:
-    """The ``result`` text of the command's parsed JSON output."""
+def _result_event(data: Any) -> dict[str, Any]:
+    """The ``result`` event of the command's parsed JSON output."""
     if isinstance(data, list):  # a verbose run prints a list of events; the result is last
         data = next(
             (x for x in reversed(data) if isinstance(x, dict) and x.get("type") == "result"),
@@ -319,6 +321,25 @@ def _result_text(data: Any) -> str:
         )
     if not isinstance(data, dict):
         raise VisionError("Unreadable output from the claude command")
+    return data
+
+
+def _reply_usage(event: Mapping[str, Any], model: str) -> tuple[ModelTokens, ...]:
+    """The tokens of a ``result`` event: ``modelUsage`` (each model of the turn), else ``usage``
+    under ``model``, else ``()``. Never raises.
+
+    ``modelUsage`` is a running total since the last ``/clear``. The pool clears before each look
+    on a used process and kills a process whose turn failed, so here it holds one look."""
+    by_model = ModelTokens.from_model_usage(event.get("modelUsage"))
+    if by_model:
+        return by_model
+    turn = ModelTokens.from_usage(model, event.get("usage"))
+    return (turn,) if turn else ()
+
+
+def _result_text(data: Any) -> str:
+    """The ``result`` text of the command's parsed JSON output."""
+    data = _result_event(data)
     result = data.get("result")
     if data.get("is_error"):
         logger.debug("claude command error result: %s", _scrub(str(result))[:300])
@@ -403,8 +424,10 @@ class ClaudeCliVision:
                     fh.write(image)
                 text = f"{prompt}\n\nThe picture is the file {path}. Read it with the Read tool."
             stdout = _run(self._argv(text, d), d, self.timeout)
-        reply = _result_text(extract_json(stdout))
-        return VisionReply(text=reply, tokens_in=0, tokens_out=0, model=self.model)
+        data = extract_json(stdout)
+        reply = _result_text(data)
+        usage = _reply_usage(_result_event(data), self.model)
+        return VisionReply(text=reply, tokens_in=0, tokens_out=0, model=self.model, usage=usage)
 
     def _argv(self, text: str, folder: str) -> list[str]:
         tool_args = ["--tools", "Read", "--allowedTools", read_rule(folder)]
@@ -658,7 +681,7 @@ class ClaudeCliPool:
                 child.send(_user_message(_CLEAR))
                 self._read_result(child, deadline)
             child.send(_user_message(content))
-            text = self._read_result(child, deadline)
+            text, event = self._read_result(child, deadline)
             child.looks += 1
             healthy = True
         finally:
@@ -667,10 +690,12 @@ class ClaudeCliPool:
             self._release(child, healthy)
         if not text.strip():
             raise VisionError("The claude command returned no text")
-        return VisionReply(text=text, tokens_in=0, tokens_out=0, model=self.model)
+        usage = _reply_usage(event, self.model)
+        return VisionReply(text=text, tokens_in=0, tokens_out=0, model=self.model, usage=usage)
 
-    def _read_result(self, child: _PoolChild, deadline: float) -> str:
-        """Read events until the turn's ``result`` and return its text. Raise on any failure."""
+    def _read_result(self, child: _PoolChild, deadline: float) -> tuple[str, dict[str, Any]]:
+        """Read events until the turn's ``result``; return its text and the event. Raise on any
+        failure."""
         while True:
             try:
                 line = child.lines.get(timeout=max(0.0, deadline - time.monotonic()))
@@ -693,7 +718,7 @@ class ClaudeCliPool:
                 if info.get("status") == "rejected":
                     raise LimitReached("The plan behind the claude command is out of room")
             elif kind == "result":
-                return self._result_text(event)
+                return self._result_text(event), event
 
     @staticmethod
     def _result_text(event: dict[str, Any]) -> str:
