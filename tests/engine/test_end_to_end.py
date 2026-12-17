@@ -20,6 +20,7 @@ from launch_liftoff.engine.witness import Witness
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent
 from launch_liftoff.notify import retry_event_notification, retry_notification
 from launch_liftoff.testing import FakeFrameSource, FakeStream
+from launch_liftoff.timeutil import iso
 from launch_liftoff.types import Deps, LaunchSpec, LiveCheck, StreamRef
 from tests.helpers import NET
 
@@ -968,3 +969,20 @@ def test_words_still_queued_when_a_lost_stream_ends_the_watch_are_taken(live):
     assert result.outcome == "stream_ended"
     assert launch.kinds() == ["scrub_pending", "no_result"]
     assert launch.sent[1].detail.startswith("Scrub called, not confirmed.")
+
+
+@pytest.mark.parametrize("reply_at", [-12, 30])
+def test_a_count_that_stopped_before_the_words_and_moves_after_them_is_said_to_resume(
+    live, reply_at
+):
+    # The clock stops at T-40, the words are said at T-30, the clock moves at T-20 and the reply
+    # arrives after that, also more than 30 s after it.
+    restart = {"restarted_at": iso(sec(-20))}
+    moves = [(offset, "moving", restart) for offset in range(-20, 40, 2)]
+    words = (reply_at, "read", {"called_off": True, "quote_start": iso(sec(-30))})
+    launch = Launch(-60, {"clock": [stopped(-40), *moves], "speech": [words]}, stop_after=100)
+
+    launch.run()
+
+    assert launch.kinds() == ["hold", "scrub_pending", "count_resumed"]
+    assert launch.sent[2].signals == ("clock",)

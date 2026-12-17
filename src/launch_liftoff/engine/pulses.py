@@ -18,6 +18,7 @@ from launch_liftoff.timeutil import iso, parse_iso, to_utc
 __all__ = [
     "QUOTE_END_KEY",
     "QUOTE_START_KEY",
+    "RESTARTED_AT_KEY",
     "Event",
     "Pulse",
     "Sequencer",
@@ -32,6 +33,9 @@ QUOTE_START_KEY = "quote_start"
 # The end of the quoted words (ISO text): in a speech ``read`` pulse, and then in the detail and
 # the saved state of a ``scrub_pending`` call.
 QUOTE_END_KEY = "quote_end"
+# In a clock ``moving`` pulse: when the clock last started to move again after it stood still (ISO
+# text). A time only, never the value on the clock.
+RESTARTED_AT_KEY = "restarted_at"
 
 
 def _aware_utc(name: str, value: datetime) -> datetime:

@@ -39,6 +39,13 @@ Two rules hold for every signal:
   hold) came before it. A hold with no ``stopped`` clock ends by a spoken ``resumed``, a NET
   change or a scrub. The runner must put ``stopped`` in ``keep_latest`` (``KEEP_LATEST``),
   or the ``stopped`` pulse leaves the window after 30 s and a long hold never resumes.
+  With a scrub open there is one more case (Tasks#1862): the clock stops, the words are said, the
+  clock moves, and only then the reply comes. The hold starts at the words, so that stop is older
+  than the hold. A ``moving`` pulse whose ``restarted_at`` is after the words gives the resume.
+  It must be newer than the reply: the watch can be in ``COUNTDOWN`` again when the reply comes,
+  and a move to ``HOLD`` and back in one event is a loop that the decider refuses.
+  The tree does not take the old ``stopped`` pulse for this: it stays in the window also when the
+  clock moved again before the words, and the ``moving`` pulses that show it are gone by then.
 
 The call is returned together with its mode change, so a late event that moves the time of the
 call finds the mode already left.
@@ -54,7 +61,7 @@ from launch_liftoff.engine.actions import Action, Call, EndWatch, EnterMode
 from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import COUNTDOWN, HOLD, SCRUBBED
 from launch_liftoff.engine.params import EngineParams
-from launch_liftoff.engine.pulses import Event, said_at
+from launch_liftoff.engine.pulses import RESTARTED_AT_KEY, Event, said_at
 from launch_liftoff.engine.table import TreeRegistry
 from launch_liftoff.engine.trees import scrub
 from launch_liftoff.engine.trees.countdown import LOOK_KIND, LOOK_WITNESS, YES_KEY, liftoff_rule
@@ -76,6 +83,7 @@ from launch_liftoff.engine.trees.signals import (
     SPEECH_READ_KIND,
     SPEECH_WITNESS,
 )
+from launch_liftoff.timeutil import parse_iso, to_utc
 
 __all__ = [
     "CALL_SCRUB",
@@ -186,7 +194,20 @@ def _net_exit(
     return _Exit(first.pulse.frame_at, _RANK_NET, (EndWatch(END_NET_MOVED),))
 
 
-def _resume_times(window: tuple[Event, ...], since: datetime | None) -> list[tuple[datetime, str]]:
+def _restarted_after(event: Event, at: datetime) -> bool:
+    """True when the clock of this ``moving`` pulse started to move again after ``at``."""
+    raw = event.pulse.value.get(RESTARTED_AT_KEY)
+    if not isinstance(raw, str):
+        return False
+    try:
+        return to_utc(parse_iso(raw)) > at
+    except ValueError:
+        return False
+
+
+def _resume_times(
+    window: tuple[Event, ...], since: datetime | None, found: Pending | None
+) -> list[tuple[datetime, str]]:
     """Times at which the count is on again, oldest first, each with its signal name (for speech
     the time of the words)."""
     times = [
@@ -206,6 +227,20 @@ def _resume_times(window: tuple[Event, ...], since: datetime | None) -> list[tup
             for e in window
             if _is(e, CLOCK_WITNESS, CLOCK_MOVING_KIND) and e.pulse.frame_at > stopped_at
         ]
+    if found is not None:  # a stop from before the words; the clock moved again after them
+        replies = [
+            e.pulse.frame_at
+            for e in window
+            if _flag(e, SPEECH_WITNESS, SPEECH_READ_KIND, SPEECH_CALLED_OFF_KEY)
+        ]
+        replied = max(replies, default=None)
+        times += [
+            (e.pulse.frame_at, SIGNAL_CLOCK)
+            for e in window
+            if _is(e, CLOCK_WITNESS, CLOCK_MOVING_KIND)
+            and (replied is None or e.pulse.frame_at > replied)
+            and _restarted_after(e, found.at)
+        ]
     return sorted(times)
 
 
@@ -219,7 +254,7 @@ def _count_on(at: datetime, signal: str, found: Pending | None) -> tuple[Action,
 def _resume_exit(
     window: tuple[Event, ...], since: datetime | None, found: Pending | None
 ) -> _Exit | None:
-    times = _resume_times(window, since)
+    times = _resume_times(window, since, found)
     if not times:
         return None
     at, signal = times[0]

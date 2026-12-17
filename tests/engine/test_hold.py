@@ -593,3 +593,31 @@ def test_the_names_match_the_merged_witnesses():
     assert scrub.TEXT_SCRUB_CARD_KEY == "scrub_card"
     assert scrub.STREAM_WITNESS == stream_live_witness.NAME
     assert scrub.STREAM_LOST_KIND == stream_live_witness.LOST_KIND
+
+
+# -- Tasks#1862: the clock stops, the words are said, the clock moves, then the reply arrives ----
+
+
+def restarted(sec, restart):
+    return pulse("clock", "moving", {"restarted_at": iso(at(restart))}, at(sec))
+
+
+def test_with_a_scrub_open_a_stop_from_before_the_words_counts_when_the_clock_moved_after_them():
+    # The stop at 10 is older than the hold (entered at the words, at 20).
+    mode = open_scrub(entered=20, first=20)
+    actions = hold_tree(script(clock("stopped", 10), restarted(25, 25)), mode)
+    assert actions == [
+        scrub.count_resumed_call(at(25), "clock", scrub.pending(mode.calls)),
+        EnterMode(COUNTDOWN),
+    ]
+
+
+def test_a_clock_that_moved_again_before_the_words_is_no_resume():
+    # An old stop stays in the window; the count went on before the words were said.
+    window = script(clock("stopped", 10), restarted(25, 15))
+    assert hold_tree(window, open_scrub(entered=20, first=20)) == []
+
+
+def test_with_no_scrub_open_a_stop_from_before_the_hold_is_still_no_resume():
+    window = script(clock("stopped", 10), restarted(25, 25))
+    assert hold_tree(window, ModeState(HOLD, at(20))) == []
