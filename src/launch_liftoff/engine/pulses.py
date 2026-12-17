@@ -15,11 +15,23 @@ from typing import Any
 
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
 
-__all__ = ["QUOTE_START_KEY", "Event", "Pulse", "Sequencer", "from_json", "said_at", "to_json"]
+__all__ = [
+    "QUOTE_END_KEY",
+    "QUOTE_START_KEY",
+    "Event",
+    "Pulse",
+    "Sequencer",
+    "from_json",
+    "said_at",
+    "to_json",
+]
 
 # In a speech ``read`` pulse: when the quoted words started (ISO text). The pulse itself is stamped
 # when the model's reply is handled, so ``frame_at`` is later than the words.
 QUOTE_START_KEY = "quote_start"
+# The end of the quoted words (ISO text): in a speech ``read`` pulse, and then in the detail and
+# the saved state of a ``scrub_pending`` call.
+QUOTE_END_KEY = "quote_end"
 
 
 def _aware_utc(name: str, value: datetime) -> datetime:

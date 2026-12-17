@@ -17,7 +17,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from launch_liftoff.engine.pulses import QUOTE_START_KEY, Pulse
+from launch_liftoff.engine.pulses import QUOTE_END_KEY, QUOTE_START_KEY, Pulse
 from launch_liftoff.parse import parse_speech_call
 from launch_liftoff.prompts import transcript_prompt
 from launch_liftoff.timeutil import iso
@@ -210,7 +210,7 @@ class SpeechReader:
             value.update(quote=quote, read_at=iso(now), placed=span is not None)
             value[QUOTE_START_KEY] = iso(at)
             if span is not None:
-                value["quote_end"] = iso(span.line_end)
+                value[QUOTE_END_KEY] = iso(span.line_end)
             pulses.append(
                 Pulse(
                     witness=WITNESS,

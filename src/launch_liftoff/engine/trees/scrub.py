@@ -29,7 +29,7 @@ from launch_liftoff.engine.actions import Action, Call, EnterMode
 from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import HOLD
 from launch_liftoff.engine.params import EngineParams
-from launch_liftoff.engine.pulses import Event, Pulse, said_at
+from launch_liftoff.engine.pulses import QUOTE_END_KEY, Event, Pulse, said_at
 from launch_liftoff.engine.trees.signals import (
     RECORD_WITNESS,
     SIGNAL_RECORD,
@@ -78,14 +78,12 @@ SCRUB_CARD_WINDOW_S = 60.0
 
 SPEECH_CALLED_OFF_KEY = "called_off"
 SPEECH_PLACED_KEY = "placed"  # in a read pulse: False when the quote was not found in the words
-SPEECH_QUOTE_END_KEY = "quote_end"  # in a read pulse: the end of the quoted words (ISO text)
 TEXT_SCRUB_CARD_KEY = "scrub_card"
 RECORD_NET_KIND = "record.net"
 STREAM_WITNESS = "stream_live"
 STREAM_LOST_KIND = "stream_lost"
 STREAM_ENDED_STATUS = "ended"  # the source says the broadcast is over, not a stall or a replay
 SIGNAL_STREAM = "stream"
-QUOTE_END_KEY = "quote_end"  # in the detail of a ``scrub_pending`` call
 
 
 @dataclass(frozen=True)
@@ -155,7 +153,7 @@ def saved_state(found: Pending | None) -> dict[str, str] | None:
     """The open scrub as the runner saves it in the engine state (ISO times only), or None."""
     if found is None:
         return None
-    return {"at": iso(found.at), "quote_end": iso(found.quote_end)}
+    return {"at": iso(found.at), QUOTE_END_KEY: iso(found.quote_end)}
 
 
 def restored_call(saved: object) -> Call | None:
@@ -166,14 +164,14 @@ def restored_call(saved: object) -> Call | None:
         return None
     try:
         at = to_utc(parse_iso(saved["at"]))
-        end = to_utc(parse_iso(saved["quote_end"]))
+        end = to_utc(parse_iso(saved[QUOTE_END_KEY]))
     except (KeyError, TypeError, ValueError):
         return None
     return Call(CALL_SCRUB_PENDING, at, (SIGNAL_SPEECH,), {QUOTE_END_KEY: iso(max(end, at))})
 
 
 def _pending_call(first: Event) -> Call:
-    end = first.pulse.value.get(SPEECH_QUOTE_END_KEY)
+    end = first.pulse.value.get(QUOTE_END_KEY)
     detail = {QUOTE_END_KEY: end} if isinstance(end, str) else {}
     return Call(CALL_SCRUB_PENDING, said_at(first.pulse), (SIGNAL_SPEECH,), detail)
 
