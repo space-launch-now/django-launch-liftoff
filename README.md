@@ -529,11 +529,12 @@ second, on one thread. That thread is the only one that touches the database:
   cap below would end the watch about 55 minutes into the state). A hold then comes from the
   record or from speech only; a clock that stands still is not read. The clock runs again when
   the state ends (a NET move, a status other than Go) and in `COUNTDOWN` and `HOLD`. A slow
-  yes, or a countdown heard in the speech, opens `COUNTDOWN`. Only a yes newer than the entry
-  into `PRE_LAUNCH` counts, so the yes that opened the last `COUNTDOWN` cannot open it again.
-  With any other status (Hold, In Flight, TBD and so on) nothing changes. The state ends
-  with the watch: the window end plus `GRACE`, a NET move, the host closes the launch, or the cap
-  of model calls (`max_model_calls`, 2000; the row then ends `budget`). One slow look is one model
+  yes, or a countdown heard in the speech, opens `COUNTDOWN`. Only a yes or a count newer than
+  the entry into `PRE_LAUNCH` and not older than the start of the late state counts, so the yes
+  that opened the last `COUNTDOWN` cannot open it again. With any other status (Hold, In
+  Flight, TBD and so on) nothing changes. The state ends with the watch: the window end plus
+  `GRACE`, a NET move, the host closes the launch, or the cap of model calls (`max_model_calls`,
+  2000; the row then ends `budget`). One slow look is one model
   call, 360 an hour, so three hours of the late state cost 1080 calls, and a watch from NET - 60 s
   with three late hours about 1300 in all; the cap ends a late state after about 5 hours.
 - `COUNTDOWN`: the strong-look witness runs, one look each second on the newest frames. Two yes
@@ -541,7 +542,10 @@ second, on one thread. That thread is the only one that touches the database:
   the liftoff time on it is the frame time of the second yes. A climb counts from two minutes
   before to two minutes after the NET. Two minutes after the NET with no call, the mode goes back
   to `PRE_LAUNCH`. A `COUNTDOWN` entered two minutes or more after the NET (from the late state,
-  or from `HOLD`) counts both the climb and its two minutes from the entry instead.
+  or from `HOLD`) counts its two minutes from the entry. When the record status at the entry was
+  Go for Launch, the climb counts from the entry too, and an In Flight status set later in that
+  `COUNTDOWN` does not change this; with any other status at the entry (Hold, In Flight) the
+  climb counts around the NET only, so a late pair gives no call.
 - `HOLD`: a hold signal (the clock stopped, a hold read of the speech, a hold card of the text,
   or a Hold status in the record) moves the watch here from either mode. The call writes one
   `LiftoffEvent` (kind `hold`, `first_seen_at` = the frame time of the call) and sends one
@@ -556,8 +560,9 @@ second, on one thread. That thread is the only one that touches the database:
 - `EndWatch` ends the row with an outcome the module has (`net_moved`, `stream_ended`,
   `timeout`, `host_closed`, `window_closed`; an unknown reason gives `window_closed`).
 
-**The live check.** The stream search tries each link of the launch in turn (YouTube first). A
-link is live when the site says live, its start time lies between NET - 12 h and the latest start
+**The live check.** The stream search tries each link of the launch in turn (YouTube first),
+with the links, NET and window end of the record as it reads them at that step, so a link that
+Launch Library adds during the wait is found by the same watch. A link is live when the site says live, its start time lies between NET - 12 h and the latest start
 (NET + 1 h, or `window_end + GRACE` when that is later), its newest frame is not older than
 `MAX_FRAME_AGE` and, when the site gives a position, two probes 30 s apart show time moving. The
 12 h limit keeps out old recordings and 24/7 streams; a webcast that starts late inside the watch
