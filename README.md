@@ -21,14 +21,14 @@ uv:
 dependencies = ["django-launch-liftoff[anthropic,ytdlp,whisper]"]
 
 [tool.uv.sources]
-django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff", tag = "v0.3.8" }
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff", tag = "v0.3.9" }
 ```
 
 Poetry:
 
 ```toml
 [tool.poetry.dependencies]
-django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff.git", tag = "v0.3.8", extras = ["anthropic", "ytdlp", "whisper"] }
+django-launch-liftoff = { git = "https://github.com/space-launch-now/django-launch-liftoff.git", tag = "v0.3.9", extras = ["anthropic", "ytdlp", "whisper"] }
 ```
 
 The build needs `git` and network access to GitHub. Leave out any extra you do not use.
@@ -479,7 +479,7 @@ signals=look seq=N`; hold, scrub and `climb_out_of_span` calls too) and then the
 fresh decider, so they are the live calls. `--events-out FILE` keeps that log (a new file or an
 empty one) for `liftoff_replay_events`. `--status` sets the Launch Library status of the record
 (default `Go for Launch`).
-Only the look witnesses run in a replay (`look`, and the slow `look_slow` of `HOLD`): the clock, text and speech witnesses wait on a real-time timer and call the backend, so a replay that runs faster than real time cannot drive them. The command prints the list it replays.
+By default only the look witnesses run in a replay (`--witnesses look`: `look`, and the slow `look_slow` of `HOLD`); a recording whose replies are in call order (`replies.json`) needs this default. `--witnesses all` also runs the clock, text, light and motion witnesses on the simulated clock, and their reads use the backend too (a real backend is paid for them). The speech witness never runs: a recording has no audio. The command prints the list it replays.
 
 ## The engine
 
