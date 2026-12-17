@@ -142,6 +142,7 @@ def test_an_upcoming_stream_is_probed_each_60_seconds_until_the_window_closes(li
     assert row.ended_at > NET + timedelta(minutes=5)  # window end + grace
     assert (row.calls, row.stream_kind) == (0, "")  # no frame read, no model call
     assert row.progress["extra"]["svc"].get("dead", []) == []  # never on the dead list
+    assert [n.kind for n in harness.sent] == ["no_result"]  # a notice, not silence
 
 
 def test_a_stream_upcoming_at_net_that_goes_live_3_minutes_later_is_bound_by_the_same_watch(live):

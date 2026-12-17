@@ -604,7 +604,8 @@ class Command(BaseCommand):
         parser.add_argument(
             "--window-start",
             help="Launch window start (the watch starts from it). Default: NET. "
-            "It does not limit a liftoff: that is NET minus 2 to plus 2 minutes.",
+            "It does not limit a liftoff: a call comes near the NET or, with status Go, later "
+            "(the late state, see the README).",
         )
         parser.add_argument(
             "--window-end",
