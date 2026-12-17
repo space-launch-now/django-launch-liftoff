@@ -184,12 +184,8 @@ class LiftoffAdminSettingsAdmin(admin.ModelAdmin):
                 "fields": (
                     "lead",
                     "grace",
-                    "close_before",
-                    "close_after",
                     "long_delay",
                     "new_attempt_gap",
-                    "step_far",
-                    "step_close",
                     "max_frame_age",
                     "live_check_every",
                 )

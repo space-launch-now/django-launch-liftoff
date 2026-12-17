@@ -38,14 +38,14 @@ def request_for_superuser():
 
 
 def test_the_row_is_a_singleton_with_pk_1():
-    first = LiftoffAdminSettings(step_far=30)
+    first = LiftoffAdminSettings(max_frame_age=30)
     first.save()
     assert first.pk == 1
-    second = LiftoffAdminSettings(step_far=40)
+    second = LiftoffAdminSettings(max_frame_age=40)
     second.save()
     assert second.pk == 1
     assert LiftoffAdminSettings.objects.count() == 1
-    assert LiftoffAdminSettings.objects.get().step_far == 40
+    assert LiftoffAdminSettings.objects.get().max_frame_age == 40
 
 
 def test_delete_is_a_no_op_and_load_returns_the_same_row():
@@ -57,11 +57,11 @@ def test_delete_is_a_no_op_and_load_returns_the_same_row():
 
 
 def test_load_makes_the_row_from_the_dict_over_the_defaults(settings):
-    settings.LAUNCH_LIFTOFF = {"STEP_FAR": 60, "SITES": ["x"]}
+    settings.LAUNCH_LIFTOFF = {"MAX_FRAME_AGE": 60, "SITES": ["x"]}
     row = LiftoffAdminSettings.load()
-    assert row.step_far == 60
+    assert row.max_frame_age == 60
     assert row.sites == ["x"]
-    assert row.step_close == conf.DEFAULTS["STEP_CLOSE"]
+    assert row.live_check_every == conf.DEFAULTS["LIVE_CHECK_EVERY"]
 
 
 GOOD_PRICES = {"m": {"input": "0.10", "output": "0.50"}}
@@ -70,12 +70,10 @@ GOOD_PRICES = {"m": {"input": "0.10", "output": "0.50"}}
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("step_far", 0),
-        ("step_far", -1),
-        ("step_close", 0),
         ("max_frame_age", 0),
+        ("max_frame_age", -1),
         ("live_check_every", 0),
-        ("step_far", 601),  # above 10 x the default of 60
+        ("max_frame_age", 901),  # above 10 x the default of 90
         ("max_cost_usd", Decimal("-1")),
         ("max_cost_usd", Decimal("10.01")),
         ("notify", "bogus"),
@@ -108,7 +106,7 @@ def test_full_clean_refuses_a_value_out_of_range(field, value):
 def test_full_clean_accepts_the_defaults_and_the_edge_values():
     LiftoffAdminSettings().full_clean()
     LiftoffAdminSettings(
-        step_far=600,
+        max_frame_age=900,
         max_cost_usd=Decimal("0"),
         sites=["youtube", "x"],
         notify="live",
@@ -139,12 +137,8 @@ def full_data(**overrides):
         "sites": row.sites,
         "lead": "0:30:00",
         "grace": "0:30:00",
-        "close_before": "0:10:00",
-        "close_after": "0:10:00",
         "long_delay": "3:00:00",
         "new_attempt_gap": "0:15:00",
-        "step_far": "60",
-        "step_close": "15",
         "max_frame_age": "90",
         "live_check_every": "300",
         "max_parallel": "3",
@@ -164,7 +158,7 @@ def full_data(**overrides):
 @pytest.mark.parametrize(
     ("data", "field"),
     [
-        ({"step_far": "0"}, "step_far"),
+        ({"max_frame_age": "0"}, "max_frame_age"),
         ({"max_cost_usd": "-1"}, "max_cost_usd"),
         ({"notify": "bogus"}, "notify"),
         ({"sites": ["tiktok"]}, "sites"),
@@ -179,15 +173,15 @@ def test_the_admin_form_refuses_a_bad_value(model_admin, request_for_superuser, 
 
 
 def test_the_admin_form_saves_a_good_row(model_admin, request_for_superuser):
-    data = full_data(step_far="30", notify="log", sites=["x"])
+    data = full_data(max_frame_age="30", notify="log", sites=["x"])
     form = model_admin.get_form(request_for_superuser)(
         data=data, instance=LiftoffAdminSettings.load()
     )
     assert form.is_valid(), form.errors
     row = form.save()
-    assert (row.pk, row.step_far, row.notify, row.sites) == (1, 30, "log", ["x"])
+    assert (row.pk, row.max_frame_age, row.notify, row.sites) == (1, 30, "log", ["x"])
     assert row.prices == GOOD_PRICES
-    assert conf.get("STEP_FAR") == 30
+    assert conf.get("MAX_FRAME_AGE") == 30
     assert conf.get("PRICES") == {"m": {"input": Decimal("0.10"), "output": Decimal("0.50")}}
 
 
@@ -196,7 +190,7 @@ def test_the_form_has_the_six_groups_and_every_setting_field(model_admin, reques
     assert titles == ["Switches", "Timing", "Limits", "Engine", "Sites", "Pricing and advanced"]
     fields = model_admin.get_form(request_for_superuser).base_fields
     assert sorted(fields) == sorted(LiftoffAdminSettings.setting_fields())
-    assert len(fields) == 42
+    assert len(fields) == 38
 
 
 ENGINE_NUMBERS = [name for name in ENGINE_FIELDS if name != "engine"]
@@ -229,6 +223,37 @@ def test_the_form_accepts_ten_times_the_default(model_admin, request_for_superus
 
 def test_the_form_refuses_an_engine_that_is_not_listed(model_admin, request_for_superuser):
     form = form_for(model_admin, request_for_superuser, **full_data(engine="fast"))
+    assert not form.is_valid()
+    assert "engine" in form.errors
+
+
+DROPPED = ("close_before", "close_after", "step_far", "step_close")
+
+
+def test_the_form_has_none_of_the_four_dropped_settings(model_admin, request_for_superuser):
+    fields = model_admin.get_form(request_for_superuser).base_fields
+    shown = {
+        name
+        for _, group in model_admin.get_fieldsets(request_for_superuser)
+        for name in group["fields"]
+    }
+    assert not set(DROPPED) & (set(fields) | shown | set(LiftoffAdminSettings.setting_fields()))
+
+
+def test_the_form_without_the_four_fields_renders_and_saves(model_admin, request_for_superuser):
+    form = model_admin.get_form(request_for_superuser)(instance=LiftoffAdminSettings.load())
+    html = form.as_p()
+    assert 'name="max_frame_age"' in html
+    assert not any(f'name="{name}"' in html for name in DROPPED)
+    saved = model_admin.get_form(request_for_superuser)(
+        data=full_data(lead="0:20:00"), instance=LiftoffAdminSettings.load()
+    )
+    assert saved.is_valid(), saved.errors
+    assert saved.save().lead == timedelta(minutes=20)
+
+
+def test_the_form_refuses_the_removed_rules_engine(model_admin, request_for_superuser):
+    form = form_for(model_admin, request_for_superuser, **full_data(engine="rules"))
     assert not form.is_valid()
     assert "engine" in form.errors
 
@@ -308,7 +333,7 @@ def test_the_replay_override_wins_over_the_row(recording):  # noqa: F811
     directory = recording
     LiftoffAdminSettings.load()
     LiftoffAdminSettings.objects.filter(pk=1).update(
-        enabled=False, notify="off", step_far=1, max_cost_usd=0
+        enabled=False, notify="off", max_frame_age=1, max_cost_usd=0
     )
     text = run(directory, "--keep", "--notify", "live")
     assert "notification: liftoff" in text

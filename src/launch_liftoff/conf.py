@@ -37,11 +37,6 @@ DEFAULTS: dict[str, Any] = {
     "SITES": list(SITES),
     "LEAD": timedelta(minutes=30),
     "GRACE": timedelta(minutes=30),
-    "STEP_FAR": 60.0,
-    "STEP_CLOSE": 15.0,
-    # Close mode runs from this long before NET until this long after NET.
-    "CLOSE_BEFORE": timedelta(minutes=10),
-    "CLOSE_AFTER": timedelta(minutes=10),
     "MAX_PARALLEL": 3,
     "MAX_COST_USD": Decimal("1.00"),
     "MAX_WATCH_H": 8,
