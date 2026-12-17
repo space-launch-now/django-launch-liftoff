@@ -11,6 +11,7 @@ import pytest
 
 from launch_liftoff.engine.intake import Intake
 from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.pulses import said_at
 from launch_liftoff.engine.registry import WitnessRegistry
 from launch_liftoff.engine.speech_read import (
     READ_ERROR_KIND,
@@ -256,13 +257,15 @@ def test_hold_hold_hold_with_a_model_that_says_hold_gives_a_hold_pulse_at_those_
     assert kinds(out) == ["read"]
     pulse = out[0]
     assert pulse.witness == SPEECH
-    assert pulse.frame_at == at(95)  # the time of those words, not of the read
+    assert said_at(pulse) == at(95)  # the time of those words, not of the read
+    assert pulse.frame_at == at(100)  # stamped when the reply is handled (Tasks#1862)
     assert pulse.arrived_at == at(100)
     assert pulse.value == {
         "hold": True,
         "resumed": False,
         "called_off": False,
         "quote": "Hold, hold, hold",
+        "quote_start": at(95).isoformat(),
         "read_at": at(100).isoformat(),
         "placed": True,
         "quote_end": at(96.8).isoformat(),  # the end of the quoted words (Tasks#1862)
@@ -346,7 +349,7 @@ def test_the_same_hold_in_the_next_read_gives_no_second_pulse():
     step(witness, out)
     step(witness, out, clock, 11)
     assert len(vision.calls) == 2
-    assert [p.frame_at for p in out] == [
+    assert [said_at(p) for p in out] == [
         at(96.0)
     ]  # the first "on hold"; the second read repeats it
 
@@ -507,7 +510,7 @@ def test_each_call_of_a_read_is_its_own_pulse_timed_at_its_words():
     )
     words = say("hold hold", 80, 0.5) + say("we are resuming", 95, 0.5)
     pulses = SpeechReader(RecordedVision([reply_text])).read(words, at(100))
-    assert [(p.value["hold"], p.value["resumed"], p.frame_at) for p in pulses] == [
+    assert [(p.value["hold"], p.value["resumed"], said_at(p)) for p in pulses] == [
         (True, False, at(80)),
         (False, True, at(95)),
     ]

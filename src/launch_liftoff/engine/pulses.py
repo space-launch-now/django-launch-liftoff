@@ -15,7 +15,11 @@ from typing import Any
 
 from launch_liftoff.timeutil import iso, parse_iso, to_utc
 
-__all__ = ["Event", "Pulse", "Sequencer", "from_json", "to_json"]
+__all__ = ["QUOTE_START_KEY", "Event", "Pulse", "Sequencer", "from_json", "said_at", "to_json"]
+
+# In a speech ``read`` pulse: when the quoted words started (ISO text). The pulse itself is stamped
+# when the model's reply is handled, so ``frame_at`` is later than the words.
+QUOTE_START_KEY = "quote_start"
 
 
 def _aware_utc(name: str, value: datetime) -> datetime:
@@ -58,6 +62,20 @@ class Pulse:
         object.__setattr__(self, "value", copy)
         object.__setattr__(self, "frame_at", _aware_utc("frame_at", self.frame_at))
         object.__setattr__(self, "arrived_at", _aware_utc("arrived_at", self.arrived_at))
+
+
+def said_at(pulse: Pulse) -> datetime:
+    """When the thing that ``pulse`` reports was said or seen. A speech read is stamped when its
+    reply is handled (Tasks#1862: an older stamp would be dropped as late), and the start of its
+    words is in the value: use this for every comparison that means "when the words were spoken".
+    Any other pulse, and a value with no readable time, gives ``frame_at``."""
+    raw = pulse.value.get(QUOTE_START_KEY)
+    if isinstance(raw, str):
+        try:
+            return to_utc(parse_iso(raw))
+        except ValueError:
+            pass
+    return pulse.frame_at
 
 
 @dataclass(frozen=True)

@@ -29,7 +29,7 @@ from launch_liftoff.engine.actions import Action, Call, EnterMode
 from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import HOLD
 from launch_liftoff.engine.params import EngineParams
-from launch_liftoff.engine.pulses import Event
+from launch_liftoff.engine.pulses import Event, said_at
 from launch_liftoff.engine.trees.signals import (
     RECORD_WITNESS,
     SIGNAL_RECORD,
@@ -89,7 +89,7 @@ QUOTE_END_KEY = "quote_end"  # in the detail of a ``scrub_pending`` call
 
 @dataclass(frozen=True)
 class Pending:
-    """A scrub that was called and is not confirmed: the frame time of the first called-off words
+    """A scrub that was called and is not confirmed: the time of the first called-off words
     and the end of that sentence (the second words must start after it)."""
 
     at: datetime
@@ -146,8 +146,8 @@ def _is_called_off(event: Event) -> bool:
 def first_called_off(window: Iterable[Event], calls: Sequence[Call]) -> Event | None:
     """The earliest called-off read that is newer than the last time the count resumed, or None."""
     floor = _resumed_floor(calls)
-    found = [e for e in window if _is_called_off(e) and (floor is None or e.pulse.frame_at > floor)]
-    return min(found, key=lambda e: (e.pulse.frame_at, e.seq), default=None)
+    found = [e for e in window if _is_called_off(e) and (floor is None or said_at(e.pulse) > floor)]
+    return min(found, key=lambda e: (said_at(e.pulse), e.seq), default=None)
 
 
 def saved_state(found: Pending | None) -> dict[str, str] | None:
@@ -174,7 +174,7 @@ def restored_call(saved: object) -> Call | None:
 def _pending_call(first: Event) -> Call:
     end = first.pulse.value.get(SPEECH_QUOTE_END_KEY)
     detail = {QUOTE_END_KEY: end} if isinstance(end, str) else {}
-    return Call(CALL_SCRUB_PENDING, first.pulse.frame_at, (SIGNAL_SPEECH,), detail)
+    return Call(CALL_SCRUB_PENDING, said_at(first.pulse), (SIGNAL_SPEECH,), detail)
 
 
 def pending_rule(window: tuple[Event, ...], mode: ModeState, params: EngineParams) -> list[Action]:
@@ -243,7 +243,7 @@ def confirmations(
     floor = _resumed_floor(calls)
     out: list[Confirmation] = []
     for event in window:
-        at = event.pulse.frame_at
+        at = said_at(event.pulse)  # for speech: when the words were spoken
         if floor is not None and at <= floor:
             continue
         if _is_called_off(event):

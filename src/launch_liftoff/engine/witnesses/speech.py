@@ -311,7 +311,7 @@ class SpeechWitness(Witness):
         self._last_listen: datetime | None = None
         self._last_end: datetime | None = None  # the end of the newest clip
         self._keep = timedelta(seconds=params.speech_window_s)
-        self._reader = SpeechReader(vision, window_s=params.speech_window_s)
+        self._reader = SpeechReader(vision, window_s=params.speech_window_s, clock=self._now)
         self._lock = threading.Lock()
         self._words: list[HeardWord] = []
         self._counted: list[HeardWord] = []  # the numbers of each count that was seen

@@ -2,19 +2,22 @@
 
 ``SpeechReader.read`` asks the strong model about the last minute of speech, with the existing
 ``transcript_prompt`` and no picture. It gives one ``read`` pulse for each call the model
-makes (``hold``, ``resumed``, ``called_off``), each timed at the words of its quote (P31) and
-not at the time of the read. ``lifted_off`` is dropped: speech takes no part in a liftoff call
-(P5). A model that fails, or a reply that cannot be read, gives one ``read_error`` pulse.
+makes (``hold``, ``resumed``, ``called_off``). The time of the words of its quote (P31) is
+``quote_start`` in the value (``pulses.said_at``). The pulse itself is stamped when the reply is
+handled: the decider drops an event that is more than 30 s behind the newest one, and a timed read
+quotes words that are older than that (Tasks#1862). ``lifted_off`` is dropped: speech takes no
+part in a liftoff call (P5). A model that fails, or a reply that cannot be read, gives one
+``read_error`` pulse.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from launch_liftoff.engine.pulses import Pulse
+from launch_liftoff.engine.pulses import QUOTE_START_KEY, Pulse
 from launch_liftoff.parse import parse_speech_call
 from launch_liftoff.prompts import transcript_prompt
 from launch_liftoff.timeutil import iso
@@ -144,22 +147,29 @@ class SpeechReader:
     already reported, so the same words quoted by the next read give no second pulse.
     """
 
-    def __init__(self, vision: VisionBackend, window_s: float = 60.0) -> None:
+    def __init__(
+        self,
+        vision: VisionBackend,
+        window_s: float = 60.0,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self._vision = vision
+        self._clock = clock  # the time a reply is handled; None: the time of the read
         self._window = timedelta(seconds=window_s)
         # Each call reported: its name, its quote, where its words stood (None when the quote was
         # not found) and when the read gave it. A later read of the same sentence gives no pulse.
         self._reported: list[tuple[str, str, QuoteSpan | None, datetime]] = []
 
     def read(self, words: Sequence[HeardWord], now: datetime) -> list[Pulse]:
-        """One read. ``now`` is the time of the read, an aware time.
+        """One read. ``now`` is the time the read starts, an aware time.
 
         Returns one ``read`` pulse for each call the model makes, or one ``read_error``
-        pulse, or nothing (no words in the window, or the model made no call). A ``read``
-        pulse has ``frame_at`` at the words of the quote and ``arrived_at`` at ``now``. Its
-        value holds ``hold``, ``resumed`` and ``called_off`` (exactly one is true), ``quote``,
-        ``read_at`` (``now``) and ``placed`` (false when the quote was not found in the words,
-        and then ``frame_at`` is ``now``).
+        pulse, or nothing (no words in the window, or the model made no call). Each pulse has
+        ``frame_at`` and ``arrived_at`` at the time the reply is handled (``clock``). The value
+        of a ``read`` pulse holds ``hold``, ``resumed`` and ``called_off`` (exactly one is
+        true), ``quote``, ``quote_start`` (when the words of the quote started), ``read_at``
+        (``now``) and ``placed`` (false when the quote was not found in the words, and then
+        ``quote_start`` is ``now``).
         """
         window = [w for w in words if w.end >= now - self._window]
         if not window:
@@ -170,10 +180,15 @@ class SpeechReader:
             )
             call = parse_speech_call(reply.text, at=now)
         except Exception as exc:
-            return [self._error(exc, now)]
-        return self._pulses(call, window, now)
+            return [self._error(exc, self._handled(now))]
+        return self._pulses(call, window, now, self._handled(now))
 
-    def _pulses(self, call: SpeechCall, window: Sequence[HeardWord], now: datetime) -> list[Pulse]:
+    def _handled(self, now: datetime) -> datetime:
+        return now if self._clock is None else max(now, self._clock())
+
+    def _pulses(
+        self, call: SpeechCall, window: Sequence[HeardWord], now: datetime, handled: datetime
+    ) -> list[Pulse]:
         # ``call.lifted_off`` is dropped on purpose (P5).
         calls = (
             ("hold", call.hold, call.hold_quote),
@@ -193,10 +208,17 @@ class SpeechReader:
             value = {"hold": False, "resumed": False, "called_off": False}
             value[name] = True
             value.update(quote=quote, read_at=iso(now), placed=span is not None)
+            value[QUOTE_START_KEY] = iso(at)
             if span is not None:
                 value["quote_end"] = iso(span.line_end)
             pulses.append(
-                Pulse(witness=WITNESS, kind=READ_KIND, value=value, frame_at=at, arrived_at=now)
+                Pulse(
+                    witness=WITNESS,
+                    kind=READ_KIND,
+                    value=value,
+                    frame_at=handled,
+                    arrived_at=handled,
+                )
             )
         return pulses
 

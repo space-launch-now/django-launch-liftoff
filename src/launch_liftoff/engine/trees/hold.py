@@ -28,7 +28,8 @@ When more than one is in the window, the one with the earlier frame time wins (P
 
 Two rules hold for every signal:
 
-* A signal older than ``mode.entered_at`` is ignored: it belongs to the time before the hold
+* A signal older than ``mode.entered_at`` is ignored (for speech the time of the words counts,
+  ``pulses.said_at``): it belongs to the time before the hold
   (the same rule as ``signals.hold_exit``). A look is ignored too when it is at the entry
   itself: the look that was running when the hold began says nothing about the count after it.
 * The clock is a resume signal only when it stopped first. A hold can start from speech, a text
@@ -53,7 +54,7 @@ from launch_liftoff.engine.actions import Action, Call, EndWatch, EnterMode
 from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import COUNTDOWN, HOLD, SCRUBBED
 from launch_liftoff.engine.params import EngineParams
-from launch_liftoff.engine.pulses import Event
+from launch_liftoff.engine.pulses import Event, said_at
 from launch_liftoff.engine.table import TreeRegistry
 from launch_liftoff.engine.trees import scrub
 from launch_liftoff.engine.trees.countdown import LOOK_KIND, LOOK_WITNESS, YES_KEY, liftoff_rule
@@ -137,7 +138,7 @@ def _is(event: Event, witness: str, kind: str) -> bool:
 
 def _fresh(event: Event, since: datetime | None) -> bool:
     """False for a signal older than the entry into the mode."""
-    return since is None or event.pulse.frame_at >= since
+    return since is None or said_at(event.pulse) >= since
 
 
 def _flag(event: Event, witness: str, kind: str, key: str) -> bool:
@@ -183,9 +184,10 @@ def _net_exit(
 
 
 def _resume_times(window: tuple[Event, ...], since: datetime | None) -> list[tuple[datetime, str]]:
-    """Frame times at which the count is on again, oldest first, each with its signal name."""
+    """Times at which the count is on again, oldest first, each with its signal name (for speech
+    the time of the words)."""
     times = [
-        (e.pulse.frame_at, SIGNAL_SPEECH)
+        (said_at(e.pulse), SIGNAL_SPEECH)
         for e in window
         if _flag(e, SPEECH_WITNESS, SPEECH_READ_KIND, SPEECH_RESUMED_KEY) and _fresh(e, since)
     ]

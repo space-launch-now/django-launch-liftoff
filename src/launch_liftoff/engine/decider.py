@@ -44,7 +44,7 @@ from typing import Protocol
 from launch_liftoff.engine.actions import Action, Call, EndWatch
 from launch_liftoff.engine.modes import ENDED, ModeError
 from launch_liftoff.engine.params import EngineParams
-from launch_liftoff.engine.pulses import Event
+from launch_liftoff.engine.pulses import Event, said_at
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
 
 __all__ = ["LATE_LIMIT_S", "Decider", "ModeState", "Tree", "TreeError"]
@@ -67,8 +67,9 @@ class TreeError(ModeError):
 
 @dataclass(frozen=True)
 class ModeState:
-    """The mode a tree runs in. ``entered_at`` is the frame time of the event that moved the
-    watch into this mode (None for the start mode). ``calls`` is every call returned so far, in
+    """The mode a tree runs in. ``entered_at`` is the time of the event that moved the watch
+    into this mode (``pulses.said_at``: its frame time, or for a speech read the time of its
+    words; None for the start mode). ``calls`` is every call returned so far, in
     order, with the ones of the same run before a mode change; the decider fills it for each tree
     run, so a mode that a test builds by hand has none."""
 
@@ -161,8 +162,8 @@ class Decider:
 
     @property
     def entered_at(self) -> datetime | None:
-        """The frame time of the event that moved the watch into the current mode (None for the
-        start mode)."""
+        """``pulses.said_at`` of the event that moved the watch into the current mode (None for
+        the start mode)."""
         return self._mode.entered_at
 
     @property
@@ -202,7 +203,7 @@ class Decider:
             return []
         insort(self._window, event, key=_order)
         self._prune()
-        return self._decide(event.pulse.frame_at)
+        return self._decide(said_at(event.pulse))
 
     def _drop(self, event: Event) -> None:
         self._dropped.append(event)

@@ -36,7 +36,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from launch_liftoff.engine.pulses import Event
+from launch_liftoff.engine.pulses import Event, said_at
 from launch_liftoff.engine.speech_read import HeardWord, group_words
 from launch_liftoff.engine.trees import countdown, hold, signals
 from launch_liftoff.engine.witnesses.speech import AUDIO_ERROR_KIND, COUNTDOWN_KIND
@@ -170,10 +170,10 @@ def _hits(
     ]
     for event in events:
         pulse = event.pulse
-        if pulse.witness != signals.SPEECH_WITNESS or not lo <= pulse.frame_at <= hi:
+        if pulse.witness != signals.SPEECH_WITNESS or not lo <= said_at(pulse) <= hi:
             continue
         if pulse.kind == signals.SPEECH_READ_KIND:
-            found += [(pulse.frame_at, kind) for key, kind in _READ_KINDS if pulse.value.get(key)]
+            found += [(said_at(pulse), kind) for key, kind in _READ_KINDS if pulse.value.get(key)]
         elif pulse.kind == COUNTDOWN_KIND:
             found.append((pulse.frame_at, COUNT))
     return sorted(found)
