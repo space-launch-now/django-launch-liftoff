@@ -71,8 +71,8 @@ CALL_COUNT_RESUMED = "count_resumed"
 LEVEL_MEDIUM = "medium"
 LEVEL_HIGH = "high"
 
-# "In the same minute" (D18): a scrub card this close to the called-off words, before or after,
-# is the second signal.
+# "In the same minute" (D18): a scrub card that shows this long before the called-off words is
+# still their second signal. A card after the words has no time limit (Tasks#1862).
 SCRUB_CARD_WINDOW_S = 60.0
 
 SPEECH_CALLED_OFF_KEY = "called_off"
@@ -233,7 +233,7 @@ def confirmations(
 
     * words again: a called-off read whose quote is placed in the audio and starts after the end
       of the first sentence. The same sentence read twice is one signal, so it never counts;
-    * a scrub card within ``SCRUB_CARD_WINDOW_S`` of the first words;
+    * a scrub card: any time after the first words, or up to ``SCRUB_CARD_WINDOW_S`` before them;
     * a record pulse that moves the NET to another day (a move on the same day is a delay and
       is no signal);
     * the source saying the broadcast ended (``stream_lost`` with status ``ended``).
@@ -251,7 +251,7 @@ def confirmations(
             if placed and at > found.quote_end:
                 out.append(Confirmation(at, SIGNAL_SPEECH, False))
         elif _is_scrub_card(event):
-            if abs((at - found.at).total_seconds()) <= SCRUB_CARD_WINDOW_S:
+            if (found.at - at).total_seconds() <= SCRUB_CARD_WINDOW_S:
                 out.append(Confirmation(at, SIGNAL_TEXT, True))
         elif net_to_another_day(event):
             if at >= found.at:

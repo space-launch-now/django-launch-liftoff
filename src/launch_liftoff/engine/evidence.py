@@ -215,14 +215,17 @@ def _signal_events(
     """The pulses behind a hold or a scrub, among the signals the call names.
 
     A hold: the hold signals within ``signals.SAME_SECOND_S`` of the call time (the second that
-    the hold rule groups into one call). A scrub, or a scrub that is not confirmed (Tasks#1862):
-    the called-off speech and the scrub card within ``hold.SCRUB_CARD_WINDOW_S`` of it."""
+    the hold rule groups into one call). A scrub that is not confirmed (Tasks#1862): the
+    called-off speech and the scrub card within ``hold.SCRUB_CARD_WINDOW_S`` of it. A scrub:
+    the same from that long before it, with no limit after it, as the second signal has none."""
     if call_kind in (hold.CALL_SCRUB, scrub.CALL_SCRUB_PENDING):
+        window = hold.SCRUB_CARD_WINDOW_S
+        latest = window if call_kind == scrub.CALL_SCRUB_PENDING else float("inf")
         return [
             e
             for e in events
             if e.pulse.witness in names
-            and abs((said_at(e.pulse) - at).total_seconds()) <= hold.SCRUB_CARD_WINDOW_S
+            and -window <= (said_at(e.pulse) - at).total_seconds() <= latest
             and (
                 e.pulse.value.get(hold.SPEECH_CALLED_OFF_KEY) is True
                 or e.pulse.value.get(hold.TEXT_SCRUB_CARD_KEY) is True

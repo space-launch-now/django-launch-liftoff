@@ -143,13 +143,19 @@ def test_a_stopped_or_missing_clock_is_no_second_signal():
     assert signals_of(*rows) == []
 
 
-def test_a_scrub_card_in_the_same_minute_is_a_second_signal_and_independent():
+def test_a_scrub_card_after_the_words_is_a_second_signal_at_any_time():
     card = pulse("text", "text", {"scrub_card": True}, at(70))
     [one] = signals_of(card)
     assert (one.signal, one.independent) == ("text", True)
-    far = pulse("text", "text", {"scrub_card": True}, at(81))
-    assert signals_of(far) == []  # 61 s from the first words
+    late = pulse("text", "text", {"scrub_card": True}, at(600))
+    assert [c.signal for c in signals_of(late)] == ["text"]  # the design sets no limit
     assert signals_of(pulse("text", "text", {"hold_card": True}, at(30))) == []
+
+
+def test_a_scrub_card_before_the_words_counts_only_in_the_minute_before_them():
+    card = pulse("text", "text", {"scrub_card": True}, at(40))
+    assert [c.signal for c in signals_of(card, first=100, quote_end=105)] == ["text"]
+    assert signals_of(card, first=101, quote_end=105) == []
 
 
 def test_a_net_move_to_another_day_is_a_signal_and_a_move_on_the_same_day_is_not():

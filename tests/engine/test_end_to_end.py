@@ -529,6 +529,18 @@ def test_scrub_said_once_in_countdown_gives_a_notice_and_then_the_scrub_on_a_sec
     assert (launch.sent[1].signals, launch.sent[1].confidence) == (("speech", "text"), "high")
 
 
+def test_a_scrub_card_more_than_a_minute_after_the_words_makes_the_scrub_final(live):
+    script = {"speech": [called_off(-50)], "text": [scrub_card(15), scrub_card(20)]}
+    launch = Launch(-60, script, stop_after=200)
+
+    result = launch.run()
+
+    assert result.outcome == "scrub"
+    assert launch.kinds() == ["scrub_pending", "scrub"]
+    assert (launch.sent[1].signals, launch.sent[1].confidence) == (("speech", "text"), "high")
+    assert any("scrub card" in line for line in launch.sent[1].reasons)
+
+
 def test_scrub_said_once_in_prelaunch_gives_the_notice_and_moves_to_hold(live):
     launch = Launch(-60, {"speech": [called_off(-50)]}, stop_after=20)
 
