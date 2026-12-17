@@ -450,6 +450,17 @@ def test_a_slow_look_older_than_a_stop_or_a_spoken_hold_does_not_end_the_hold(ne
     assert decider.mode == COUNTDOWN
 
 
+def test_a_slow_look_older_than_the_scrub_words_does_not_resume_the_count():
+    decider, feed = watching()
+    feed(card(10), heard(30, 25, "called_off"))
+    assert kinds(decider) == ["hold", "scrub_pending"]
+    feed(slow_yes(20))  # the reply of the look comes after the reply with the words
+    assert decider.mode == HOLD
+    assert kinds(decider) == ["hold", "scrub_pending"]
+    feed(slow_yes(35))
+    assert kinds(decider) == ["hold", "scrub_pending", "count_resumed"]
+
+
 def test_no_random_mix_of_signals_loops_the_modes_or_calls_one_hold_twice():
     rng = random.Random(1862)
 

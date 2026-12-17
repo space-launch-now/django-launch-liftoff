@@ -217,6 +217,13 @@ def _held_until(window: tuple[Event, ...]) -> datetime | None:
     return max((s.at for s in find_hold_signals(window) if s.name in events), default=None)
 
 
+def _resume_floor(window: tuple[Event, ...], found: Pending | None) -> datetime | None:
+    """A resume signal must be newer than this: the newest hold that still stands and, with a
+    scrub open, the scrub words."""
+    floors = (_held_until(window), None if found is None else found.at)
+    return max((at for at in floors if at is not None), default=None)
+
+
 def _resume_times(
     window: tuple[Event, ...], since: datetime | None, found: Pending | None
 ) -> list[tuple[datetime, str]]:
@@ -255,8 +262,8 @@ def _resume_times(
             and (replied is None or e.pulse.frame_at > replied)
             and _restarted_after(e, found.at)
         ]
-    held = _held_until(window)
-    return sorted(t for t in times if held is None or t[0] > held)
+    floor = _resume_floor(window, found)
+    return sorted(t for t in times if floor is None or t[0] > floor)
 
 
 def _count_on(
@@ -291,14 +298,14 @@ def _look_exit(
     Only a look marked ``slow`` counts: the slow witness runs in ``HOLD`` and nothing else makes
     that mark. "After" is strict: a look stamped at the entry frame is not newer than the hold
     signal."""
-    held = _held_until(window)
+    floor = _resume_floor(window, found)
     yes = [
         e.pulse.frame_at
         for e in window
         if _flag(e, LOOK_WITNESS, LOOK_KIND, YES_KEY)
         and e.pulse.value.get(LOOK_SLOW_KEY) is True
         and (since is None or e.pulse.frame_at > since)
-        and (held is None or e.pulse.frame_at > held)
+        and (floor is None or e.pulse.frame_at > floor)
     ]
     if not yes:
         return None
