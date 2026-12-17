@@ -183,7 +183,6 @@ READ_CLOCK_MISSING = "clock_missing"
 READ_TEXT_CARD = "text_card"
 READ_RECORD_CHANGED = "record_changed"
 READ_NO_LIFTOFF = "no_liftoff"
-_RECORD_NET_KEYS = {"record.baseline": "net", "record.net": "new"}
 _RECORD_CHANGE_KINDS = ("record.net", "record.status")
 _FINAL_CALLS = (CALL_LIFTOFF, CALL_SCRUB)  # the calls that end the row and send its notice
 IN_FLIGHT_LIMIT_DETAIL = "no liftoff call within the limit after In Flight"
@@ -732,7 +731,6 @@ class _Watch:
         self._read_trigger = ReadTrigger()
         self._clock_kind: str | None = None  # the newest state of the clock witness
         self._card_up = False  # the newest text read showed a card
-        self._net: datetime | None = None  # the NET of the newest record pulse
         self._no_liftoff_asked: set[datetime] = set()  # the NETs that got their read after T-0
         self._audio_end: str | None = None  # why the audio ended for good (a feeds note), or None
         self._broadcast_over = False  # the source said that the broadcast ended
@@ -1305,24 +1303,17 @@ class _Watch:
             self._card_up = card
             if appeared:
                 return READ_TEXT_CARD
-        elif witness == signals.RECORD_WITNESS and kind in _RECORD_NET_KEYS:
-            self._note_net(pulse, _RECORD_NET_KEYS[kind])
-            if kind in _RECORD_CHANGE_KINDS:
-                return READ_RECORD_CHANGED
         elif witness == signals.RECORD_WITNESS and kind in _RECORD_CHANGE_KINDS:
             return READ_RECORD_CHANGED
-        elif kind == "tick" and self._net is not None:
-            due = self._net + timedelta(seconds=self._params.no_liftoff_read_after_s)
-            if pulse.frame_at >= due and self._net not in self._no_liftoff_asked:
-                self._no_liftoff_asked.add(self._net)
+        elif kind == "tick":
+            net = prelaunch.latest_net(self._decider.window)
+            if net is None:
+                return None
+            due = net + timedelta(seconds=self._params.no_liftoff_read_after_s)
+            if pulse.frame_at >= due and net not in self._no_liftoff_asked:
+                self._no_liftoff_asked.add(net)
                 return READ_NO_LIFTOFF
         return None
-
-    def _note_net(self, pulse: Pulse, key: str) -> None:
-        try:
-            self._net = to_utc(parse_iso(pulse.value[key]))
-        except (KeyError, TypeError, ValueError):
-            self._net = None
 
     def _note_mode_changes(self, old: str, actions: list[Action], cause: Event) -> None:
         """Keep each mode change that ``actions`` bring (Tasks#1974), from mode ``old``: on the
