@@ -26,6 +26,12 @@ never the scrub call. With a scrub open ("called, not confirmed") four things ca
 
 When more than one is in the window, the one with the earlier frame time wins (P29).
 
+The count is on again only by a signal that is newer than every hold signal in the window, and
+``COUNTDOWN`` then counts from the time of that signal (``EnterMode.at``). So a hold signal that
+the resume answered does not move the watch back to ``HOLD``, also when the event that brought the
+resume is a read of older words (Tasks#1862). With a scrub open a spoken ``resumed`` counts only
+when its words are after the words of the scrub.
+
 Two rules hold for every signal:
 
 * A signal older than ``mode.entered_at`` is ignored (for speech the time of the words counts,
@@ -82,6 +88,7 @@ from launch_liftoff.engine.trees.signals import (
     SIGNAL_SPEECH,
     SPEECH_READ_KIND,
     SPEECH_WITNESS,
+    find_hold_signals,
 )
 from launch_liftoff.timeutil import parse_iso, to_utc
 
@@ -205,6 +212,11 @@ def _restarted_after(event: Event, at: datetime) -> bool:
         return False
 
 
+def _held_until(window: tuple[Event, ...]) -> datetime | None:
+    """The time of the newest hold signal in the window: a resume signal must be newer."""
+    return max((s.at for s in find_hold_signals(window)), default=None)
+
+
 def _resume_times(
     window: tuple[Event, ...], since: datetime | None, found: Pending | None
 ) -> list[tuple[datetime, str]]:
@@ -213,7 +225,9 @@ def _resume_times(
     times = [
         (said_at(e.pulse), SIGNAL_SPEECH)
         for e in window
-        if _flag(e, SPEECH_WITNESS, SPEECH_READ_KIND, SPEECH_RESUMED_KEY) and _fresh(e, since)
+        if _flag(e, SPEECH_WITNESS, SPEECH_READ_KIND, SPEECH_RESUMED_KEY)
+        and _fresh(e, since)
+        and (found is None or said_at(e.pulse) > found.at)
     ]
     stops = [
         e.pulse.frame_at
@@ -241,14 +255,16 @@ def _resume_times(
             and (replied is None or e.pulse.frame_at > replied)
             and _restarted_after(e, found.at)
         ]
-    return sorted(times)
+    held = _held_until(window)
+    return sorted(t for t in times if held is None or t[0] > held)
 
 
 def _count_on(at: datetime, signal: str, found: Pending | None) -> tuple[Action, ...]:
     """The move back to ``COUNTDOWN``. With a scrub open it brings ``Call(count_resumed)``."""
+    move = EnterMode(COUNTDOWN, at)
     if found is None:
-        return (EnterMode(COUNTDOWN),)
-    return (scrub.count_resumed_call(at, signal, found), EnterMode(COUNTDOWN))
+        return (move,)
+    return (scrub.count_resumed_call(at, signal, found), move)
 
 
 def _resume_exit(
@@ -269,12 +285,14 @@ def _look_exit(
     Only a look marked ``slow`` counts: the slow witness runs in ``HOLD`` and nothing else makes
     that mark. "After" is strict: a look stamped at the entry frame is not newer than the hold
     signal."""
+    held = _held_until(window)
     yes = [
         e.pulse.frame_at
         for e in window
         if _flag(e, LOOK_WITNESS, LOOK_KIND, YES_KEY)
         and e.pulse.value.get(LOOK_SLOW_KEY) is True
         and (since is None or e.pulse.frame_at > since)
+        and (held is None or e.pulse.frame_at > held)
     ]
     if not yes:
         return None

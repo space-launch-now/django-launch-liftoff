@@ -25,9 +25,14 @@ def require_text(name: str, value: object) -> str:
 
 @dataclass(frozen=True)
 class EnterMode:
-    """Move the watch to another mode (the mode table says which moves are allowed)."""
+    """Move the watch to another mode (the mode table says which moves are allowed).
+
+    ``at`` is the time from which the new mode counts signals, when it is not the time of the
+    event that decided the move (the count on again, Tasks#1862). Two moves to one mode are equal
+    whatever their ``at``."""
 
     mode: str
+    at: datetime | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         require_text("mode", self.mode)

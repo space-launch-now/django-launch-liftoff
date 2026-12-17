@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 
 import pytest
@@ -253,3 +254,95 @@ def test_a_called_off_read_in_prelaunch_is_no_longer_ignored():
         out.extend(decider.feed(event))
     assert [a.kind for a in out if isinstance(a, Call)] == ["scrub_pending"]
     assert decider.mode == HOLD
+
+
+# -- the count resumed in the same window as the called-off words ----------------------------------
+
+
+def heard(sec, words, key):
+    """A read handled at ``sec`` of words that started at ``words``."""
+    value = {"called_off": False, "hold": False, "resumed": False, "placed": True, key: True}
+    value["quote"] = "invented words"
+    value["quote_start"] = iso(at(words))
+    value["quote_end"] = iso(at(words + 1))
+    return pulse("speech", "read", value, at(sec))
+
+
+def fed(mode, *rows):
+    """The actions of the real decider that starts in ``mode``, and the decider."""
+    parts = engine_parts()
+    decider = Decider(
+        parts.table, parts.trees, PARAMS, keep_latest=parts.keep_latest, start_mode=mode
+    )
+    return [action for event in script(*rows) for action in decider.feed(event)], decider
+
+
+@pytest.mark.parametrize("mode", [PRE_LAUNCH, COUNTDOWN, HOLD])
+@pytest.mark.parametrize("order", [("resumed", "called_off"), ("called_off", "resumed")])
+def test_resume_words_said_after_the_called_off_words_answer_the_scrub(mode, order):
+    words = {"called_off": 10, "resumed": 15}
+    actions, decider = fed(mode, *(heard(20, words[key], key) for key in order))
+    assert decider.mode == COUNTDOWN
+    assert scrub.pending(decider.calls) is None
+    calls = [a.kind for a in actions if isinstance(a, Call)]
+    # From HOLD with the resume fed first, the watch is in COUNTDOWN when the scrub is read.
+    assert calls == ["scrub_pending", "count_resumed"]
+
+
+@pytest.mark.parametrize("mode", [PRE_LAUNCH, COUNTDOWN, HOLD])
+@pytest.mark.parametrize("order", [("resumed", "called_off"), ("called_off", "resumed")])
+@pytest.mark.parametrize("resumed_words", [5, 10])  # before the scrub words, and with them
+def test_resume_words_not_said_after_the_called_off_words_do_not_answer_the_scrub(
+    mode, order, resumed_words
+):
+    words = {"called_off": 10, "resumed": resumed_words}
+    actions, decider = fed(mode, *(heard(20, words[key], key) for key in order))
+    assert decider.mode == HOLD
+    assert [a.kind for a in actions if isinstance(a, Call)] == ["scrub_pending"]
+
+
+@pytest.mark.parametrize("mode", [PRE_LAUNCH, COUNTDOWN, HOLD])
+@pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
+@pytest.mark.parametrize(
+    "resumed_words,called_off_words",
+    [(5, 7), (7, 5), (5, 5), (15, 5), (5, 15), (25, 15), (15, 25), (35, 5), (5, 35), (35, 37)],
+)
+def test_no_mix_of_speech_and_clock_signals_loops_the_modes(
+    mode, order, resumed_words, called_off_words
+):
+    """Every order of the four signals (each shorter order is a start of one of these)."""
+
+    def row(kind, sec):
+        if kind == 0:
+            return heard(sec, min(resumed_words, sec), "resumed")
+        if kind == 1:
+            return heard(sec, min(called_off_words, sec), "called_off")
+        if kind == 2:
+            return pulse("clock", "stopped", {}, at(sec))
+        return pulse("clock", "moving", {"restarted_at": iso(at(sec))}, at(sec))
+
+    fed(mode, *(row(kind, 10 * n) for n, kind in enumerate(order, start=1)))  # no TreeError
+
+
+def test_an_answered_hold_signal_stays_answered_when_a_later_move_of_the_run_leaves_countdown():
+    # The NET moves before the reply with the older words arrives: HOLD, COUNTDOWN (the count was
+    # on again), PRE_LAUNCH (the NET moved), and the stop that was answered must not hold again.
+    def tick(sec):
+        return pulse("tick", "tick", {}, at(sec))
+
+    record = {"net": iso(at(40)), "status": "Go for Launch"}
+    moved = {"old": iso(at(40)), "new": iso(at(130))}
+    _, decider = fed(
+        COUNTDOWN,
+        pulse("record", "record.baseline", record, at(0)),
+        tick(10),
+        pulse("clock", "stopped", {}, at(10)),
+        tick(20),
+        heard(20, 15, "resumed"),
+        tick(30),
+        pulse("record", "record.net", moved, at(30)),
+        tick(40),
+        heard(40, 5, "called_off"),
+    )
+    assert decider.mode == PRE_LAUNCH
+    assert [c.kind for c in decider.calls][-2:] == ["scrub_pending", "count_resumed"]
