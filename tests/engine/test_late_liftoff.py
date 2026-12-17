@@ -339,6 +339,74 @@ def test_a_pair_before_the_late_entry_is_out_of_span():
     assert [c.at for c in script.calls(CALL_OUT_OF_SPAN)] == [sec(202)]
 
 
+def test_a_late_countdown_from_hold_with_status_hold_has_no_late_span():
+    # The record says Hold from the start, so the watch is in HOLD. A slow yes past the two
+    # minutes opens COUNTDOWN, but the status at the entry is not Go: the span is the one around
+    # the NET, as before Tasks#2022, and a pair gives only the out-of-span note.
+    script = Script(status="Hold")
+    assert script.mode == HOLD
+    script.ticks(SPAN, 200)
+    assert script.slow(205) == [EnterMode(COUNTDOWN)]
+    script.fast(208)
+    script.fast(209)
+    assert script.mode == COUNTDOWN
+    assert script.calls(CALL_LIFTOFF) == []
+    assert [c.at for c in script.calls(CALL_OUT_OF_SPAN)] == [sec(209)]
+
+
+def test_a_late_countdown_from_hold_with_status_in_flight_has_no_late_span():
+    script = Script()
+    script.ticks(SPAN, 200)
+    script.spoken_hold(201)
+    assert script.mode == HOLD
+    script.status(202, "In Flight")
+    assert script.slow(205) == [EnterMode(COUNTDOWN)]
+    script.fast(208)
+    script.fast(209)
+    assert script.calls(CALL_LIFTOFF) == []
+
+
+def test_hold_then_go_then_a_late_liftoff_is_called_and_a_later_in_flight_keeps_the_span():
+    # The record says Hold, then Go at NET + 150 s. A slow yes in HOLD at NET + 205 s opens
+    # COUNTDOWN with status Go at the entry. Launch Library sets In Flight at NET + 240 s: the Go
+    # pulse is then past the late limit and only the In Flight pulse is kept, whose ``old`` says
+    # Go. The span stays, and the pair at NET + 242 s is the liftoff call.
+    script = Script(status="Hold")
+    script.ticks(SPAN, 149)
+    script.status(150, "Go for Launch", old="Hold")
+    script.ticks(151, 200)
+    assert script.mode == HOLD
+    assert script.slow(205) == [EnterMode(COUNTDOWN)]
+    script.ticks(206, 239)
+    script.status(240, "In Flight")
+    assert all(e.pulse.value.get("new") != "Go for Launch" for e in script.decider.window)
+    script.fast(241)
+    out = script.fast(242)
+    assert [type(a) for a in out] == [Call, EnterMode]
+    assert [c.at for c in script.calls(CALL_LIFTOFF)] == [sec(242)]
+
+
+def test_in_flight_set_during_a_late_countdown_keeps_the_late_span():
+    script = Script()
+    script.ticks(SPAN, 200)
+    assert script.slow(205) == [EnterMode(COUNTDOWN)]
+    script.status(208, "In Flight")
+    script.fast(209)
+    script.fast(210)
+    assert [c.at for c in script.calls(CALL_LIFTOFF)] == [sec(210)]
+
+
+def test_status_at_reads_the_status_before_the_first_change_after_the_time():
+    script = Script(status="Hold")
+    script.status(150, "Go for Launch", old="Hold")
+    assert prelaunch.status_at(script.decider.window, sec(100)) == "Hold"
+    assert prelaunch.status_at(script.decider.window, sec(200)) == "Go for Launch"
+    script.status(240, "In Flight")
+    window = script.decider.window
+    assert prelaunch.status_at(window, sec(200)) == "Go for Launch"  # the Go pulse is gone
+    assert prelaunch.status_at(window, sec(300)) == "In Flight"
+
+
 def test_the_slow_mark_and_look_names_match_the_look_witness():
     assert prelaunch.LOOK_SLOW_KEY == look_witness.SLOW_KEY
     assert prelaunch.LOOK_WITNESS == look_witness.WITNESS

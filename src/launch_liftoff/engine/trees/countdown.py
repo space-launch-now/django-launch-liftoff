@@ -8,9 +8,13 @@ NET of the newest record pulse (D28); a pair outside that span gives no call and
 Light, motion and speech take no part (P4, P5).
 
 A late entry (Tasks#2022, changes D28): when the mode was entered ``climb_after_s`` or more after
-the NET (a slow look or a heard count of the late ``PRE_LAUNCH``, or a slow look of ``HOLD``), the
-span runs from the entry to the entry plus ``climb_after_s``, the same time as the exit below. The
-NET that Launch Library holds is then known to be wrong, so the entry stands in for it.
+the NET (a slow look or a heard count of the late ``PRE_LAUNCH``, or a slow look of ``HOLD``) and
+the record status at the entry was Go for Launch, the span runs from the entry to the entry plus
+``climb_after_s``, the same time as the exit below. The NET that Launch Library holds is then
+known to be wrong, so the entry stands in for it. The status is the one at the entry
+(``prelaunch.status_at``): Launch Library often sets In Flight during the climb, and that must not
+take the span away. With any other status at the entry (Hold, In Flight and so on) the span is the
+one around the NET, as before Tasks#2022.
 
 Exits to ``PRE_LAUNCH``: a record NET pulse after the entry that leaves the NET more than
 ``net_move_exit_s`` ahead of the newest tick (P15), and ``climb_after_s`` after the NET with no
@@ -42,8 +46,9 @@ from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import LIFTOFF_CONFIRMED, PRE_LAUNCH
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event, Pulse
+from launch_liftoff.engine.statuses import is_go_for_launch
 from launch_liftoff.engine.table import TreeRegistry
-from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, latest_net, now_of
+from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, latest_net, now_of, status_at
 from launch_liftoff.engine.witnesses.wires import LIGHT_NAME, MOTION_NAME, blind_kind
 
 __all__ = [
@@ -119,7 +124,8 @@ def countdown_tree(
     now = now_of(window)
     if net is not None:
         pairs = _yes_pairs(window, params.look_every_s * LOOK_GAP_FACTOR)
-        inside = [t for t in pairs if _in_span(t, net, mode, params)]
+        start = _late_span_start(window, net, mode, params)
+        inside = [t for t in pairs if _in_span(t, net, start, params)]
         if inside:
             yield _call(CALL_LIFTOFF, inside[0], net)
             yield EnterMode(LIFTOFF_CONFIRMED)
@@ -175,10 +181,21 @@ def _late_entry(net: datetime, mode: ModeState, params: EngineParams) -> datetim
     return None
 
 
-def _in_span(at: datetime, net: datetime, mode: ModeState, params: EngineParams) -> bool:
-    """D28: from ``climb_before_s`` before to ``climb_after_s`` after the NET; after a late entry,
-    from the entry to ``climb_after_s`` after it."""
+def _late_span_start(
+    window: tuple[Event, ...], net: datetime, mode: ModeState, params: EngineParams
+) -> datetime | None:
+    """The late entry (``_late_entry``) when the record status at the entry was Go for Launch,
+    else None: the span is then the one around the NET."""
     late = _late_entry(net, mode, params)
+    if late is None or not is_go_for_launch(status_at(window, late)):
+        return None
+    return late
+
+
+def _in_span(at: datetime, net: datetime, late: datetime | None, params: EngineParams) -> bool:
+    """D28: from ``climb_before_s`` before to ``climb_after_s`` after the NET; after a late entry
+    with status Go (``late``, from ``_late_span_start``), from the entry to ``climb_after_s`` after
+    it."""
     if late is not None:
         return late <= at <= late + timedelta(seconds=params.climb_after_s)
     offset = (at - net).total_seconds()

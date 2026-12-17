@@ -80,6 +80,7 @@ __all__ = [
     "net_move_end_rule",
     "now_of",
     "register",
+    "status_at",
     "status_of",
     "time_rule",
     "witnesses_for",
@@ -94,6 +95,7 @@ _MOVE_KIND = "record.net"
 END_NET_MOVED = "net_moved"
 # The pulse kinds that carry the record status, and the key of the value that holds it (U8).
 _STATUS_KEYS = {"record.baseline": "status", "record.status": "new"}
+_MOVE_STATUS_KIND = "record.status"
 
 # Pass this to ``Decider(keep_latest=...)``: a NET or a status pulse can be older than the late
 # limit.
@@ -175,6 +177,27 @@ def status_of(window: Sequence[Event]) -> str | None:
     for event in reversed(window):
         key = _STATUS_KEYS.get(event.pulse.kind)
         if key is not None:
+            raw = event.pulse.value.get(key)
+            return raw if isinstance(raw, str) else None
+    return None
+
+
+def status_at(window: Sequence[Event], at: datetime) -> str | None:
+    """The record status at frame time ``at`` (the raw text), or None.
+
+    A status change after ``at`` holds the status before it (``old``), so the oldest change after
+    ``at`` gives the answer even when the decider has let the pulse before ``at`` go (it keeps
+    only the newest pulse of each kind past its late limit). With no change after ``at``, the
+    newest status pulse at or before it gives the answer. Two changes after ``at``, the first
+    already past the late limit, read as one: a short ``COUNTDOWN`` seldom sees two."""
+    ordered = sorted(window, key=lambda e: (e.pulse.frame_at, e.seq))
+    for event in ordered:
+        if event.pulse.kind == _MOVE_STATUS_KIND and event.pulse.frame_at > at:
+            raw = event.pulse.value.get("old")
+            return raw if isinstance(raw, str) else None
+    for event in reversed(ordered):
+        key = _STATUS_KEYS.get(event.pulse.kind)
+        if key is not None and event.pulse.frame_at <= at:
             raw = event.pulse.value.get(key)
             return raw if isinstance(raw, str) else None
     return None
