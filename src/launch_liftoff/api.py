@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # never runs: it keeps the names visible to type checkers and editors
     from launch_liftoff import conf
-    from launch_liftoff.backends.claude_cli import DEFAULT_COMMAND, ClaudeCliPool
+    from launch_liftoff.backends.claude_cli import DEFAULT_COMMAND, ClaudeCliPool, ask_claude
     from launch_liftoff.engine import hook, runner, statuses
     from launch_liftoff.engine.pulses import Pulse
     from launch_liftoff.engine.runner import (
@@ -42,6 +42,7 @@ if TYPE_CHECKING:  # never runs: it keeps the names visible to type checkers and
         register_modes_engine,
     )
     from launch_liftoff.engine.witness import Witness
+    from launch_liftoff.errors import VisionError
     from launch_liftoff.models import (
         LiftoffAdminSettings,
         LiftoffCall,
@@ -86,11 +87,13 @@ _HOME: dict[str, tuple[str, str | None]] = {
     "Notification": ("launch_liftoff.types", "Notification"),
     "Pulse": ("launch_liftoff.engine.pulses", "Pulse"),
     "STATUS_IDS": ("launch_liftoff.truth", "STATUS_IDS"),
+    "VisionError": ("launch_liftoff.errors", "VisionError"),
     "WatchResult": ("launch_liftoff.types", "WatchResult"),
     "Witness": ("launch_liftoff.engine.witness", "Witness"),
     "WitnessContext": ("launch_liftoff.engine.runner", "WitnessContext"),
     "Witnesses": ("launch_liftoff.engine.runner", "Witnesses"),
     "YtDlpFrameSource": ("launch_liftoff.sources.ytdlp", "YtDlpFrameSource"),
+    "ask_claude": ("launch_liftoff.backends.claude_cli", "ask_claude"),
     "conf": ("launch_liftoff.conf", None),
     "detection_notification": ("launch_liftoff.notify", "detection_notification"),
     "due_watches": ("launch_liftoff.services", "due_watches"),
@@ -125,11 +128,13 @@ __all__ = [
     "LiveCheck",
     "Notification",
     "Pulse",
+    "VisionError",
     "WatchResult",
     "Witness",
     "WitnessContext",
     "Witnesses",
     "YtDlpFrameSource",
+    "ask_claude",
     "conf",
     "detection_notification",
     "due_watches",
