@@ -29,6 +29,8 @@ def test_defaults_match_the_design():
     assert p.prelaunch_live_check_every_s == 30  # D31: the live check each 30 s in PRE_LAUNCH
     assert p.speech_chunk_s == 5  # D31: speech in 5 s chunks
     assert p.in_flight_limit_s == 60  # D34: 60 s after In Flight with no liftoff call
+    assert p.speech_timed_read_s == 30  # Tasks#1862: a timed speech read each 30 s
+    assert p.no_liftoff_read_after_s == 20  # Tasks#1862: a read 20 s after T-0 with no liftoff
 
 
 def test_every_field_is_pinned_by_the_test_above():
@@ -53,6 +55,8 @@ def test_every_field_is_pinned_by_the_test_above():
         "speech_chunk_s",
         "in_flight_limit_s",
         "max_model_calls",
+        "speech_timed_read_s",
+        "no_liftoff_read_after_s",
     }
 
 

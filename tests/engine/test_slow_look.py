@@ -260,9 +260,13 @@ def test_a_fast_yes_look_in_hold_does_not_end_the_hold():
 
 def test_the_exits_of_hold_still_win_when_they_come_first():
     decider = in_hold()
-    scrub = pulse("speech", "read", {"called_off": True, "quote": "words"}, at(-8))
-    actions = feed(decider, scrub, slow(-5, True), first_seq=100)
-    assert [type(a).__name__ for a in actions] == ["Call", "EnterMode"]
+    # Tasks#1862: the first called-off read is a notice; a second sentence is the scrub, and it
+    # comes before the slow yes, so it wins.
+    first = pulse("speech", "read", {"called_off": True, "quote": "words"}, at(-12))
+    second = pulse("speech", "read", {"called_off": True, "quote": "words"}, at(-8))
+    actions = feed(decider, first, second, slow(-5, True), first_seq=100)
+    assert [a.kind for a in actions if hasattr(a, "kind")] == ["scrub_pending", "scrub"]
+    assert [type(a).__name__ for a in actions] == ["Call", "Call", "EnterMode"]
     assert decider.mode == "SCRUBBED"
 
 

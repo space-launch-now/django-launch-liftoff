@@ -27,6 +27,7 @@ from launch_liftoff.engine.witnesses.clock import (
 from launch_liftoff.errors import VisionError
 from launch_liftoff.prompts import fast_frame_prompt
 from launch_liftoff.testing import RecordedVision, stub_frame, tiles_reply
+from launch_liftoff.timeutil import iso
 from launch_liftoff.types import ClockReading, TileReading, VisionReply
 from tests.helpers import at
 
@@ -138,6 +139,27 @@ def test_the_clock_counting_up_after_liftoff_is_moving():
     assert states([rig.read(0, "T+00:00:01"), rig.read(2, "T+00:00:03")]) == [MOVING, MOVING]
 
 
+def test_moving_after_a_stop_gives_the_time_of_the_restart_on_each_later_read():
+    # Tasks#1862: the HOLD tree must know when the count started again, and the decider keeps a
+    # "moving" pulse for 30 s only.
+    rig = Rig()
+    assert rig.read(0, "T-00:00:28").value == {}
+    assert rig.read(4, "T-00:00:28").kind == STOPPED
+    restart = {"restarted_at": iso(at(6))}
+    assert rig.read(6, "T-00:00:27").value == restart
+    assert rig.read(8, "T-00:00:25").value == restart
+    assert rig.read(10, None).value == {}  # no clock: nothing to say about it
+    assert rig.read(12, "T-00:00:21").value == restart
+
+
+def test_a_stopped_clock_that_goes_blank_and_comes_back_is_no_restart():
+    rig = Rig()
+    rig.read(0, "T-00:00:28")
+    assert rig.read(4, "T-00:00:28").kind == STOPPED
+    rig.read(6, None)
+    assert rig.read(8, "T-00:00:28").value == {}
+
+
 # --- no clock value in any pulse ---------------------------------------------------------
 
 
@@ -149,7 +171,7 @@ def test_no_pulse_holds_a_clock_value():
     assert STOPPED in states(pulses) and NO_CLOCK in states(pulses)
     sequencer = Sequencer()
     for p in pulses:
-        assert p.value == {}
+        assert set(p.value) <= {"restarted_at"}  # a time, never a clock value
         line = to_json(sequencer.stamp(p))
         assert "T-00" not in line and "T+00" not in line
 

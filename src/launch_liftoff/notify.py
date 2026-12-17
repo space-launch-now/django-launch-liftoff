@@ -10,7 +10,7 @@ from typing import Any
 from django.db import transaction
 
 from launch_liftoff import conf
-from launch_liftoff.mode_changes import mode_change_lines
+from launch_liftoff.mode_changes import SCRUB_OPEN_KEY, mode_change_lines
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSiteBreaker
 from launch_liftoff.timeutil import parse_iso, to_utc
 from launch_liftoff.types import Deps, Notification, NotificationKind, notification_kind_for
@@ -247,6 +247,18 @@ def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Not
     )
 
 
+def _result_kind(row: LiftoffDetection) -> NotificationKind | None:
+    """The kind of the notice of a finished row. A NET move sends none, but one with a scrub that
+    was called and not confirmed is a no result, and the notice says so (Tasks#1862). The outcome
+    stays ``net_moved``."""
+    kind = notification_kind_for(row.outcome)
+    if kind is None and row.outcome == "net_moved":
+        engine = extra_of(row).get("engine")
+        if isinstance(engine, dict) and SCRUB_OPEN_KEY in engine:
+            return "no_result"
+    return kind
+
+
 def finish_and_notify(detection: LiftoffDetection | int, deps: Deps) -> bool:
     """Claim and send the one notification for a finished row (plan 5, "Stopping a second").
 
@@ -255,7 +267,7 @@ def finish_and_notify(detection: LiftoffDetection | int, deps: Deps) -> bool:
     """
     pk = detection if isinstance(detection, int) else detection.pk
     row = LiftoffDetection.objects.get(pk=pk)
-    kind = notification_kind_for(row.outcome)
+    kind = _result_kind(row)
     if row.state != LiftoffDetection.State.DONE or kind is None:
         return False
     _keep_lost_stream_count(row)
@@ -286,6 +298,10 @@ def retry_notification(detection_id: int, deps: Deps) -> bool:
 
 
 HOLD_SIGNALS_KEY = "hold_signals"
+# ``{<event pk>: "scrub_pending" | "count_resumed"}``: the notice form of an event row that is not
+# a plain hold (Tasks#1862). The row is a hold row; a row with no entry here is a hold notice.
+EVENT_NOTICES_KEY = "event_notices"
+EVENT_NOTICE_KINDS: tuple[NotificationKind, ...] = ("scrub_pending", "count_resumed")
 
 
 def _hold_signals(detection: LiftoffDetection, event_pk: int) -> tuple[str, ...]:
@@ -298,6 +314,13 @@ def _speech_fields(kept: Any) -> dict[str, str]:
     """``speech_verdict`` and ``speech_note`` from the stored ``[verdict, note]`` pair."""
     verdict, note = (list(kept) + ["", ""])[:2] if isinstance(kept, list | tuple) else ("", "")
     return {"speech_verdict": verdict, "speech_note": note}
+
+
+def _event_kind(detection: LiftoffDetection, event_pk: int) -> NotificationKind:
+    """The notice form of an event row: ``hold``, or the one that ``EVENT_NOTICES_KEY`` names."""
+    kept = extra_of(detection).get(EVENT_NOTICES_KEY) or {}
+    named = kept.get(str(event_pk))
+    return named if named in EVENT_NOTICE_KINDS else "hold"
 
 
 def _hold_reasons(detection: LiftoffDetection, event_pk: int) -> tuple[str, ...]:
@@ -324,9 +347,11 @@ def _store_hold_signals(
     sheet: bytes | None = None,
     heard: tuple[str, ...] = (),
     speech: tuple[str, str] = ("", ""),
+    notice: str | None = None,
 ) -> None:
     """Keep the signals, the reason lines, the picture and the commentary of a hold on the watch
-    row, so a retry sends the same notice.
+    row, so a retry sends the same notice. ``notice`` names the form of a notice that is not a
+    plain hold (``EVENT_NOTICE_KINDS``).
 
     ``LiftoffEvent`` has no field for them and takes no new one. The change goes into the
     row object the caller holds, so a later save of that object keeps it. The pictures of the
@@ -343,6 +368,10 @@ def _store_hold_signals(
         kept = dict(extra.get(key) or {})
         kept[str(event_pk)] = value
         extra[key] = kept
+    if notice in EVENT_NOTICE_KINDS:
+        notices = dict(extra.get(EVENT_NOTICES_KEY) or {})
+        notices[str(event_pk)] = notice
+        extra[EVENT_NOTICES_KEY] = notices
     if sheet:
         sheets = dict(extra.get(HOLD_SHEETS_KEY) or {})
         sheets[str(event_pk)] = base64.b64encode(sheet).decode("ascii")
@@ -356,7 +385,7 @@ def event_notification(event: LiftoffEvent) -> Notification:
     detection = event.detection
     svc = svc_of(detection)
     return Notification(
-        kind="hold",
+        kind=_event_kind(detection, event.pk),
         launch_key=detection.launch_key,
         launch_name=svc.get("name") or detection.launch_key,
         attempt=detection.attempt,
@@ -385,19 +414,21 @@ def notify_event(
     sheet: bytes | None = None,
     heard: tuple[str, ...] = (),
     speech: tuple[str, str] = ("", ""),
+    notice: str | None = None,
 ) -> bool:
     """Claim and send the hold notification for one episode, on the event row.
 
     ``signals`` (the engine's hold), its ``reasons``, its ``sheet`` (the picture) and its
     commentary (``heard`` and the ``speech`` verdict and note) are stored first, on ``detection``
     when the caller holds that row, so a retry sends them again. A caller with no signals
-    passes none.
+    passes none. ``notice`` is ``scrub_pending`` or ``count_resumed`` for the notice forms of a
+    scrub that is not confirmed (Tasks#1862); the row stays a hold row.
     """
     if signals is not None:
         owner = (
             detection or LiftoffEvent.objects.select_related("detection").get(pk=event_id).detection
         )
-        _store_hold_signals(owner, event_id, signals, reasons, sheet, heard, speech)
+        _store_hold_signals(owner, event_id, signals, reasons, sheet, heard, speech, notice)
     return _claim_and_send(
         LiftoffEvent,
         event_id,

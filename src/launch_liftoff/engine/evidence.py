@@ -35,9 +35,9 @@ from datetime import datetime, timedelta
 
 from launch_liftoff.engine import commentary
 from launch_liftoff.engine.feeds import pick_spaced
-from launch_liftoff.engine.pulses import Event
+from launch_liftoff.engine.pulses import Event, said_at
 from launch_liftoff.engine.speech_read import HeardWord
-from launch_liftoff.engine.trees import countdown, hold, signals
+from launch_liftoff.engine.trees import countdown, hold, scrub, signals
 from launch_liftoff.timeutil import to_utc
 from launch_liftoff.types import Frame
 
@@ -152,7 +152,7 @@ def _speech_line(event: Event) -> str:
         else "read"
     )
     quote = _quote(value.get("quote"))
-    return f"{_clock(event.pulse.frame_at)} speech {heard}" + (f': "{quote}"' if quote else "")
+    return f"{_clock(said_at(event.pulse))} speech {heard}" + (f': "{quote}"' if quote else "")
 
 
 def _text_line(event: Event) -> str:
@@ -200,7 +200,7 @@ def _is_look(event: Event) -> bool:
 
 
 def _sorted(events: Iterable[Event]) -> list[Event]:
-    return sorted(events, key=lambda e: (e.pulse.frame_at, e.seq))
+    return sorted(events, key=lambda e: (said_at(e.pulse), e.seq))
 
 
 def _deciding_looks(events: Sequence[Event], at: datetime) -> list[Event]:
@@ -215,14 +215,17 @@ def _signal_events(
     """The pulses behind a hold or a scrub, among the signals the call names.
 
     A hold: the hold signals within ``signals.SAME_SECOND_S`` of the call time (the second that
-    the hold rule groups into one call). A scrub: the called-off speech and the scrub card within
-    ``hold.SCRUB_CARD_WINDOW_S`` of it."""
-    if call_kind == hold.CALL_SCRUB:
+    the hold rule groups into one call). A scrub that is not confirmed (Tasks#1862): the
+    called-off speech and the scrub card within ``hold.SCRUB_CARD_WINDOW_S`` of it. A scrub:
+    the same from that long before it, with no limit after it, as the second signal has none."""
+    if call_kind in (hold.CALL_SCRUB, scrub.CALL_SCRUB_PENDING):
+        window = hold.SCRUB_CARD_WINDOW_S
+        latest = window if call_kind == scrub.CALL_SCRUB_PENDING else float("inf")
         return [
             e
             for e in events
             if e.pulse.witness in names
-            and abs((e.pulse.frame_at - at).total_seconds()) <= hold.SCRUB_CARD_WINDOW_S
+            and -window <= (said_at(e.pulse) - at).total_seconds() <= latest
             and (
                 e.pulse.value.get(hold.SPEECH_CALLED_OFF_KEY) is True
                 or e.pulse.value.get(hold.TEXT_SCRUB_CARD_KEY) is True
@@ -232,7 +235,7 @@ def _signal_events(
         e
         for e in events
         if e.pulse.witness in names
-        and 0 <= (e.pulse.frame_at - at).total_seconds() <= signals.SAME_SECOND_S
+        and 0 <= (said_at(e.pulse) - at).total_seconds() <= signals.SAME_SECOND_S
         and signals.find_hold_signals([e])
     ]
 

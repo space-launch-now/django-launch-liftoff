@@ -61,7 +61,9 @@ def transcript_prompt(transcript: str) -> str:
         'the clock". Answer false for a hypothetical or a risk ("a scrub is possible", '
         '"if we scrub", "if for any reason launch is called off, a backup is tomorrow"), '
         'for a past event ("they scrubbed on Tuesday"), for a hold, and for a call about '
-        "another launch.\n"
+        "another launch. When it is true, quote the newest sentence that says it: of all the "
+        "lines that say that today's attempt is off, the one with the fewest seconds ago, even "
+        "when an earlier line says it more clearly.\n"
         "3. hold: true only when the speaker says now that the countdown is on hold or has "
         'stopped ("hold, hold, hold", "we are in a hold", "holding the count", "the count is '
         'holding"). A hold is a pause, not a scrub. A planned built-in hold counts. Answer false '

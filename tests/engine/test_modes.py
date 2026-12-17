@@ -69,7 +69,8 @@ def test_witnesses_by_mode():
     table = make_table()
     assert table.row(PRE_LAUNCH).witnesses == ("stream_live", "speech", "clock")
     assert table.row(COUNTDOWN).witnesses == ("look", "light", "motion", "clock", "speech")
-    assert table.row(HOLD).witnesses == ("look_slow", "clock", "speech", "text")
+    # Tasks#1862: the live check also runs in HOLD (the broadcast that ends is a second signal).
+    assert table.row(HOLD).witnesses == ("look_slow", "clock", "speech", "text", "stream_live")
     for name in (LIFTOFF_CONFIRMED, SCRUBBED, ENDED):
         assert table.row(name).witnesses == ()
 
@@ -80,7 +81,8 @@ def test_exits_follow_the_map_of_the_design():
     assert targets == {
         PRE_LAUNCH: {COUNTDOWN, HOLD, ENDED},
         COUNTDOWN: {PRE_LAUNCH, HOLD, LIFTOFF_CONFIRMED, ENDED},
-        HOLD: {COUNTDOWN, SCRUBBED, ENDED},
+        # Tasks#1862: a liftoff is called from HOLD while a scrub is not confirmed.
+        HOLD: {COUNTDOWN, SCRUBBED, LIFTOFF_CONFIRMED, ENDED},
         LIFTOFF_CONFIRMED: set(),
         SCRUBBED: set(),
         ENDED: set(),
@@ -293,7 +295,7 @@ def test_entering_a_mode_stops_the_others_and_keeps_the_shared_ones():
         ("start", ("look", "light", "motion")),
     ]
     switcher.enter(HOLD)
-    assert group.running == {"look_slow", "clock", "speech", "text"}
+    assert group.running == {"look_slow", "clock", "speech", "text", "stream_live"}
     switcher.enter(COUNTDOWN)
     assert group.running == {"look", "light", "motion", "clock", "speech"}
 

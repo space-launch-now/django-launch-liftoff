@@ -11,12 +11,13 @@ import pytest
 
 from launch_liftoff.engine.intake import Intake
 from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.pulses import said_at
 from launch_liftoff.engine.registry import WitnessRegistry
 from launch_liftoff.engine.speech_read import (
     READ_ERROR_KIND,
     HeardWord,
     SpeechReader,
-    find_quote,
+    find_quote_span,
     transcript_lines,
 )
 from launch_liftoff.engine.witness import WitnessGroup
@@ -25,6 +26,7 @@ from launch_liftoff.engine.witnesses.speech import (
     AUDIO_ERROR_KIND,
     CLIP_S,
     COUNTDOWN_KIND,
+    LAST_READ_WAIT_S,
     SPEECH,
     SpeechWitness,
     find_countdowns,
@@ -32,7 +34,9 @@ from launch_liftoff.engine.witnesses.speech import (
     words_from_segments,
 )
 from launch_liftoff.errors import StreamEnded, VisionError
+from launch_liftoff.phrases import speech_triggers
 from launch_liftoff.prompts import transcript_prompt
+from launch_liftoff.store import LEASE_MIN_S
 from launch_liftoff.testing import RecordedVision
 from launch_liftoff.types import AudioClip, Segment, Word
 from tests.helpers import NET, at
@@ -255,15 +259,18 @@ def test_hold_hold_hold_with_a_model_that_says_hold_gives_a_hold_pulse_at_those_
     assert kinds(out) == ["read"]
     pulse = out[0]
     assert pulse.witness == SPEECH
-    assert pulse.frame_at == at(95)  # the time of those words, not of the read
+    assert said_at(pulse) == at(95)  # the time of those words, not of the read
+    assert pulse.frame_at == at(100)  # stamped when the reply is handled (Tasks#1862)
     assert pulse.arrived_at == at(100)
     assert pulse.value == {
         "hold": True,
         "resumed": False,
         "called_off": False,
         "quote": "Hold, hold, hold",
+        "quote_start": at(95).isoformat(),
         "read_at": at(100).isoformat(),
         "placed": True,
+        "quote_end": at(96.8).isoformat(),  # the end of the quoted words (Tasks#1862)
     }
 
 
@@ -344,7 +351,7 @@ def test_the_same_hold_in_the_next_read_gives_no_second_pulse():
     step(witness, out)
     step(witness, out, clock, 11)
     assert len(vision.calls) == 2
-    assert [p.frame_at for p in out] == [
+    assert [said_at(p) for p in out] == [
         at(96.0)
     ]  # the first "on hold"; the second read repeats it
 
@@ -476,14 +483,14 @@ def test_the_read_covers_only_the_last_window_and_an_empty_window_asks_nothing()
 
 def test_find_quote_ignores_case_and_punctuation_and_takes_the_newest_match():
     words = say("hold hold hold", 10, 1.0) + say("then Hold, hold, hold again", 50, 1.0)
-    assert find_quote(words, "HOLD hold hold") == at(51)
-    assert find_quote(words, "nothing like it") is None
-    assert find_quote(words, "") is None
+    assert find_quote_span(words, "HOLD hold hold").start == at(51)
+    assert find_quote_span(words, "nothing like it") is None
+    assert find_quote_span(words, "") is None
 
 
 def test_find_quote_falls_back_to_the_first_four_words():
     words = say("we are in a hold now folks", 60, 1.0)
-    assert find_quote(words, "we are in a hold right now") == at(60)
+    assert find_quote_span(words, "we are in a hold right now").start == at(60)
 
 
 def test_a_quote_that_is_not_in_the_words_is_timed_at_the_read_and_marked():
@@ -505,7 +512,7 @@ def test_each_call_of_a_read_is_its_own_pulse_timed_at_its_words():
     )
     words = say("hold hold", 80, 0.5) + say("we are resuming", 95, 0.5)
     pulses = SpeechReader(RecordedVision([reply_text])).read(words, at(100))
-    assert [(p.value["hold"], p.value["resumed"], p.frame_at) for p in pulses] == [
+    assert [(p.value["hold"], p.value["resumed"], said_at(p)) for p in pulses] == [
         (True, False, at(80)),
         (False, True, at(95)),
     ]
@@ -563,3 +570,159 @@ def test_a_witness_names_its_stream_the_same_on_every_call_and_two_witnesses_dif
     assert names[1] == names[3]
     assert names[0] != names[1]
     assert all(name is not None for name in names)
+
+
+# --- Tasks#1862: the phrase list is a fast path, not a gate ------------------------------------
+
+OUTSIDE_THE_LIST = "well that is it for tonight everybody thanks for watching"
+
+
+def test_words_outside_the_phrase_list_get_a_timed_read_about_30_s_after_the_first_listen():
+    assert speech_triggers(OUTSIDE_THE_LIST) == set()  # no listed phrase: no fast path
+    vision = RecordedVision([json_reply(called_off=True, quote="that is it for tonight")])
+    witness, out, clock = make(Script(say(OUTSIDE_THE_LIST, 95, 0.5)), vision)
+    step(witness, out)  # the first listen, t=100: the words are new and nothing is due
+    step(witness, out, clock, 20)  # t=120
+    assert vision.calls == []
+    step(witness, out, clock, 10)  # t=130: 30 s after the first listen
+    assert len(vision.calls) == 1
+    assert [p.value["called_off"] for p in out] == [True]
+
+
+def test_a_timed_read_waits_for_new_words():
+    vision = RecordedVision([json_reply(), json_reply(called_off=True, quote="not launching")])
+    script = Script(say("the weather looks fine tonight", 95, 0.5))
+    witness, out, clock = make(script, vision)
+    step(witness, out)
+    step(witness, out, clock, 30)  # t=130: the timer is due and the words are new: read 1
+    assert len(vision.calls) == 1
+    step(witness, out, clock, 30)  # t=160: the timer is due but no new word came: no read
+    step(witness, out, clock, 30)  # t=190
+    assert len(vision.calls) == 1
+    script.chunks.append(say("we are not launching", 185, 0.5))
+    step(witness, out, clock, 30)  # t=220: new words and the timer: read 2
+    assert len(vision.calls) == 2
+
+
+def test_the_timed_reads_leave_no_gap_in_the_audio():
+    # A read each 30 s covers the last 60 s of words, so the words of one read are in the next.
+    vision = RecordedVision([json_reply(), json_reply()])
+    script = Script(say("alpha bravo", 110, 0.5), [], say("charlie delta", 150, 0.5))
+    witness, out, clock = make(script, vision)
+    step(witness, out)
+    step(witness, out, clock, 30)  # t=130: read 1 holds alpha and bravo
+    step(witness, out, clock, 30)  # t=160: read 2 holds charlie and delta and the words before
+    assert len(vision.calls) == 2
+    first, second = (call["prompt"] for call in vision.calls)
+    assert "alpha" in first and "charlie" in second
+    assert "alpha" in second and "delta" in second  # no word falls between two reads
+
+
+def test_a_request_from_the_watch_loop_starts_a_read_with_no_phrase_and_no_timer():
+    from launch_liftoff.engine.witnesses.speech import ReadTrigger
+
+    trigger = ReadTrigger()
+    vision = RecordedVision([json_reply(called_off=True, quote="that is it for tonight")])
+    witness, out, clock = make(Script(say(OUTSIDE_THE_LIST, 95, 0.5)), vision, trigger=trigger)
+    witness._emit = out.append  # the witness thread sets this while it runs
+    trigger.attach(witness.request_read)
+    step(witness, out)
+    assert vision.calls == []
+    trigger.request("clock_stopped")  # t=100: the clock stopped; the words are new
+    assert len(vision.calls) == 1
+
+
+def test_a_request_with_no_witness_attached_does_nothing():
+    from launch_liftoff.engine.witnesses.speech import ReadTrigger
+
+    ReadTrigger().request("clock_stopped")  # no target: no error
+
+
+def test_the_same_called_off_sentence_in_two_reads_gives_one_pulse():
+    # Tasks#1862 difference 3: with a read each 30 s, two reads can see one sentence. That is one
+    # signal, so the second read gives no pulse.
+    said = json_reply(called_off=True, quote="that is it for tonight")
+    vision = RecordedVision([said, said])
+    script = Script(say(OUTSIDE_THE_LIST, 95, 0.5), [], say("and one more word", 150, 0.5))
+    witness, out, clock = make(script, vision)
+    step(witness, out)
+    step(witness, out, clock, 30)  # read 1
+    step(witness, out, clock, 30)  # read 2 sees the same sentence
+    assert len(vision.calls) == 2
+    assert [p.value["called_off"] for p in out] == [True]
+
+
+# --- Tasks#1862: the words that no read held are read once when the audio ends ------------------
+
+
+def test_the_end_of_the_audio_forces_one_last_read_of_the_words_not_yet_read():
+    words = say(OUTSIDE_THE_LIST, 95, 0.5)
+    script = Script(words)
+    listens = []
+
+    def audio(seconds):
+        listens.append(seconds)
+        if len(listens) > 1:
+            raise StreamEnded("over")
+        return clip(0)
+
+    vision = RecordedVision([json_reply(called_off=True, quote="that is it for tonight")])
+    out: list = []
+    witness = SpeechWitness(audio, script, vision, now=Clock(), listen_every_s=0.01)
+
+    witness.run(out.append, threading.Event())
+
+    assert len(vision.calls) == 1
+    assert [p.value["called_off"] for p in out] == [True]
+
+
+def test_the_last_read_waits_for_the_read_in_flight_and_reads_only_new_words():
+    tasks: list = []
+    vision = RecordedVision([json_reply(), json_reply(resumed=True, resumed_quote="resuming")])
+    script = Script(say("alpha bravo", 95, 0.5), say("we are resuming", 120, 0.5))
+    witness, out, clock = make(script, vision, spawn=tasks.append)
+    step(witness, out)
+    step(witness, out, clock, 30)  # t=130: read 1 is in flight; the new words are not in it yet
+    witness._remember(say("and resuming", 128, 0.5))
+    last = threading.Thread(target=witness.last_read, args=(out.append,), daemon=True)
+    last.start()
+    last.join(0.2)
+    assert last.is_alive()  # it waits for read 1
+
+    tasks[0]()
+    last.join(5)
+
+    assert not last.is_alive()
+    assert len(vision.calls) == 2
+    assert [p.value["resumed"] for p in out] == [True]
+    assert witness.last_read(out.append) is True  # no new word: no read; its pulses may wait
+    assert len(vision.calls) == 2
+    fresh, _, _ = make(Script())
+    assert fresh.last_read(out.append) is False  # nothing was ever left to read
+
+
+def test_the_last_read_starts_no_read_when_the_stop_comes_while_it_waits():
+    tasks: list = []
+    vision = RecordedVision([json_reply(), json_reply()])
+    script = Script(say("alpha bravo", 95, 0.5), say("we are resuming", 120, 0.5))
+    witness, out, clock = make(script, vision, spawn=tasks.append)
+    step(witness, out)
+    step(witness, out, clock, 30)  # read 1 is in flight
+    witness._remember(say("and resuming", 128, 0.5))  # words that no read holds
+    stop = threading.Event()
+    last = threading.Thread(target=witness.last_read, args=(out.append, stop.is_set), daemon=True)
+    last.start()
+    last.join(0.2)
+    assert last.is_alive()  # it waits for read 1
+    stop.set()
+
+    tasks[0]()
+    last.join(5)
+
+    assert not last.is_alive()
+    assert len(vision.calls) == 1
+
+
+def test_the_wait_for_a_read_in_flight_leaves_half_of_the_lease():
+    # The loop saves a fresh lease just before the last read; the new read needs the rest of it.
+    assert LAST_READ_WAIT_S <= LEASE_MIN_S / 2

@@ -18,6 +18,18 @@ database, except the stored event writer (thread ``liftoff-eventstore``), which 
 connection when it ends. Every way out of the loop (a result, a stop, an exception) stops all
 witnesses and closes the event writers.
 
+A scrub in any mode (Tasks#1862). The first called-off read of the speech witness, in any mode, is
+a ``scrub_pending`` call (``trees/scrub.py``): a notice "Scrub called (not confirmed)" with the
+heard words, and the watch goes to ``HOLD`` and goes on. A second signal gives the ``scrub`` call;
+the count on again gives a ``count_resumed`` call ("Count resumed") and ``COUNTDOWN``. Both new
+calls are notes (no ``LiftoffCall`` row) and ride on a hold event row: the notice form is a marker
+in ``progress["extra"]["event_notices"]``. While a scrub is open the loop starts the look of
+``COUNTDOWN`` in ``HOLD`` beside the slow look (``_wanted``), and a stream that is lost ends
+the watch in ``HOLD`` only when the source says the broadcast ended. The loop also asks the speech
+witness for a read at once when a witness sees a strange event (``_request_reads``). A watch that
+ends because the stream is gone first has the speech witness read the words that no read held
+(``_hear_last_words``).
+
 What a call does here (unit U20). ``liftoff`` ends the row with outcome ``liftoff`` and sends the
 one notice, with the frame time of the call as the liftoff time. ``scrub`` does the same with
 outcome ``scrub`` and the level of the call. ``hold`` writes one event row and sends one hold
@@ -86,19 +98,20 @@ from launch_liftoff.engine.modes import DEFAULT_ROWS, ENDED, HOLD, ModeError
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.persist import WatchRow
 from launch_liftoff.engine.pulses import Event, Pulse, Sequencer
+from launch_liftoff.engine.read_requests import ReadRequester
 from launch_liftoff.engine.registry import WitnessFactory, WitnessRegistry
 from launch_liftoff.engine.speech_read import HeardWord
 from launch_liftoff.engine.spend import SpendMeter
 from launch_liftoff.engine.statuses import IN_FLIGHT, is_in_flight
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
-from launch_liftoff.engine.trees import countdown, hold, prelaunch, signals
+from launch_liftoff.engine.trees import countdown, hold, prelaunch, scrub, signals
 from launch_liftoff.engine.witness import ERROR_KIND, WitnessGroup
 from launch_liftoff.engine.witnesses import clock as clock_witness
 from launch_liftoff.engine.witnesses import stream_live as stream_live_witness
 from launch_liftoff.engine.witnesses import text as text_witness
 from launch_liftoff.engine.witnesses.look import LOOK_ERROR, LOOK_KIND, LookWitness
 from launch_liftoff.engine.witnesses.record import RecordSampler
-from launch_liftoff.engine.witnesses.speech import SPEECH, speech_factory
+from launch_liftoff.engine.witnesses.speech import SPEECH, ReadTrigger, speech_factory
 from launch_liftoff.engine.witnesses.tick import Ticker
 from launch_liftoff.engine.witnesses.wires import (
     FPS,
@@ -113,13 +126,14 @@ from launch_liftoff.mode_changes import (
     ENGINE_WITNESS,
     MODE_CHANGES_KEY,
     MODE_KIND,
+    SCRUB_OPEN_KEY,
     append_change,
     is_repeat,
     make_change,
     saved_changes,
 )
 from launch_liftoff.scorer import score_detection
-from launch_liftoff.timeutil import iso, parse_iso, to_utc
+from launch_liftoff.timeutil import iso, parse_iso, to_utc, utc_or_none
 from launch_liftoff.truth import TruthTracker
 from launch_liftoff.types import (
     NO_RESULT_OUTCOMES,
@@ -159,6 +173,11 @@ TREE_ERROR_OUTCOME = "vision_failed"  # the one existing outcome that says "the 
 CALL_LIFTOFF = countdown.CALL_LIFTOFF
 CALL_SCRUB = hold.CALL_SCRUB
 CALL_HOLD = signals.CALL_HOLD
+CALL_SCRUB_PENDING = scrub.CALL_SCRUB_PENDING
+CALL_COUNT_RESUMED = scrub.CALL_COUNT_RESUMED
+# The calls that open an event row with a notice of their own (a hold row with a marker).
+_NOTICE_CALLS = (CALL_SCRUB_PENDING, CALL_COUNT_RESUMED)
+SCRUB_NOT_CONFIRMED = "Scrub called, not confirmed."  # the start of a no-result detail
 _FINAL_CALLS = (CALL_LIFTOFF, CALL_SCRUB)  # the calls that end the row and send its notice
 IN_FLIGHT_LIMIT_DETAIL = "no liftoff call within the limit after In Flight"
 _END_OUTCOMES = {
@@ -177,6 +196,7 @@ IN_FLIGHT_LIMIT_OUTCOME = "timeout"
 END_LIFTOFF = "liftoff"
 END_IN_FLIGHT_LIMIT = "in_flight_limit"
 LIGHT, MOTION = countdown.WIRE_NAMES
+OPEN_SCRUB_LOOK = "look"  # the look of COUNTDOWN, which HOLD runs while a scrub is open
 STORE_CLOSE_S = 5.0  # how long the end of a watch waits for the stored log to drain
 SCORE_RULE = "d37-v1"  # the rule version of the scorer (D37)
 STREAM_LOST_OUTCOME = "stream_ended"  # the outcome for a stream that ends
@@ -238,10 +258,14 @@ def engine_parts(params: EngineParams | None = None) -> EngineParts:
     """
     params = params or EngineParams()
     trees = TreeRegistry()
-    prelaunch.register(trees, rules=[signals.status_exit, _hold_rule])
+    # The scrub notice rule comes before the hold rule: words that call the attempt off are a
+    # scrub that is not confirmed, and the first of them gives the call and the move to HOLD.
+    prelaunch.register(trees, rules=[signals.status_exit, scrub.pending_rule, _hold_rule])
     trees.register(
         countdown.TREE_NAME,
-        prelaunch.compose(signals.status_exit, _hold_rule, countdown.countdown_tree),
+        prelaunch.compose(
+            signals.status_exit, scrub.pending_rule, _hold_rule, countdown.countdown_tree
+        ),
     )
     _hold_tree_with_status_exit(trees)
     keep_latest = tuple(
@@ -337,6 +361,8 @@ class WitnessContext:
     on_audio_end: Callable[[str], None] | None = None
     # Called with the language verdict of the audio when it changes (``SpeechWitness``).
     on_language: Callable[[SpokenLanguage], None] | None = None
+    # The hand that asks the speech witness for a read at once (``ReadTrigger``).
+    read_trigger: ReadTrigger | None = None
 
 
 @dataclass(frozen=True)
@@ -380,6 +406,7 @@ def _speech_witness(ctx: WitnessContext) -> WitnessFactory | None:
         on_heard=ctx.on_heard,
         on_audio_end=ctx.on_audio_end,
         on_language=ctx.on_language,
+        trigger=ctx.read_trigger,
     )
 
 
@@ -673,7 +700,7 @@ class _Watch:
         self._deps = replace(deps, vision=_CountedVision(deps.vision, self._model_calls))
         saved_seq = saved.get("seq") if isinstance(saved.get("seq"), int) else 0
         self._table = parts.table
-        self._decider = self._make_decider(parts, saved.get("mode"))
+        self._decider = self._make_decider(parts, saved.get("mode"), saved.get(SCRUB_OPEN_KEY))
         path = event_path
         self._store_events = store_events
         last_seq = max(
@@ -695,7 +722,10 @@ class _Watch:
         self._sampler = RecordSampler()
         self._ticker = Ticker()
         self._wires = _WireLog()
+        self._read_trigger = ReadTrigger()
+        self._reads = ReadRequester(params)
         self._audio_end: str | None = None  # why the audio ended for good (a feeds note), or None
+        self._broadcast_over = False  # the source said that the broadcast ended
         self._calls: list[dict[str, Any]] = []
         self._memory: deque[Event] = deque(maxlen=PULSE_MEMORY_MAX)  # for the reasons of a call
         self._heard = HeardLog()  # what the speech witness heard, for the commentary of a call
@@ -722,11 +752,7 @@ class _Watch:
     @staticmethod
     def _saved_time(saved: Mapping[str, Any], key: str) -> datetime | None:
         """A time that an earlier run of this watch saved (None when missing or not a time)."""
-        raw = saved.get(key)
-        try:
-            return to_utc(parse_iso(raw)) if isinstance(raw, str) else None
-        except ValueError:
-            return None
+        return utc_or_none(saved.get(key))
 
     @classmethod
     def _saved_in_flight(cls, saved: Mapping[str, Any]) -> datetime | None:
@@ -734,14 +760,20 @@ class _Watch:
         return cls._saved_time(saved, "in_flight_at")
 
     @staticmethod
-    def _make_decider(parts: EngineParts, saved_mode: object) -> Decider:
+    def _make_decider(
+        parts: EngineParts, saved_mode: object, saved_scrub: object = None
+    ) -> Decider:
         def build(start: str | None) -> Decider:
+            # A scrub that was open at the last checkpoint stays open (Tasks#1862). Only in HOLD:
+            # any other saved mode never holds one. A state with no key, or a damaged one, loads.
+            open_scrub = scrub.restored_call(saved_scrub) if start == HOLD else None
             return Decider(
                 parts.table,
                 parts.trees,
                 parts.params,
                 keep_latest=parts.keep_latest,
                 start_mode=start,
+                start_calls=(open_scrub,) if open_scrub is not None else (),
             )
 
         if isinstance(saved_mode, str):
@@ -790,7 +822,7 @@ class _Watch:
         )
         try:
             while True:
-                if self._stop is not None and self._stop.is_set():
+                if self._stopping():
                     self._checkpoint(self._clock())
                     return self._row.result(None, steps, stopped=True)
                 spec = self._spec_for()
@@ -799,10 +831,16 @@ class _Watch:
                 self._observe_truth(spec, now)
                 ending = self._step(spec, now)
                 if ending is not None:
+                    if ending.outcome == STREAM_LOST_OUTCOME:
+                        ending = self._hear_last_words(ending)
                     return self._end(ending, steps)
                 self._sleep(LOOP_STEP_S)
         finally:
             self._shutdown()
+
+    def _stopping(self) -> bool:
+        """True when the host has told the watch to stop."""
+        return self._stop is not None and self._stop.is_set()
 
     def _step(self, spec: LaunchSpec | None, now: datetime) -> _Ending | None:
         if self._row_lost:
@@ -834,6 +872,31 @@ class _Watch:
             self._checkpoint(now)
         return None
 
+    def _hear_last_words(self, ending: _Ending) -> _Ending:
+        """The stream is gone and no timed read will come: the speech witness reads once the words
+        that no read held (Tasks#1862), and the decider takes what it finds before the watch ends.
+        Words that call the attempt off give the notice "not confirmed"; with the broadcast over
+        they give the scrub (the words, then the end of the broadcast)."""
+        self._stop_witnesses()
+        self._checkpoint(self._clock())  # a fresh lease: the model may take minutes
+        if self._row_lost:
+            return _ROW_ENDED
+        if not self._stopping():  # a child is killed soon after a stop: start no model read
+            self._read_trigger.last_read(self._intake.put, self._stopping)
+        # Also with nothing left to read: a read that ended just now still has its pulses queued.
+        after = self._decide()
+        found = after is not None and after.call is not None
+        if not found and self._broadcast_over and self._scrub_open():
+            # The end of the broadcast came before the words were read: give it to the decider
+            # again, after the notice, as the second signal.
+            now = self._clock()
+            lost = {"status": scrub.STREAM_ENDED_STATUS}
+            witness, kind = stream_live_witness.NAME, stream_live_witness.LOST_KIND
+            self._intake.put(Pulse(witness, kind, lost, now, now))
+            after = self._decide()
+            found = after is not None and after.call is not None
+        return after if found else ending
+
     def _end(self, ending: _Ending, steps: int) -> WatchResult:
         now = self._clock()
         self._stop_witnesses()  # the witnesses stop before the notice goes out; the writers after
@@ -852,7 +915,7 @@ class _Watch:
         self._row.finish(
             ending.outcome,
             now,
-            detail=ending.detail,
+            detail=self._ending_detail(ending),
             engine=self._engine_state(now, self._end_record(ending, now)),
             cost=self._meter.cost,
             model_calls=self._model_calls.count,
@@ -863,6 +926,19 @@ class _Watch:
         self._shutdown()  # the notice is out: close the writers before the tail
         self._close_truth(ending)
         return self._row.result(ending.outcome, steps)
+
+    def _ends_unconfirmed(self, ending: _Ending) -> bool:
+        """True for a no-result end, or a NET move, with a scrub called and not confirmed
+        (Tasks#1862): its notice must say so and must not read as a quiet end."""
+        no_result = ending.outcome in NO_RESULT_OUTCOMES or ending.outcome == "net_moved"
+        return ending.call is None and no_result and self._scrub_open()
+
+    def _ending_detail(self, ending: _Ending) -> str:
+        """The detail of the end, which the closing notice shows."""
+        if not self._ends_unconfirmed(ending):
+            return ending.detail
+        detail = "The NET moved." if ending.outcome == "net_moved" else ending.detail
+        return f"{SCRUB_NOT_CONFIRMED} {detail}".strip()
 
     # -- the truth tracker and the scorer -----------------------------------------------------
 
@@ -894,9 +970,7 @@ class _Watch:
     def _read_tail(self, truth: TruthTracker) -> None:
         """Read the spec once each loop step while the tail is open. The witnesses are stopped.
         A stop ends the tail early; the clock and the sleep are the loop's own."""
-        while truth.tail_open(self._clock()) and not (
-            self._stop is not None and self._stop.is_set()
-        ):
+        while truth.tail_open(self._clock()) and not self._stopping():
             self._sleep(LOOP_STEP_S)
             truth.poll(self._spec_for, self._clock())
 
@@ -920,10 +994,14 @@ class _Watch:
                 f"{self._params.max_model_calls} model calls",
             )
         net0 = self._row.net0
-        if spec.net > net0 and (
-            spec.net - net0 > lim.long_delay or to_utc(spec.net).date() != to_utc(net0).date()
-        ):
-            return _Ending("net_moved", f"NET moved from {iso(net0)}")
+        if spec.net > net0:
+            other_day = to_utc(spec.net).date() != to_utc(net0).date()
+            # A move to another day while a scrub is not confirmed is its second signal: the
+            # record pulse reaches the decider, which gives the scrub (Tasks#1862). A move on
+            # the same day is still a NET move.
+            second_signal = other_day and self._scrub_open()
+            if not second_signal and (spec.net - net0 > lim.long_delay or other_day):
+                return _Ending("net_moved", f"NET moved from {iso(net0)}")
         if now > spec.window_end + lim.grace:
             return _Ending("window_closed", "the window closed with no result")
         if self._feed is not None and getattr(self._feed, "ended", False):
@@ -959,6 +1037,7 @@ class _Watch:
         witnesses of the current mode."""
         self._group.stop_all()
         self._audio_end = None  # a new stream has its own audio
+        self._broadcast_over = False
         self._language = SpokenLanguage()
         witnesses = self._build_witnesses(
             WitnessContext(
@@ -970,6 +1049,7 @@ class _Watch:
                 self._heard.set,
                 self._note_audio_end,
                 self._note_language,
+                self._read_trigger,
             )
         )
         for name, factory in witnesses.factories.items():
@@ -997,19 +1077,30 @@ class _Watch:
         """The witnesses of the mode now: its row, changed for the late ``PRE_LAUNCH`` and the
         late ``COUNTDOWN`` (``prelaunch.witnesses_for``, Tasks#2022)."""
         mode = self._decider.mode
-        return prelaunch.witnesses_for(
+        wanted = prelaunch.witnesses_for(
             mode,
             self._table.row(mode).witnesses,
             self._decider.window,
             self._params,
             self._decider.entered_at,
         )
+        if mode == HOLD and self._scrub_open():
+            # A scrub that is not confirmed: the liftoff must not get slower (Tasks#1862). The look
+            # of COUNTDOWN runs each second beside the slow look. The slow look stays: past the
+            # climb span only its yes opens COUNTDOWN again, as with no scrub.
+            wanted = tuple(dict.fromkeys((*wanted, OPEN_SCRUB_LOOK)))
+        return wanted
+
+    def _scrub_open(self) -> bool:
+        """True while a scrub is called and not confirmed (``scrub.pending`` of the calls)."""
+        return scrub.pending(self._decider.calls) is not None
 
     def _apply_mode(self) -> None:
         """Stop the running witnesses that the mode does not name and start the ones it names.
         In the late ``PRE_LAUNCH`` the slow look runs and the clock does not; in a ``COUNTDOWN``
-        entered late with status Go the clock does not run (``_wanted``)."""
-        if self._stream is None:
+        entered late with status Go the clock does not run (``_wanted``). Nothing starts once the
+        watch is ending."""
+        if self._stream is None or self._witnesses_stopped:
             return
         wanted = self._applied = self._wanted()
         before = set(self._group.running())
@@ -1069,6 +1160,7 @@ class _Watch:
         final: Call | None = None  # the liftoff or scrub call that ends the row
         end: EndWatch | None = None
         changed = False
+        noticed = False  # a scrub notice call came: the open state is saved at once
         failure: _Ending | None = None  # a limit or a tree failure; a liftoff call beats it
         called: list[_Decided] = []  # every call of this batch; the wires are read once drained
         for event in self._intake.drain():
@@ -1077,6 +1169,7 @@ class _Watch:
             if self._stored is not None:
                 self._stored.put(event)
             self._wires.note(event.pulse)  # also after a call: a wire pulse of the same batch
+            self._request_reads(event.pulse)
             if event.pulse.witness in EVIDENCE_WITNESSES:
                 self._memory.append(event)
             if final is not None or failure is not None:
@@ -1085,6 +1178,7 @@ class _Watch:
             if failure is not None:
                 continue
             mode = self._decider.mode
+            deferred = self._broadcast_ended_in_open_scrub(event.pulse)
             try:
                 actions = self._decider.feed(event)
             except Exception as exc:
@@ -1106,6 +1200,16 @@ class _Watch:
                         self._row.open_hold(
                             action, self._evidence(action), list(self._mode_changes)
                         )
+                    elif action.kind in _NOTICE_CALLS:
+                        noticed = True
+                        # A scrub that is not confirmed, or the count on again: a notice of its
+                        # own on a hold row (no new column; a marker gives the form).
+                        self._row.open_hold(
+                            action,
+                            self._evidence(action),
+                            list(self._mode_changes),
+                            notice=action.kind,
+                        )
                 elif isinstance(action, EndWatch):
                     end = end or action
                     changed = True
@@ -1124,13 +1228,25 @@ class _Watch:
                     if action.mode != HOLD:
                         self._row.close_holds(self._clock())
                     changed = True
+            if (
+                deferred
+                and final is None
+                and end is None
+                and failure is None
+                and self._decider.mode == HOLD
+            ):
+                # The decider gave no scrub for the end of the broadcast: end as before.
+                failure = _Ending(STREAM_LOST_OUTCOME, "the stream is not live: ended")
         for decided in called:
             self._note_call(decided)
         if changed:
             self._apply_mode()
             self._checkpoint(self._clock())
-        elif self._stream is not None and self._wanted() != self._applied:
-            self._apply_mode()  # the late state began or ended with no mode change
+        else:
+            if self._stream is not None and self._wanted() != self._applied:
+                self._apply_mode()  # the late state or an open scrub began or ended
+            if noticed:
+                self._checkpoint(self._clock())
         if final is not None:
             return _Ending(final.kind, ", ".join(final.signals), final)
         if failure is not None:
@@ -1145,6 +1261,13 @@ class _Watch:
                 self._decider.mode,
             )
         return None
+
+    def _request_reads(self, pulse: Pulse) -> None:
+        """Ask the speech witness for a read at once when another witness sees something strange
+        (``ReadRequester``)."""
+        reason = self._reads.reason(pulse, self._decider.window)
+        if reason is not None:
+            self._read_trigger.request(reason)
 
     def _note_mode_changes(self, old: str, actions: list[Action], cause: Event) -> None:
         """Keep each mode change that ``actions`` bring (Tasks#1974), from mode ``old``: on the
@@ -1242,7 +1365,8 @@ class _Watch:
             frames = self._feed_frames()
             words, ran = self._heard.snapshot()
             # A hold's strip goes into ``progress``, which is saved whole every 15 s: a small one.
-            limit = HOLD_SHEET_MAX_BYTES if call is not None and call.kind == CALL_HOLD else None
+            small = call is not None and call.kind in (CALL_HOLD, *_NOTICE_CALLS)
+            limit = HOLD_SHEET_MAX_BYTES if small else None
             if call is None:
                 found = gather(
                     None, None, (), events, frames, words=words, speech_ran=ran, max_bytes=limit
@@ -1277,7 +1401,7 @@ class _Watch:
         """The evidence of the notice that ends the row, or None when the end sends none."""
         if ending.call is not None:
             return self._evidence(ending.call)
-        if ending.outcome in NO_RESULT_OUTCOMES:
+        if ending.outcome in NO_RESULT_OUTCOMES or self._ends_unconfirmed(ending):
             return self._evidence(None)
         return None
 
@@ -1315,6 +1439,17 @@ class _Watch:
             pulse.witness == stream_live_witness.NAME
             and pulse.kind == stream_live_witness.LOST_KIND
         ):
+            over = scrub.broadcast_ended(pulse)
+            if over:
+                self._broadcast_over = True
+            if self._decider.mode == HOLD and (
+                not over or self._broadcast_ended_in_open_scrub(pulse)
+            ):
+                # In HOLD a stream that stalls, replays or is not yet up is no end: the watcher
+                # can open it again. Only the source saying that the broadcast ended counts, and
+                # with a scrub open the decider takes it as the second signal (``_decide`` ends
+                # the watch itself when the decider gives no scrub).
+                return None
             return _Ending(
                 STREAM_LOST_OUTCOME, f"the stream is not live: {pulse.value.get('status')}"
             )
@@ -1322,6 +1457,10 @@ class _Watch:
             # Never log the message: it can hold text a model wrote.
             logger.warning("witness %s failed: %s", pulse.witness, pulse.value.get("error"))
         return None
+
+    def _broadcast_ended_in_open_scrub(self, pulse: Pulse) -> bool:
+        """True for a ``stream_lost`` pulse with status ``ended`` in ``HOLD`` with a scrub open."""
+        return self._decider.mode == HOLD and self._scrub_open() and scrub.broadcast_ended(pulse)
 
     def _tree_failed(self, exc: Exception) -> _Ending | None:
         """A tree broke its contract (or raised). Log each distinct message once, count, and end
@@ -1356,6 +1495,9 @@ class _Watch:
             state["in_flight_at"] = iso(self._in_flight_at)
         if self._in_flight_seen_at is not None:
             state["in_flight_seen_at"] = iso(self._in_flight_seen_at)
+        open_scrub = scrub.saved_state(scrub.pending(self._decider.calls))
+        if open_scrub is not None:
+            state[SCRUB_OPEN_KEY] = open_scrub
         if self._calls:
             # Stays beside the ``LiftoffCall`` table: a note of another kind than a ``CallKind``
             # (``wires_blind_exit``) has no row there (see the module docstring).

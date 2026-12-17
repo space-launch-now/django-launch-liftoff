@@ -201,8 +201,11 @@ def test_a_scrub_notice_has_the_called_off_words_and_the_card(live):
 
     launch.run()
 
-    scrub = launch.sent[1]
-    assert scrub.kind == "scrub"
+    # Tasks#1862: the words give the notice "scrub called, not confirmed"; the card in the same
+    # minute is the second signal that makes it final. Both carry the same two lines.
+    pending, scrub = launch.sent[1], launch.sent[2]
+    assert (pending.kind, scrub.kind) == ("scrub_pending", "scrub")
+    assert pending.reasons == ("13:59:40 speech called off",)  # the heard words only
     assert scrub.reasons == ("13:59:39 on-screen scrub card", "13:59:40 speech called off")
     assert size_of(scrub.sheet)[0] == STRIP_WIDTH
     assert bytes(launch.row().evidence_sheet) == scrub.sheet
@@ -259,9 +262,9 @@ def test_a_no_result_notice_shows_the_last_looks_and_the_newest_frame(live):
     (notice,) = launch.sent
     assert notice.kind == "no_result"
     assert notice.reasons == (
-        "13:59:49 look no 0.90",
         "13:59:50 look no 0.90",
         "13:59:51 look no 0.90",
+        "13:59:52 look no 0.90",  # queued when the limit saw the lost stream, and still taken
     )
     assert size_of(notice.sheet)[0] == STRIP_WIDTH
 
@@ -288,7 +291,9 @@ def test_the_log_tells_the_watch_the_modes_the_call_and_the_end(live, caplog):
     assert "watch start: launch launch-1 attempt 1 in mode PRE_LAUNCH" in lines
     assert any(
         re.fullmatch(
-            r"stream bound: launch launch-1 attempt 1, youtube stream, witnesses clock,speech", m
+            r"stream bound: launch launch-1 attempt 1, youtube stream, "
+            r"witnesses clock,speech,stream_live",
+            m,
         )
         for m in lines
     )

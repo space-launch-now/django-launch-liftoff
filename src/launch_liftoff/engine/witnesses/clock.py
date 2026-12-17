@@ -3,6 +3,8 @@
 Each ``clock_read_every_s`` it reads one frame with the fast tier and pulses a state only:
 ``moving``, ``stopped`` or ``no_clock``. **The pulse never carries the clock value** (Caleb:
 no decision relies on the clock; only whether it moves). The text stays inside the witness.
+After a stop, each ``moving`` pulse also holds ``restarted_at``, the frame time at which the
+clock started to move again (Tasks#1862).
 
 * ``moving``: a clock shows and its text changed within ``clock_still_s`` of frame time. Pulsed
   at each read.
@@ -22,12 +24,13 @@ from datetime import UTC, datetime
 
 from launch_liftoff.engine.feeds import FrameFeedLike
 from launch_liftoff.engine.params import EngineParams
-from launch_liftoff.engine.pulses import Pulse
+from launch_liftoff.engine.pulses import RESTARTED_AT_KEY, Pulse
 from launch_liftoff.engine.registry import WitnessFactory
 from launch_liftoff.engine.witness import Emit, Witness
 from launch_liftoff.errors import VisionError
 from launch_liftoff.parse import parse_frame
 from launch_liftoff.prompts import fast_frame_prompt
+from launch_liftoff.timeutil import iso
 from launch_liftoff.types import VisionBackend, VisionReply
 
 __all__ = [
@@ -53,7 +56,8 @@ class ClockTracker:
 
     ``observe(text, at)`` takes the clock text of one read (None for no clock) and the frame
     time, and returns the state to pulse, or None when there is nothing new to say (a clock that
-    goes on standing still after its one ``stopped``).
+    goes on standing still after its one ``stopped``). ``restarted_at`` is the frame time of the
+    newest change of text that ended a stop, or None.
     """
 
     def __init__(self, still_s: float) -> None:
@@ -63,6 +67,7 @@ class ClockTracker:
         self._text: str | None = None
         self._since: datetime | None = None
         self._stopped = False
+        self.restarted_at: datetime | None = None
 
     def observe(self, text: str | None, at: datetime) -> str | None:
         if not text:
@@ -70,6 +75,8 @@ class ClockTracker:
             self._stopped = False
             return NO_CLOCK
         if text != self._text:
+            if self._stopped:
+                self.restarted_at = at
             self._text, self._since, self._stopped = text, at, False
             return MOVING
         if self._stopped:
@@ -129,7 +136,12 @@ class ClockWitness(Witness):
             return self._pulse(ERROR_KIND, {"error": type(exc).__name__}, frame.taken_at)
         text = reading.clock.text if reading.clock is not None else None
         state = self._tracker.observe(text, frame.taken_at)
-        return None if state is None else self._pulse(state, {}, frame.taken_at)
+        if state is None:
+            return None
+        value = {}
+        if state == MOVING and self._tracker.restarted_at is not None:
+            value[RESTARTED_AT_KEY] = iso(self._tracker.restarted_at)
+        return self._pulse(state, value, frame.taken_at)
 
     def run(self, emit: Emit, stop: threading.Event) -> None:
         while not stop.is_set():

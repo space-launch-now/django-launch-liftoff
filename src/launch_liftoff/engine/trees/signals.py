@@ -29,7 +29,7 @@ from launch_liftoff.engine.actions import Action, Call, EndWatch, EnterMode
 from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import HOLD
 from launch_liftoff.engine.params import EngineParams
-from launch_liftoff.engine.pulses import Event, Pulse
+from launch_liftoff.engine.pulses import Event, Pulse, said_at
 from launch_liftoff.engine.statuses import (
     FAILURE,
     IN_FLIGHT,
@@ -138,15 +138,16 @@ def _signal_name(event: Event) -> str | None:
 def find_hold_signals(window: Iterable[Event], since: datetime | None = None) -> list[HoldSignal]:
     """The hold signals in ``window``, oldest first (ties by sequence number).
 
-    ``since`` drops the signals whose frame time is before it: a signal from before the watch
+    The time of a signal is ``pulses.said_at``: for speech, when the words were spoken.
+    ``since`` drops the signals whose time is before it: a signal from before the watch
     entered its mode was answered then (or by the mode before), and must not move it again.
     """
     found = []
     for event in window:
         name = _signal_name(event)
-        if name is None or (since is not None and event.pulse.frame_at < since):
+        if name is None or (since is not None and said_at(event.pulse) < since):
             continue
-        found.append((event.pulse.frame_at, event.seq, name))
+        found.append((said_at(event.pulse), event.seq, name))
     found.sort()
     return [HoldSignal(name, frame_at) for frame_at, _, name in found]
 

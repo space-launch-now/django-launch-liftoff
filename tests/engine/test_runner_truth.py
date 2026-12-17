@@ -267,11 +267,14 @@ def test_the_default_witnesses_give_the_live_check_the_streams_own_check(live):
     assert stream.live_check_calls == 1
 
 
-def test_the_mode_table_names_the_live_check_for_prelaunch_only():
+def test_the_mode_table_names_the_live_check_for_prelaunch_and_hold_only():
     from launch_liftoff.engine.modes import DEFAULT_ROWS
 
     named = {row.name for row in DEFAULT_ROWS if "stream_live" in row.witnesses}
-    assert named == {"PRE_LAUNCH"}
+    assert named == {
+        "PRE_LAUNCH",
+        "HOLD",
+    }  # HOLD: the broadcast that ends confirms a scrub (Tasks#1862)
 
 
 def test_the_replay_command_passes_the_switch():

@@ -15,12 +15,16 @@ What a tree must meet (the contract of units U15 to U19)
 * ``window`` is a tuple of every event the decider still holds, sorted by ``(frame_at, seq)``.
   The tree reads the whole window each time: it runs again on each new event, and a late event
   can change what the window shows.
-* ``mode`` is a ``ModeState``: the mode name, and the frame time of the event that moved the
-  watch into it (None for the start mode).
+* ``mode`` is a ``ModeState``: the mode name, the frame time of the event that moved the
+  watch into it (None for the start mode) and the calls the decider has returned so far. A tree
+  that needs a state that outlives the 30 s window ("a scrub was called and is not confirmed")
+  reads it from these calls.
 * ``params`` is the ``EngineParams`` the decider was made with.
-* It returns ``EnterMode``, ``Call`` and ``EndWatch`` objects, or nothing. It is a pure function
-  of its three arguments: it reads no clock, keeps no state between runs, changes nothing it
-  was given and starts no thread. The time of a ``Call`` is the frame time of the event that
+* It returns ``EnterMode``, ``Call`` and ``EndWatch`` objects, or nothing. ``EnterMode.at``
+  sets the ``entered_at`` of the new mode; without it that is the time of the event, or the
+  newest ``at`` of an earlier move of the same run when that is later. It is a pure function of
+  its three arguments: it reads no clock, keeps no state between runs, changes nothing it was
+  given and starts no thread. The time of a ``Call`` is the frame time of the event that
   decided it, and the tree sets it.
 * The decider asks the tree again on every event, so it will return the same ``Call`` again
   and again. The decider returns a given ``Call`` once and drops the repeats. A call is final:
@@ -34,15 +38,15 @@ import logging
 from bisect import insort
 from collections import deque
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from numbers import Real
 from typing import Protocol
 
-from launch_liftoff.engine.actions import Action, Call, EndWatch
+from launch_liftoff.engine.actions import Action, Call, EndWatch, EnterMode
 from launch_liftoff.engine.modes import ENDED, ModeError
 from launch_liftoff.engine.params import EngineParams
-from launch_liftoff.engine.pulses import Event
+from launch_liftoff.engine.pulses import Event, said_at
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
 
 __all__ = ["LATE_LIMIT_S", "Decider", "ModeState", "Tree", "TreeError"]
@@ -65,11 +69,16 @@ class TreeError(ModeError):
 
 @dataclass(frozen=True)
 class ModeState:
-    """The mode a tree runs in. ``entered_at`` is the frame time of the event that moved the
-    watch into this mode (None for the start mode)."""
+    """The mode a tree runs in. ``entered_at`` is the ``at`` of the ``EnterMode`` that moved the
+    watch into this mode, or with none the time of the event (``pulses.said_at``: its frame time,
+    or for a speech read the time of its words; see the module text). It is None for the start
+    mode. ``calls`` is every call returned so far, in
+    order, with the ones of the same run before a mode change; the decider fills it for each tree
+    run, so a mode that a test builds by hand has none."""
 
     name: str
     entered_at: datetime | None = None
+    calls: tuple[Call, ...] = ()
 
 
 class Tree(Protocol):
@@ -104,11 +113,15 @@ class Decider:
 
     ``start_mode`` makes the decider begin in another mode than the table's start mode, with an
     empty window (a watch that restarts enters the mode it saved). It must be a mode of the
-    table and not a final one.
+    table and not a final one. ``start_calls`` are calls that an earlier run of the watch made and
+    that the mode still needs (an open scrub, Tasks#1862): the decider holds them as returned, so
+    a tree reads them in ``ModeState.calls`` and never returns them again.
 
     A mode change inside ``feed`` takes effect at once: the tree of the new mode runs on the
     same window before ``feed`` returns, so one event can bring a mode change and the call that
-    follows it. A final mode stops the decider: it takes no more events.
+    follows it. A run can leave a mode and come back to it (a scrub notice and the count on again
+    in one event); a run that enters one mode twice is a loop. A final mode stops the decider: it
+    takes no more events.
     """
 
     def __init__(
@@ -120,6 +133,7 @@ class Decider:
         late_limit_s: float = LATE_LIMIT_S,
         keep_latest: Collection[str] = (),
         start_mode: str | None = None,
+        start_calls: Iterable[Call] = (),
     ) -> None:
         if (
             isinstance(late_limit_s, bool)
@@ -141,8 +155,8 @@ class Decider:
             raise ModeError(f"start_mode {start_mode!r} is unknown or final")
         self._mode = ModeState(table.start if start_mode is None else start_mode)
         self._window: list[Event] = []
-        self._issued: set[tuple] = set()
-        self._calls: list[Call] = []
+        self._calls: list[Call] = list(start_calls)
+        self._issued: set[tuple] = {_call_key(call) for call in self._calls}
         self._dropped: deque[Event] = deque(maxlen=_DROPPED_KEPT)
         self._dropped_count = 0
 
@@ -153,8 +167,7 @@ class Decider:
 
     @property
     def entered_at(self) -> datetime | None:
-        """The frame time of the event that moved the watch into the current mode (None for the
-        start mode)."""
+        """``ModeState.entered_at`` of the current mode (None for the start mode)."""
         return self._mode.entered_at
 
     @property
@@ -194,7 +207,7 @@ class Decider:
             return []
         insort(self._window, event, key=_order)
         self._prune()
-        return self._decide(event.pulse.frame_at)
+        return self._decide(said_at(event.pulse))
 
     def _drop(self, event: Event) -> None:
         self._dropped.append(event)
@@ -229,14 +242,14 @@ class Decider:
         out: list[Action] = []
         new_keys: set[tuple] = set()
         new_calls: list[Call] = []
-        visited: set[str] = set()
+        entered: set[str] = set()  # not the mode the event found: a run can come back to it
         while True:
             row = self._table.row(mode.name)
             if row.final:
                 break
-            visited.add(mode.name)
             moved = False
-            for action in self._run_tree(row.tree, window, mode):
+            seen = (*self._calls, *new_calls)
+            for action in self._run_tree(row.tree, window, replace(mode, calls=seen)):
                 if isinstance(action, Call):
                     key = _call_key(action)
                     if key in self._issued or key in new_keys:
@@ -247,13 +260,17 @@ class Decider:
                     target = ENDED if isinstance(action, EndWatch) else action.mode
                     if not self._table.allows(mode.name, target):
                         raise TreeError(f"{mode.name} has no exit to {target}")
-                    mode = ModeState(target, at)
+                    since = action.at if isinstance(action, EnterMode) else None
+                    if since is not None:
+                        at = max(at, since)  # a later move of this run counts from no earlier
+                    mode = ModeState(target, since or at)
                     moved = True
                 out.append(action)
             if not moved:
                 break
-            if mode.name in visited:
+            if mode.name in entered:
                 raise TreeError(f"a loop of mode changes inside one event, back to {mode.name}")
+            entered.add(mode.name)
         self._mode = mode
         self._issued |= new_keys
         self._calls.extend(new_calls)

@@ -14,7 +14,7 @@ from typing import Any
 __all__ = ["EngineParams"]
 
 # Numbers that have no settings column: ``from_settings`` leaves them at their code default.
-_CODE_ONLY = frozenset({"max_model_calls"})
+_CODE_ONLY = frozenset({"max_model_calls", "speech_timed_read_s", "no_liftoff_read_after_s"})
 
 
 @dataclass(frozen=True)
@@ -61,6 +61,11 @@ class EngineParams:
     # The default is a guess: about 40 minutes of HOLD at its rates, or ten normal countdowns.
     # It has no settings column (no migration); a host passes its own ``EngineParams``.
     max_model_calls: int = 2000
+    # Tasks#1862 (guesses of the design write-up; no settings column): the speech witness reads
+    # the transcript each 30 s whatever the words say, so a scrub in words that no phrase list
+    # holds is still heard; and when T-0 passes with no liftoff a read starts 20 s after T-0.
+    speech_timed_read_s: float = 30.0
+    no_liftoff_read_after_s: float = 20.0
 
     @classmethod
     def from_settings(cls, get: Callable[[str], Any]) -> EngineParams:

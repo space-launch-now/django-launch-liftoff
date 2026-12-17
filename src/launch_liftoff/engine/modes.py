@@ -118,10 +118,15 @@ DEFAULT_ROWS: tuple[ModeRow, ...] = (
         HOLD,
         # Section 7.4 pulses: the clock (D21), speech (D18), on-screen text (D18), and the slow
         # look (P24, D36: one look each 10 s; it catches a climb when nobody announces it).
-        ("look_slow", "clock", "speech", "text"),
+        # Tasks#1862: the live check also runs here, for the broadcast that ends while a scrub is
+        # not confirmed (a stream that only stalls is no end, see ``runner._account``).
+        ("look_slow", "clock", "speech", "text", "stream_live"),
         "hold",
         (
             ModeExit(SCRUBBED, ("D18", "D24")),
+            # Tasks#1862: while a scrub is not confirmed the look runs each second here and a
+            # liftoff it sees is called as in COUNTDOWN. No new mode.
+            ModeExit(LIFTOFF_CONFIRMED, ("P4",)),
             ModeExit(COUNTDOWN, ("D21", "P23")),
             ModeExit(ENDED, ("D22", "P30")),
         ),

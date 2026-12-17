@@ -18,7 +18,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.db.models import NOT_PROVIDED
 
 from launch_liftoff import models as liftoff_models
-from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.params import _CODE_ONLY, EngineParams
 from launch_liftoff.models import (
     LiftoffAdminSettings,
     LiftoffCall,
@@ -329,9 +329,10 @@ def test_the_defaults_equal_the_engine_params_where_a_field_of_that_name_exists(
             assert type(column.default) is type(getattr(params, field.name)), field.name
     # Every number of EngineParams but one has a column; the other two columns are settings of
     # section 3.5 that EngineParams does not hold.
-    # ``max_model_calls`` is a code default with no column (Tasks#1919).
+    # The code-only numbers (``max_model_calls``, and the two speech read times of Tasks#1862) are
+    # code defaults with no column.
     assert sorted(matched) == sorted(
-        f.name for f in dataclasses.fields(EngineParams) if f.name != "max_model_calls"
+        f.name for f in dataclasses.fields(EngineParams) if f.name not in _CODE_ONLY
     )
     assert set(NUMBER_COLUMNS) - set(matched) == {
         "event_log_days",

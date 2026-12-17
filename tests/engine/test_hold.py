@@ -16,10 +16,18 @@ import launch_liftoff.engine.trees.hold as hold_module
 from launch_liftoff.engine import speech_read
 from launch_liftoff.engine.actions import Call, EndWatch, EnterMode
 from launch_liftoff.engine.decider import Decider, ModeState
-from launch_liftoff.engine.modes import COUNTDOWN, DEFAULT_ROWS, ENDED, HOLD, SCRUBBED
+from launch_liftoff.engine.modes import (
+    COUNTDOWN,
+    DEFAULT_ROWS,
+    ENDED,
+    HOLD,
+    LIFTOFF_CONFIRMED,
+    SCRUBBED,
+)
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
 from launch_liftoff.engine.trees import hold as hold_tree_module
+from launch_liftoff.engine.trees import scrub, signals
 from launch_liftoff.engine.trees.hold import (
     CALL_SCRUB,
     KEEP_LATEST,
@@ -29,7 +37,9 @@ from launch_liftoff.engine.trees.hold import (
 )
 from launch_liftoff.engine.trees.signals import hold_exit
 from launch_liftoff.engine.witnesses import clock as clock_witness
+from launch_liftoff.engine.witnesses import stream_live as stream_live_witness
 from launch_liftoff.engine.witnesses import text as text_witness
+from launch_liftoff.timeutil import iso
 from tests.engine.builders import pulse, script
 from tests.helpers import at
 
@@ -43,10 +53,23 @@ def clock(state, sec):
     return pulse("clock", state, {}, at(sec))
 
 
-def speech(sec, *, hold=False, resumed=False, called_off=False):
+def speech(sec, *, hold=False, resumed=False, called_off=False, quote_end=None):
     value = {"hold": hold, "resumed": resumed, "called_off": called_off}
     value.update(quote="hand written words", read_at="2026-01-01T00:00:00Z", placed=True)
+    if quote_end is not None:  # the end of the quoted sentence, in seconds
+        value["quote_end"] = iso(at(quote_end))
     return pulse("speech", "read", value, at(sec))
+
+
+def pending_call(sec, quote_end=None):
+    """The ``scrub_pending`` call that a called-off read at ``sec`` gave (for a hand-made mode)."""
+    detail = {} if quote_end is None else {scrub.QUOTE_END_KEY: iso(at(quote_end))}
+    return Call(scrub.CALL_SCRUB_PENDING, at(sec), ("speech",), detail)
+
+
+def open_scrub(entered=10, first=20, quote_end=None):
+    """A ``HOLD`` mode with a scrub that was called at ``first`` and is not confirmed."""
+    return ModeState(HOLD, at(entered), (pending_call(first, quote_end),))
 
 
 def text(sec, *, scrub_card=False, hold_card=False):
@@ -56,6 +79,11 @@ def text(sec, *, scrub_card=False, hold_card=False):
 
 def net(sec, delta_s=600.0):
     value = {"old": "2026-01-01T00:00:00Z", "new": "2026-01-01T00:10:00Z", "delta_s": delta_s}
+    return pulse("record", "record.net", value, at(sec))
+
+
+def net_other_day(sec):
+    value = {"old": "2026-01-01T23:50:00Z", "new": "2026-01-02T00:20:00Z", "delta_s": 1800.0}
     return pulse("record", "record.net", value, at(sec))
 
 
@@ -235,62 +263,82 @@ def test_a_net_pulse_in_countdown_is_not_the_hold_trees_business():
     assert decider.mode == COUNTDOWN
 
 
-# -- Done when: hold then called_off gives one scrub call ------------------------------------
+# -- Tasks#1862: one called-off read is a notice, a second signal is the scrub ----------------
 
 
-def test_hold_then_called_off_gives_one_scrub_call_and_scrubbed():
+def test_hold_then_one_called_off_read_gives_scrub_pending_and_no_scrub():
     decider = in_hold(clock("stopped", 10))
     actions = feed_more(decider, speech(50, called_off=True))
+    assert actions == [Call(scrub.CALL_SCRUB_PENDING, at(50), ("speech",))]
+    assert decider.mode == HOLD
+    assert [c.kind for c in decider.calls] == ["hold", "scrub_pending"]
+
+
+def test_a_second_sentence_confirms_the_scrub_with_level_medium():
+    decider = in_hold(clock("stopped", 10))
+    feed_more(decider, speech(50, called_off=True, quote_end=53))
+    actions = feed_more(decider, speech(70, called_off=True), first_seq=200)
     assert actions == [
         Call(CALL_SCRUB, at(50), ("speech",), {"level": "medium"}),
         EnterMode(SCRUBBED),
     ]
     assert decider.mode == SCRUBBED
-    assert [c.kind for c in decider.calls] == ["hold", "scrub"]
+    assert [c.kind for c in decider.calls] == ["hold", "scrub_pending", "scrub"]
 
 
-def test_the_scrub_call_is_returned_once_even_when_called_off_is_read_again():
+def test_the_scrub_pending_call_is_returned_once_even_when_the_same_words_are_read_again():
     decider = in_hold(clock("stopped", 10))
-    feed_more(decider, speech(50, called_off=True))
-    assert feed_more(decider, speech(52, called_off=True), first_seq=200) == []
-    assert len([c for c in decider.calls if c.kind == "scrub"]) == 1
-
-
-def test_a_called_off_read_older_than_the_hold_is_ignored():
-    decider = in_hold(clock("stopped", 10))
-    assert feed_more(decider, speech(3, called_off=True)) == []
+    feed_more(decider, speech(50, called_off=True, quote_end=55))
+    # the next read holds the same sentence: it starts inside the first one
+    assert feed_more(decider, speech(52, called_off=True, quote_end=55), first_seq=200) == []
+    assert len([c for c in decider.calls if c.kind == "scrub_pending"]) == 1
     assert decider.mode == HOLD
 
 
-def test_a_scrub_card_in_the_same_minute_makes_the_level_high():
+def test_a_called_off_read_older_than_the_hold_still_gives_scrub_pending():
+    # the words can be read after the clock has stopped: the design judges by evidence, not by
+    # order, so a read that is older than the entry into the mode is no longer dropped
+    decider = in_hold(clock("stopped", 10))
+    actions = feed_more(decider, speech(3, called_off=True))
+    assert [a.kind for a in calls_of(actions)] == ["scrub_pending"]
+    assert decider.mode == HOLD
+
+
+def test_a_scrub_card_before_the_words_makes_the_scrub_final_with_level_high():
     decider = in_hold(clock("stopped", 10))
     actions = feed_more(decider, text(45, scrub_card=True), speech(50, called_off=True))
     assert actions == [
+        Call(scrub.CALL_SCRUB_PENDING, at(50), ("speech",)),
         Call(CALL_SCRUB, at(50), ("speech", "text"), {"level": "high"}),
         EnterMode(SCRUBBED),
     ]
 
 
-def test_a_scrub_card_that_comes_after_the_call_is_too_late_to_lift_the_level():
+def test_a_scrub_card_after_the_words_makes_the_scrub_final_with_level_high():
     decider = in_hold(clock("stopped", 10))
-    actions = feed_more(decider, speech(50, called_off=True))
-    assert actions[0].detail == {"level": "medium"}
-    assert feed_more(decider, text(52, scrub_card=True), first_seq=200) == []  # SCRUBBED is final
-    assert [c.detail for c in decider.calls if c.kind == "scrub"] == [{"level": "medium"}]
+    assert [a.kind for a in feed_more(decider, speech(50, called_off=True))] == ["scrub_pending"]
+    actions = feed_more(decider, text(52, scrub_card=True), first_seq=200)
+    assert actions == [
+        Call(CALL_SCRUB, at(50), ("speech", "text"), {"level": "high"}),
+        EnterMode(SCRUBBED),
+    ]
+    assert [c.detail for c in decider.calls if c.kind == "scrub"] == [{"level": "high"}]
 
 
-def test_a_text_pulse_with_no_scrub_card_leaves_the_level_medium():
+def test_a_text_pulse_with_no_scrub_card_is_no_second_signal_and_the_level_stays_medium():
     decider = in_hold(clock("stopped", 10))
     actions = feed_more(decider, text(45, hold_card=True), text(46), speech(50, called_off=True))
-    assert actions[0].detail == {"level": "medium"}
+    assert [a.kind for a in calls_of(actions)] == ["scrub_pending"]
+    later = feed_more(decider, speech(70, called_off=True), first_seq=200)
+    assert later[0].detail == {"level": "medium"}
 
 
-def test_a_scrub_card_far_from_the_words_does_not_lift_the_level():
+def test_a_scrub_card_far_from_the_words_is_no_second_signal():
+    mode = ModeState(HOLD, at(-1))
     window = script(text(0, scrub_card=True), speech(SCRUB_CARD_WINDOW_S + 1, called_off=True))
-    actions = hold_tree(window, ModeState(HOLD, at(-1)), PARAMS)
-    assert actions[0].detail == {"level": "medium"}
+    assert [a.kind for a in hold_tree(window, mode, PARAMS)] == ["scrub_pending"]
     window = script(text(0, scrub_card=True), speech(SCRUB_CARD_WINDOW_S, called_off=True))
-    assert hold_tree(window, ModeState(HOLD, at(-1)), PARAMS)[0].detail == {"level": "high"}
+    assert hold_tree(window, mode, PARAMS)[1].detail == {"level": "high"}
 
 
 def test_a_scrub_card_in_hold_with_no_called_off_speech_gives_no_call():
@@ -307,6 +355,96 @@ def test_a_scrub_card_in_hold_with_no_called_off_speech_gives_no_call():
     assert calls_of(actions) == []
     assert decider.mode == HOLD
     assert [c.kind for c in decider.calls] == ["hold"]
+
+
+def test_a_stopped_or_missing_clock_with_a_scrub_open_is_no_second_signal():
+    # a real hold stops the clock too: it starts a read and confirms nothing
+    decider = in_hold(speech(10, hold=True))
+    feed_more(decider, speech(20, called_off=True, quote_end=23))
+    actions = feed_more(decider, clock("stopped", 30), clock("no_clock", 40), first_seq=200)
+    assert actions == []
+    assert [c.kind for c in decider.calls] == ["hold", "scrub_pending"]
+
+
+def test_the_count_on_again_with_a_scrub_open_gives_count_resumed_and_countdown():
+    decider = in_hold(clock("stopped", 10))
+    feed_more(decider, speech(20, called_off=True, quote_end=23))
+    actions = feed_more(decider, clock("moving", 30), first_seq=200)
+    assert actions == [
+        Call(scrub.CALL_COUNT_RESUMED, at(30), ("clock",), {"scrub_at": iso(at(20))}),
+        EnterMode(COUNTDOWN),
+    ]
+    assert scrub.pending(decider.calls) is None
+
+
+def test_a_slow_look_with_a_scrub_open_resumes_with_a_notice():
+    mode = open_scrub()
+    window = script(pulse("look", "look", {"yes": True, "slow": True}, at(30)))
+    actions = hold_tree(window, mode, PARAMS)
+    assert [a.kind for a in actions if isinstance(a, Call)] == ["count_resumed"]
+    assert actions[-1] == EnterMode(COUNTDOWN)
+
+
+def test_a_broadcast_that_ended_is_the_second_signal_with_level_high():
+    mode = open_scrub()
+    ended = pulse("stream_live", "stream_lost", {"status": "ended"}, at(40))
+    actions = hold_tree(script(ended), mode, PARAMS)
+    assert actions == [
+        Call(CALL_SCRUB, at(20), ("speech", "stream"), {"level": "high"}),
+        EnterMode(SCRUBBED),
+    ]
+
+
+@pytest.mark.parametrize("status_", ["stalled", "replay", "upcoming"])
+def test_a_stream_that_only_stalls_is_no_second_signal(status_):
+    lost = pulse("stream_live", "stream_lost", {"status": status_}, at(40))
+    assert hold_tree(script(lost), open_scrub(), PARAMS) == []
+
+
+def test_a_net_move_to_another_day_with_a_scrub_open_is_the_second_signal_and_not_net_moved():
+    actions = hold_tree(script(net_other_day(40)), open_scrub(), PARAMS)
+    assert actions == [
+        Call(CALL_SCRUB, at(20), ("speech", "record"), {"level": "high"}),
+        EnterMode(SCRUBBED),
+    ]
+
+
+def test_a_net_move_on_the_same_day_with_a_scrub_open_still_gives_net_moved():
+    assert hold_tree(script(net(40)), open_scrub(), PARAMS) == [EndWatch("net_moved")]
+
+
+def test_a_net_move_to_another_day_with_no_scrub_open_gives_net_moved():
+    assert hold_tree(script(net_other_day(40)), ModeState(HOLD, at(10)), PARAMS) == [
+        EndWatch("net_moved")
+    ]
+
+
+def test_the_same_sentence_read_twice_is_one_signal_and_a_new_sentence_is_two():
+    mode = open_scrub(first=20, quote_end=25)
+    again = script(speech(22, called_off=True, quote_end=25))  # the same words, a later read
+    assert hold_tree(again, mode, PARAMS) == []
+    new = script(speech(26, called_off=True, quote_end=30))
+    assert hold_tree(new, mode, PARAMS)[0].kind == CALL_SCRUB
+
+
+def test_a_read_that_did_not_find_its_quote_in_the_words_is_no_second_signal():
+    row = speech(40, called_off=True)
+    row.value["placed"] = False
+    assert hold_tree(script(row), open_scrub(), PARAMS) == []
+
+
+def test_two_yes_looks_in_a_row_with_a_scrub_open_call_the_liftoff():
+    mode = open_scrub()
+    record = pulse("record", "record.baseline", {"net": iso(at(0)), "status": "Go"}, at(0))
+    window = script(
+        record,
+        pulse("look", "look", {"yes": True}, at(31)),
+        pulse("look", "look", {"yes": True}, at(32)),
+    )
+    actions = hold_tree(window, mode, PARAMS)
+    assert [a.kind for a in actions if isinstance(a, Call)] == ["liftoff"]
+    assert actions[-1] == EnterMode(LIFTOFF_CONFIRMED)
+    assert hold_tree(window, ModeState(HOLD, at(10)), PARAMS) == []  # no scrub open: not here
 
 
 # -- Done when: called_off in COUNTDOWN gives nothing ----------------------------------------
@@ -362,7 +500,7 @@ def test_through_a_decider_the_net_then_the_clock_gives_end_watch():
 
 
 def test_the_scrub_before_the_net_wins_and_the_net_before_the_scrub_wins():
-    mode = ModeState(HOLD, at(10))
+    mode = open_scrub(entered=10, first=15, quote_end=16)
     scrub_first = script(speech(20, called_off=True), net(21))
     net_first = script(net(20), speech(21, called_off=True))
     assert hold_tree(scrub_first, mode, PARAMS)[0].kind == CALL_SCRUB
@@ -370,7 +508,7 @@ def test_the_scrub_before_the_net_wins_and_the_net_before_the_scrub_wins():
 
 
 def test_a_tie_in_frame_time_goes_scrub_then_net_then_resume():
-    mode = ModeState(HOLD, at(10))
+    mode = open_scrub(entered=10, first=15, quote_end=16)
     both = script(speech(20, resumed=True), net(20), speech(20, called_off=True))
     assert hold_tree(both, mode, PARAMS)[0].kind == CALL_SCRUB
     two = script(speech(20, resumed=True), net(20))
@@ -450,5 +588,36 @@ def test_the_names_match_the_merged_witnesses():
     assert hold_module.CLOCK_STOPPED_KIND == clock_witness.STOPPED
     assert hold_module.SPEECH_WITNESS == speech_read.WITNESS
     assert hold_module.SPEECH_READ_KIND == speech_read.READ_KIND
-    assert hold_module.TEXT_WITNESS == text_witness.NAME
-    assert hold_module.TEXT_KIND == text_witness.KIND
+    assert signals.TEXT_WITNESS == text_witness.NAME
+    assert signals.TEXT_KIND == text_witness.KIND
+    assert scrub.TEXT_SCRUB_CARD_KEY == "scrub_card"
+    assert scrub.STREAM_WITNESS == stream_live_witness.NAME
+    assert scrub.STREAM_LOST_KIND == stream_live_witness.LOST_KIND
+
+
+# -- Tasks#1862: the clock stops, the words are said, the clock moves, then the reply arrives ----
+
+
+def restarted(sec, restart):
+    return pulse("clock", "moving", {"restarted_at": iso(at(restart))}, at(sec))
+
+
+def test_with_a_scrub_open_a_stop_from_before_the_words_counts_when_the_clock_moved_after_them():
+    # The stop at 10 is older than the hold (entered at the words, at 20).
+    mode = open_scrub(entered=20, first=20)
+    actions = hold_tree(script(clock("stopped", 10), restarted(25, 25)), mode)
+    assert actions == [
+        scrub.count_resumed_call(at(25), "clock", scrub.pending(mode.calls)),
+        EnterMode(COUNTDOWN),
+    ]
+
+
+def test_a_clock_that_moved_again_before_the_words_is_no_resume():
+    # An old stop stays in the window; the count went on before the words were said.
+    window = script(clock("stopped", 10), restarted(25, 15))
+    assert hold_tree(window, open_scrub(entered=20, first=20)) == []
+
+
+def test_with_no_scrub_open_a_stop_from_before_the_hold_is_still_no_resume():
+    window = script(clock("stopped", 10), restarted(25, 25))
+    assert hold_tree(window, ModeState(HOLD, at(20))) == []

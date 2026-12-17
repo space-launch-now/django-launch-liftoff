@@ -1129,7 +1129,9 @@ def test_a_hold_call_row_points_at_its_event_and_says_it_came_from_the_record(li
 def test_a_scrub_call_row_keeps_its_level_and_a_hold_before_it_has_its_own_row(live):
     from tests.engine.test_end_to_end import Launch, called_off, stopped
 
-    launch = Launch(-60, {"clock": [stopped(-40)], "speech": [called_off(-20)]})
+    # Tasks#1862: the scrub comes on the second sentence; the scrub_pending call is a note and
+    # writes no row.
+    launch = Launch(-60, {"clock": [stopped(-40)], "speech": [called_off(-30), called_off(-20)]})
 
     launch.run()
 
