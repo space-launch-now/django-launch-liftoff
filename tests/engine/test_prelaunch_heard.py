@@ -36,8 +36,8 @@ def tick(sec):
     return pulse("tick", "tick", {"second": int(sec)}, at(sec))
 
 
-def baseline(net_sec, frame_sec=-300):
-    value = {"status": "Go", "net": iso(at(net_sec)), "open": True}
+def baseline(net_sec, frame_sec=-300, status="Go"):
+    value = {"status": status, "net": iso(at(net_sec)), "open": True}
     return pulse("record", "record.baseline", value, at(frame_sec))
 
 
@@ -105,11 +105,19 @@ def test_a_countdown_heard_before_the_entry_into_prelaunch_does_not_reopen():
     ]
 
 
-def test_a_countdown_heard_past_the_climb_span_opens_nothing():
-    # COUNTDOWN exits at NET + 120 s: opening it here would loop inside one event.
+def test_a_countdown_heard_past_the_climb_span_opens_only_with_status_go():
+    # Tasks#2022: past NET + 120 s with status Go the watch is in the late state, and a heard
+    # count opens COUNTDOWN, whose two minutes then count from the entry (no loop). With any other
+    # status it opens nothing, as before.
     decider = make_decider()
-    assert run(decider, [baseline(0), tick(120), heard(121)]) == []
-    assert decider.mode == PRE_LAUNCH
+    assert run(decider, [baseline(0), tick(120), heard(121)]) == [EnterMode(COUNTDOWN)]
+    assert run(decider, [tick(122), tick(240)]) == []
+    assert decider.mode == COUNTDOWN  # the entry was at 121: it closes at 241
+    assert run(decider, [tick(241)]) == [EnterMode(PRE_LAUNCH)]
+    held = make_decider()
+    rows = [baseline(0, status="In Flight"), tick(120), heard(121)]
+    assert run(held, rows) == []
+    assert held.mode == PRE_LAUNCH
     other = make_decider()
     assert run(other, [baseline(0), tick(119), heard(119.5)]) == [EnterMode(COUNTDOWN)]
 

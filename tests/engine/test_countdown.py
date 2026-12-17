@@ -592,13 +592,37 @@ def test_a_countdown_opened_before_two_minutes_after_the_net_counts_from_the_net
     assert decider.mode == PRE_LAUNCH
 
 
-def test_a_pair_after_the_span_in_a_late_countdown_gives_a_note_and_stays():
+def test_a_pair_in_a_countdown_opened_late_counts_from_the_entry():
+    # Tasks#2022 (changes D28): COUNTDOWN opened at NET + 3 minutes; the climb counts from the
+    # entry to the entry plus ``climb_after_s``, so the pair gives the call.
     decider = make_decider(start=PRE_LAUNCH)
     feed_all(decider, [baseline(-300), open_countdown(180), look(200, True), look(201, True)])
+    assert decider.mode == LIFTOFF_CONFIRMED
+    (call,) = liftoff_calls(decider)
+    assert call.at == at(201)
+    assert call.detail["seconds_from_net"] == 201.0
+    assert notes(decider) == []
+
+
+def test_a_pair_after_the_two_minutes_of_a_late_entry_gives_a_note_and_stays():
+    # A wire that is on keeps the mode open past the entry plus two minutes; a pair then is out
+    # of the span, as a pair after NET + 2 minutes is for a mode opened in time.
+    decider = make_decider(start=PRE_LAUNCH)
+    feed_all(decider, [baseline(-300), open_countdown(180), wire("light", 290, True)])
+    feed_all(decider, [tick(301), look(310, True), look(311, True)], first_seq=10)
     assert decider.mode == COUNTDOWN
     (note,) = notes(decider)
-    assert note.at == at(201)
-    assert note.detail["seconds_from_net"] == 201.0
+    assert note.at == at(311)
+    assert liftoff_calls(decider) == []
+
+
+def test_a_pair_after_the_span_of_a_countdown_opened_in_time_gives_a_note_as_before():
+    decider = make_decider(start=PRE_LAUNCH)
+    feed_all(decider, [baseline(-300), open_countdown(60), wire("light", 110, True)])
+    feed_all(decider, [tick(125), look(130, True), look(131, True)], first_seq=10)
+    assert decider.mode == COUNTDOWN
+    (note,) = notes(decider)
+    assert note.at == at(131)
     assert liftoff_calls(decider) == []
 
 
@@ -663,8 +687,8 @@ def test_registering_twice_is_an_error():
         register(trees)
 
 
-def test_the_kinds_to_keep_are_the_record_kinds_that_carry_a_net():
-    assert set(KEEP_LATEST_KINDS) == {"record.baseline", "record.net"}
+def test_the_kinds_to_keep_are_the_record_kinds_that_carry_a_net_or_a_status():
+    assert set(KEEP_LATEST_KINDS) == {"record.baseline", "record.net", "record.status"}
 
 
 def test_the_module_imports_no_django_thread_or_clock():

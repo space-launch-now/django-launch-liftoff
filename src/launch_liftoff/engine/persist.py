@@ -418,10 +418,16 @@ class WatchRow:
 
     # -- the stream ---------------------------------------------------------------------------
 
-    def acquire(self, now: datetime) -> Acquired:
-        """Find a live stream with the existing search (breaker and dead list included)."""
+    def acquire(self, now: datetime, spec: LaunchSpec | None = None) -> Acquired:
+        """Find a live stream with the existing search (breaker and dead list included).
+
+        ``spec`` is the launch as the step reads it: the search then uses its links, NET and
+        window end, so a link that Launch Library adds during the wait is found (Tasks#2022). The
+        dead list stays: it is in the row, not in the spec."""
         assert self._ctx is not None
         self._ctx.now = now
+        if spec is not None:
+            self._ctx.spec = spec
         found = acquire(self._ctx)
         return Acquired(found.stream, found.wait_s, found.outcome, found.detail)
 
