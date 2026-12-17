@@ -285,6 +285,9 @@ if mode == "key_cut_in_result":  # the first 300 characters end inside a key tha
     result = ". " * 145 + "sk-abcdefghijklmnop"
     print(json.dumps({"type": "result", "is_error": True, "result": result}))
     sys.exit(0)
+if mode == "long_number":  # past Python's limit on the digits of an int
+    print("1" * 5000)
+    sys.exit(0)
 if mode == "garbage":
     print("this is not json")
 elif mode == "is_error":
@@ -480,10 +483,14 @@ def test_claude_cli_vision_missing_command_is_a_vision_error(tmp_path):
         ClaudeCliVision(command=[str(tmp_path / "no-such-tool")]).ask(b"", "p", "strong")
 
 
-def test_claude_cli_vision_timeout_kills_the_whole_process_tree(stand_in, monkeypatch):
-    # The timeout is short, and a loaded machine can start the stand-in only after it fires. The
-    # kill must meet the whole tree, so it waits for the event "the grandchild exists" first. The
-    # real ``_kill_tree`` then runs unchanged.
+def assert_timeout_kills_the_whole_process_tree(stand_in, monkeypatch, call):
+    """Run ``call``, which asks the ``grandchild`` stand-in with a 2 s timeout, and check that the
+    call times out and leaves no grandchild.
+
+    The timeout is short, and a loaded machine can start the stand-in only after it fires. The
+    kill must meet the whole tree, so it waits for the event "the grandchild exists" first. The
+    real ``_kill_tree`` then runs unchanged.
+    """
     pid_file = stand_in.dir / "grandchild.pid"
     real_kill_tree = claude_cli._kill_tree
 
@@ -495,14 +502,22 @@ def test_claude_cli_vision_timeout_kills_the_whole_process_tree(stand_in, monkey
 
     monkeypatch.setattr(claude_cli, "_kill_tree", kill_when_the_tree_stands)
     started = time.monotonic()
-    with pytest.raises(VisionError, match="timed out"):
-        stand_in("grandchild", timeout=2.0).ask(b"", "p", "fast")
+    with pytest.raises(VisionError, match="timed out after 2 s"):
+        call()
     assert time.monotonic() - started < 60  # no hang on the pipes the grandchild holds
     pid = int(pid_file.read_text())
     deadline = time.monotonic() + 60  # Windows ends a killed process late under load
     while pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.1)
     assert not pid_alive(pid)
+
+
+def test_claude_cli_vision_timeout_kills_the_whole_process_tree(stand_in, monkeypatch):
+    assert_timeout_kills_the_whole_process_tree(
+        stand_in,
+        monkeypatch,
+        lambda: stand_in("grandchild", timeout=2.0).ask(b"", "p", "fast"),
+    )
 
 
 @pytest.mark.skipif(
@@ -731,26 +746,9 @@ def test_ask_claude_refuses_an_empty_command():
 
 
 def test_ask_claude_timeout_kills_the_whole_process_tree(ask, stand_in, monkeypatch):
-    # Waits for the grandchild before the real kill, like the ``ClaudeCliVision`` test above.
-    pid_file = stand_in.dir / "grandchild.pid"
-    real_kill_tree = claude_cli._kill_tree
-
-    def kill_when_the_tree_stands(proc):
-        deadline = time.monotonic() + 60
-        while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        real_kill_tree(proc)
-
-    monkeypatch.setattr(claude_cli, "_kill_tree", kill_when_the_tree_stands)
-    started = time.monotonic()
-    with pytest.raises(VisionError, match="timed out after 2 s"):
-        ask("grandchild", timeout=2.0)
-    assert time.monotonic() - started < 60
-    pid = int(pid_file.read_text())
-    deadline = time.monotonic() + 60
-    while pid_alive(pid) and time.monotonic() < deadline:
-        time.sleep(0.1)
-    assert not pid_alive(pid)
+    assert_timeout_kills_the_whole_process_tree(
+        stand_in, monkeypatch, lambda: ask("grandchild", timeout=2.0)
+    )
 
 
 def test_ask_claude_gives_the_child_its_own_process_group(ask, monkeypatch):
@@ -785,12 +783,16 @@ def test_ask_claude_logs_the_output_of_a_non_zero_exit_scrubbed(ask, caplog):
     assert "sk-abc" not in caplog.text
 
 
-def test_ask_claude_error_for_output_that_is_not_json_holds_none_of_it(ask):
-    with pytest.raises(VisionError, match="Unreadable output") as caught:
-        ask("key_as_output")
+@pytest.mark.parametrize(
+    ("mode", "printed"),
+    [("key_as_output", ["unexpected", "sk-abc"]), ("long_number", ["1" * 20])],
+)
+def test_ask_claude_error_for_output_that_is_not_json_holds_none_of_it(ask, mode, printed):
+    with pytest.raises(VisionError, match="Unreadable output from the claude command") as caught:
+        ask(mode)
     assert caught.value.__cause__ is None and caught.value.__context__ is None
     shown = "".join(traceback.format_exception(caught.value)) + repr(caught.value)
-    assert "unexpected" not in shown and "sk-abc" not in shown
+    assert not [part for part in printed if part in shown]
 
 
 def test_ask_claude_timeout_error_keeps_no_child_output(monkeypatch):

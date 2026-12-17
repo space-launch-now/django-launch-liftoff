@@ -328,6 +328,23 @@ def _result_text(data: Any) -> str:
     return result
 
 
+def _one_shot_argv(
+    command: Sequence[str], model: str, tool_args: Sequence[str], text: str
+) -> list[str]:
+    """The command line of one ``claude -p`` call. ``tool_args`` says what the child may use."""
+    return [
+        *command,
+        "-p",
+        "--model", model,
+        "--output-format", "json",
+        *tool_args,
+        *LOCKDOWN_ARGS,
+        "--disable-slash-commands",
+        "--",  # the prompt is untrusted text: never read it as a flag
+        text,
+    ]  # fmt: skip
+
+
 def ask_claude(
     prompt: str,
     *,
@@ -342,18 +359,8 @@ def ask_claude(
     hold untrusted text; the child is locked down as in ``ClaudeCliVision``. Every failure raises
     ``VisionError``.
     """
-    argv = [
-        *_command_list(command, "ask_claude"),
-        "-p",
-        "--model", model,
-        "--output-format", "json",
-        "--tools", "",
-        "--system-prompt", system,
-        *LOCKDOWN_ARGS,
-        "--disable-slash-commands",
-        "--",  # the prompt is untrusted text: never read it as a flag
-        prompt,
-    ]  # fmt: skip
+    tool_args = ["--tools", "", "--system-prompt", system]
+    argv = _one_shot_argv(_command_list(command, "ask_claude"), model, tool_args, prompt)
     try:
         with tempfile.TemporaryDirectory(prefix="liftoff-claude-", ignore_cleanup_errors=True) as d:
             stdout = _run(argv, d, timeout)
@@ -361,8 +368,8 @@ def ask_claude(
         raise VisionError(f"claude command could not run: {type(exc).__name__}") from exc
     try:
         data = extract_json(stdout)  # it may sit in a code fence
-    except VisionError:  # its message quotes the output: drop it, and chain nothing to ours
-        data = None
+    except (VisionError, ValueError):  # ValueError: an int past Python's digit limit
+        data = None  # a VisionError here quotes the output: drop it, and chain nothing to ours
     return _result_text(data)
 
 
@@ -400,18 +407,8 @@ class ClaudeCliVision:
         return VisionReply(text=reply, tokens_in=0, tokens_out=0, model=self.model)
 
     def _argv(self, text: str, folder: str) -> list[str]:
-        return [
-            *self.command,
-            "-p",
-            "--model", self.model,
-            "--output-format", "json",
-            "--tools", "Read",
-            "--allowedTools", read_rule(folder),
-            *LOCKDOWN_ARGS,
-            "--disable-slash-commands",
-            "--",  # the prompt is untrusted text: never read it as a flag
-            text,
-        ]  # fmt: skip
+        tool_args = ["--tools", "Read", "--allowedTools", read_rule(folder)]
+        return _one_shot_argv(self.command, self.model, tool_args, text)
 
 
 # ---- the pool -------------------------------------------------------------------------------
