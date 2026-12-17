@@ -46,9 +46,8 @@ from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import LIFTOFF_CONFIRMED, PRE_LAUNCH
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event, Pulse
-from launch_liftoff.engine.statuses import is_go_for_launch
 from launch_liftoff.engine.table import TreeRegistry
-from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, latest_net, now_of, status_at
+from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, late_go_entry, latest_net, now_of
 from launch_liftoff.engine.trees.signals import LOOK_KIND, LOOK_WITNESS
 from launch_liftoff.engine.trees.signals import LOOK_YES_KEY as YES_KEY
 from launch_liftoff.engine.witnesses.wires import LIGHT_NAME, MOTION_NAME, blind_kind
@@ -124,7 +123,7 @@ def countdown_tree(
     now = now_of(window)
     if net is not None:
         pairs = _yes_pairs(window, params.look_every_s * LOOK_GAP_FACTOR)
-        start = _late_span_start(window, net, mode, params)
+        start = late_go_entry(window, mode.entered_at, params)
         inside = [t for t in pairs if _in_span(t, net, start, params)]
         if inside:
             yield _call(CALL_LIFTOFF, inside[0], net)
@@ -181,21 +180,10 @@ def _late_entry(net: datetime, mode: ModeState, params: EngineParams) -> datetim
     return None
 
 
-def _late_span_start(
-    window: tuple[Event, ...], net: datetime, mode: ModeState, params: EngineParams
-) -> datetime | None:
-    """The late entry (``_late_entry``) when the record status at the entry was Go for Launch,
-    else None: the span is then the one around the NET."""
-    late = _late_entry(net, mode, params)
-    if late is None or not is_go_for_launch(status_at(window, late)):
-        return None
-    return late
-
-
 def _in_span(at: datetime, net: datetime, late: datetime | None, params: EngineParams) -> bool:
     """D28: from ``climb_before_s`` before to ``climb_after_s`` after the NET; after a late entry
-    with status Go (``late``, from ``_late_span_start``), from the entry to ``climb_after_s`` after
-    it."""
+    with status Go (``late``, from ``prelaunch.late_go_entry``), from the entry to
+    ``climb_after_s`` after it."""
     if late is not None:
         return late <= at <= late + timedelta(seconds=params.climb_after_s)
     offset = (at - net).total_seconds()

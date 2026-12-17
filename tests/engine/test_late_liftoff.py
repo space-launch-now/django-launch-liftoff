@@ -102,7 +102,8 @@ class Script:
     def witnesses(self) -> tuple[str, ...]:
         """What the runner would run now (``prelaunch.witnesses_for`` on the real row)."""
         row = engine_parts().table.row(self.mode).witnesses
-        return prelaunch.witnesses_for(self.mode, row, self.decider.window, PARAMS)
+        window, entered = self.decider.window, self.decider.entered_at
+        return prelaunch.witnesses_for(self.mode, row, window, PARAMS, entered)
 
     @property
     def mode(self) -> str:
@@ -640,9 +641,10 @@ def spans(seconds):
 
 
 @pytest.mark.django_db
-def test_the_clock_does_not_run_in_the_late_state_and_runs_again_in_countdown(live):
-    # A still clock in the late state (``stopped`` at +150) is not read: the clock witness is
-    # not running then. That is the price of the stop; a record or a spoken hold still works.
+def test_the_clock_does_not_run_in_the_late_state_nor_in_a_late_countdown(live):
+    # The clock runs from the watch start through the COUNTDOWN in time (-30 s to +120 s, one
+    # witness). From +120 s it is off: in the late PRE_LAUNCH, and in the COUNTDOWN that the slow
+    # yes at +200 s opens with status Go. A still clock (``stopped`` at +150 s) is not read.
     harness = LateHarness(
         -60,
         clock=[*moving_clock(-58, 400), (150, "stopped", {})],
@@ -652,13 +654,64 @@ def test_the_clock_does_not_run_in_the_late_state_and_runs_again_in_countdown(li
 
     harness.run()
 
-    assert harness.starts("clock") == [-60.0, 200.0]  # the watch start, then COUNTDOWN at +200
+    assert harness.starts("clock") == [-60.0]
     # ``clock_off`` is read after each 1 s sleep, before the step of that second: the step at +120
-    # stops the clock and the step at +200 starts it.
-    assert spans(harness.clock_off) == [[SPAN + 1, 200.0]]
-    assert harness.starts("look_slow") == [SPAN]
+    # stops the clock, and nothing starts it again.
+    assert spans(harness.clock_off) == [[SPAN + 1, 220.0]]
+    assert harness.starts("look") == [-30.0, 200.0]
     assert harness.sent == []  # no hold from the stop, and none from the unread still clock
     assert harness.row().progress["extra"]["engine"]["mode"] == COUNTDOWN
+
+
+@pytest.mark.django_db
+def test_a_clock_frozen_on_screen_does_not_stop_a_late_liftoff_call(live):
+    # Past the NET the countdown clock on screen stands still. A clock witness started at the
+    # late entry (+200 s) would pulse ``stopped`` after ``clock_still_s`` (+204 s here), and the
+    # hold rule, which runs before the COUNTDOWN tree, would move the watch to HOLD with a hold
+    # notice. In a COUNTDOWN entered late with status Go the clock does not run.
+    harness = LateHarness(
+        180,
+        clock=[(t, "stopped", {}) for t in range(204, 260, 2)],
+        slow=slow_rows((200, True)),
+        fast=fast_rows((206, True), (207, True)),
+    )
+
+    result = harness.run()
+
+    assert result.outcome == "liftoff"
+    assert harness.row().event_seen_at == sec(207)
+    assert [n.kind for n in harness.sent] == ["liftoff"]  # no hold notice
+    assert 200.0 not in harness.starts("clock")
+
+
+def test_the_clock_runs_in_a_countdown_in_time_or_entered_late_without_go():
+    rows = engine_parts().table
+    row = rows.row(COUNTDOWN).witnesses
+    in_time = Script()
+    in_time.ticks(-60, -30)
+    assert in_time.mode == COUNTDOWN
+    assert "clock" in in_time.witnesses()
+    late_go = Script()
+    late_go.ticks(SPAN, 200)
+    late_go.slow(205)
+    assert late_go.mode == COUNTDOWN
+    assert late_go.witnesses() == tuple(n for n in row if n != "clock")
+    late_hold = Script(status="Hold")
+    late_hold.ticks(SPAN, 200)
+    late_hold.slow(205)  # from HOLD, with the status Hold at the entry
+    assert late_hold.mode == COUNTDOWN
+    assert late_hold.witnesses() == tuple(row)
+
+
+def test_a_spoken_hold_in_a_late_countdown_still_calls_a_hold():
+    script = Script()
+    script.ticks(SPAN, 200)
+    script.slow(205)
+    assert script.mode == COUNTDOWN
+    assert "speech" in script.witnesses()
+    out = script.spoken_hold(210)
+    assert [type(a) for a in out] == [Call, EnterMode]
+    assert script.mode == HOLD
 
 
 @pytest.mark.django_db

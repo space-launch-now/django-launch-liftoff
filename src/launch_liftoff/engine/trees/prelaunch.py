@@ -84,6 +84,7 @@ __all__ = [
     "compose",
     "heard_countdown_rule",
     "late_look_rule",
+    "late_go_entry",
     "late_state",
     "late_watch",
     "latest_net",
@@ -222,19 +223,46 @@ def late_state(mode: str, window: Sequence[Event], params: EngineParams) -> bool
     return mode == PRE_LAUNCH and late_watch(window, params)
 
 
-def witnesses_for(
-    mode: str, row: Iterable[str], window: Sequence[Event], params: EngineParams
-) -> tuple[str, ...]:
-    """The witnesses to run for ``mode``: the mode row, and in the late state (``late_state``)
-    the row without ``LATE_DROPPED`` and with ``LATE_WITNESSES`` added.
+def late_go_entry(
+    window: Sequence[Event], entered_at: datetime | None, params: EngineParams
+) -> datetime | None:
+    """``entered_at`` when the mode was entered ``climb_after_s`` or more after the NET and the
+    record status at the entry (``status_at``) was Go for Launch, else None. A ``COUNTDOWN``
+    entered so counts its climb span from the entry and runs no clock witness."""
+    net = latest_net(window)
+    if net is None or entered_at is None:
+        return None
+    if entered_at < net + timedelta(seconds=params.climb_after_s):
+        return None
+    return entered_at if is_go_for_launch(status_at(window, entered_at)) else None
 
-    A witness that stops emits nothing after its stop, and one that starts again is a new one
-    with no memory: the clock pulses ``stopped`` only after it has read the same text for
-    ``clock_still_s``, so neither the stop nor the start gives a hold signal by itself."""
-    if not late_state(mode, window, params):
-        return tuple(row)
-    kept = (name for name in row if name not in LATE_DROPPED)
-    return tuple(dict.fromkeys((*kept, *LATE_WITNESSES)))
+
+def witnesses_for(
+    mode: str,
+    row: Iterable[str],
+    window: Sequence[Event],
+    params: EngineParams,
+    entered_at: datetime | None = None,
+) -> tuple[str, ...]:
+    """The witnesses to run for ``mode`` (entered at ``entered_at``): the mode row, with two
+    changes (Tasks#2022).
+
+    * In the late state (``late_state``): the row without ``LATE_DROPPED`` and with
+      ``LATE_WITNESSES`` added.
+    * In a ``COUNTDOWN`` entered late with status Go (``late_go_entry``): the row without
+      ``LATE_DROPPED``. The NET is past, so a countdown clock on screen often stands still; a
+      clock witness that starts at the entry would read it as ``stopped`` after
+      ``clock_still_s`` and move the watch to ``HOLD`` during the climb, with a hold notice at
+      each late entry. A hold from the record or from speech still works there.
+
+    A ``COUNTDOWN`` entered in time and ``HOLD`` run their rows as they are. A witness that stops
+    emits nothing after its stop, so the stop gives no hold signal."""
+    if late_state(mode, window, params):
+        kept = (name for name in row if name not in LATE_DROPPED)
+        return tuple(dict.fromkeys((*kept, *LATE_WITNESSES)))
+    if mode == COUNTDOWN and late_go_entry(window, entered_at, params) is not None:
+        return tuple(name for name in row if name not in LATE_DROPPED)
+    return tuple(row)
 
 
 def heard_countdown_rule(
