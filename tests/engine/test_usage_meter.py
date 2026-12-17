@@ -43,7 +43,7 @@ def test_the_real_call_costs_what_the_command_says():
             "cost_usd": "0.0056889",
         }
     }
-    assert found.api_cost_usd == Decimal("0.005689")  # six places, as the column keeps
+    assert found.api_cost_usd == Decimal("0.0056889")  # the store rounds it, not the meter
     assert (found.input_tokens, found.cache_write_tokens) == (2, 1395)
     assert (found.cache_read_tokens, found.output_tokens) == (649, 4)
     assert found.priced_calls == 1
@@ -69,7 +69,7 @@ def test_two_models_in_one_reply_and_a_change_between_calls_are_all_kept():
     assert found.model_usage[SONNET]["calls"] == 1
     assert found.model_usage[HAIKU]["calls"] == 2
     assert Decimal(found.model_usage[HAIKU]["cost_usd"]) == Decimal("0.6")
-    assert found.api_cost_usd == Decimal("0.605689")
+    assert found.api_cost_usd == Decimal("0.6056889")
     assert found.input_tokens == 1_000_002
     assert found.priced_calls == 2  # calls, not entries
 
@@ -84,7 +84,7 @@ def test_a_model_with_no_price_keeps_its_tokens_and_no_cost():
     assert found.model_usage["other-model"]["cost_usd"] is None
     assert found.model_usage["other-model"]["calls"] == 2
     assert found.output_tokens == 10
-    assert found.api_cost_usd == Decimal("0.005689")  # the priced part only
+    assert found.api_cost_usd == Decimal("0.0056889")  # the priced part only
     assert found.priced_calls == 0  # neither call is fully counted
 
 

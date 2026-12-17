@@ -64,6 +64,8 @@ __all__ = [
     "VisionReply",
     "WatchResult",
     "Word",
+    "is_count",
+    "is_model_name",
     "notification_kind_for",
 ]
 
@@ -221,18 +223,24 @@ def _value(block: object, name: str) -> Any:
     return block.get(name) if isinstance(block, Mapping) else getattr(block, name, None)
 
 
-def _is_count(value: object) -> bool:
+def is_count(value: object, limit: int = MAX_TOKEN_COUNT) -> bool:
+    """True for an integer (no bool) from 0 to ``limit``."""
     if isinstance(value, bool) or not isinstance(value, int):
         return False
-    return 0 <= value <= MAX_TOKEN_COUNT
+    return 0 <= value <= limit
+
+
+def is_model_name(model: object) -> bool:
+    """True when ``model`` is safe to store as a model name."""
+    return isinstance(model, str) and _MODEL_NAME.fullmatch(model) is not None
 
 
 @dataclass(frozen=True)
 class ModelTokens:
     """The tokens one model used for one reply, for their cost at API list prices (Tasks#2040).
 
-    The two ``from_`` readers never raise: a reply with tokens that cannot be read is still a
-    reply.
+    ``from_usage`` and ``from_counts`` never raise: a reply with tokens that cannot be read is
+    still a reply.
     """
 
     model: str
@@ -252,8 +260,7 @@ class ModelTokens:
             self.cache_read_tokens,
             self.output_tokens,
         )
-        named = isinstance(self.model, str) and _MODEL_NAME.fullmatch(self.model) is not None
-        return named and all(map(_is_count, counts))
+        return is_model_name(self.model) and all(map(is_count, counts))
 
     @classmethod
     def from_usage(cls, model: object, usage: object) -> ModelTokens | None:
@@ -262,7 +269,7 @@ class ModelTokens:
             split = _value(usage, "cache_creation")
             if isinstance(split, str | int | float | list):
                 return None
-            return cls._checked(
+            return cls.from_counts(
                 model,
                 _value(usage, "input_tokens"),
                 _value(usage, "output_tokens"),
@@ -275,30 +282,7 @@ class ModelTokens:
             return None
 
     @classmethod
-    def from_model_usage(cls, model_usage: object) -> tuple[ModelTokens, ...]:
-        """From the ``modelUsage`` of the ``claude`` command, one entry for each model. ``()``
-        unless it is a mapping that is not empty and every entry of it can be read."""
-        try:
-            if not isinstance(model_usage, Mapping):
-                return ()
-            found = tuple(
-                cls._checked(
-                    model,
-                    _value(entry, "inputTokens"),
-                    _value(entry, "outputTokens"),
-                    cache_read=_value(entry, "cacheReadInputTokens"),
-                    cache_write=_value(entry, "cacheCreationInputTokens"),
-                    write_5m=_value(entry, "cacheCreationEphemeral5mInputTokens"),
-                    write_1h=_value(entry, "cacheCreationEphemeral1hInputTokens"),
-                )
-                for model, entry in model_usage.items()
-            )
-            return found if all(found) else ()
-        except Exception:  # noqa: BLE001 - never raises into a model call
-            return ()
-
-    @classmethod
-    def _checked(
+    def from_counts(
         cls,
         model: Any,
         input_tokens: Any,
@@ -313,7 +297,7 @@ class ModelTokens:
         count gives None. The part of the whole cache write that no split names counts as a 5
         minute write (the lower rate), so the cost stays a floor."""
         cache = [0 if v is None else v for v in (cache_read, cache_write, write_5m, write_1h)]
-        if not all(map(_is_count, cache)):
+        if not all(map(is_count, cache)):
             return None
         read, write, write_5m, write_1h = cache
         write_5m = max(write_5m, write - write_1h)

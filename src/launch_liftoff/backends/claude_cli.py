@@ -324,6 +324,29 @@ def _result_event(data: Any) -> dict[str, Any]:
     return data
 
 
+def _model_usage_tokens(model_usage: object) -> tuple[ModelTokens, ...]:
+    """From the ``modelUsage`` of the ``claude`` command, one entry for each model. ``()``
+    unless it is a mapping that is not empty and every entry of it can be read. Never raises."""
+    try:
+        if not isinstance(model_usage, Mapping):
+            return ()
+        found = tuple(
+            ModelTokens.from_counts(
+                model,
+                entry.get("inputTokens"),
+                entry.get("outputTokens"),
+                cache_read=entry.get("cacheReadInputTokens"),
+                cache_write=entry.get("cacheCreationInputTokens"),
+                write_5m=entry.get("cacheCreationEphemeral5mInputTokens"),
+                write_1h=entry.get("cacheCreationEphemeral1hInputTokens"),
+            )
+            for model, entry in model_usage.items()
+        )
+        return found if all(found) else ()
+    except Exception:  # noqa: BLE001 - never raises into a model call
+        return ()
+
+
 def _reply_usage(event: Mapping[str, Any], model: str) -> tuple[tuple[ModelTokens, ...], bool]:
     """``VisionReply.usage`` and ``usage_complete`` of a ``result`` event. Never raises.
 
@@ -334,7 +357,7 @@ def _reply_usage(event: Mapping[str, Any], model: str) -> tuple[tuple[ModelToken
     ``modelUsage`` is a running total since the last ``/clear``. The pool clears before each look
     on a used process and kills a process whose turn failed, so here it holds one look."""
     model_usage = event.get("modelUsage")
-    by_model = ModelTokens.from_model_usage(model_usage)
+    by_model = _model_usage_tokens(model_usage)
     if by_model:
         return by_model, True
     complete = model_usage is None or (isinstance(model_usage, Mapping) and not model_usage)

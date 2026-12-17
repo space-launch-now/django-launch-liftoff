@@ -1,4 +1,4 @@
-"""``ModelTokens``: the tolerant reader of a usage block, shared by both backends (Tasks#2040)."""
+"""``ModelTokens``: the tokens of one reply, read from a usage block (Tasks#2040)."""
 
 from types import SimpleNamespace
 
@@ -33,9 +33,8 @@ def test_a_reply_has_no_usage_unless_a_backend_gives_it():
     assert VisionReply("x", 1, 2, "m").usage == ()
 
 
-def test_the_real_usage_and_model_usage_give_the_same_entry():
+def test_the_real_usage_gives_its_entry():
     assert ModelTokens.from_usage("claude-sonnet-5-5", USAGE) == REAL
-    assert ModelTokens.from_model_usage(MODEL_USAGE) == (REAL,)
 
 
 def test_the_sdk_usage_object_is_read_too():
@@ -118,36 +117,9 @@ def test_a_usage_that_is_no_usage_gives_no_entry(usage):
     assert ModelTokens.from_usage("m", usage) is None
 
 
-@pytest.mark.parametrize(
-    "model_usage",
-    [
-        None,
-        {},
-        [],
-        "x",
-        7,
-        {"m": None},
-        {"m": []},
-        {"m": {"inputTokens": 1}},
-        {"bad\x00name": MODEL_USAGE["claude-sonnet-5-5"]},
-        {5: MODEL_USAGE["claude-sonnet-5-5"]},
-        {**MODEL_USAGE, "other": {"inputTokens": -1, "outputTokens": 1}},  # one bad: none
-    ],
-)
-def test_model_usage_gives_nothing_unless_every_entry_parses(model_usage):
-    assert ModelTokens.from_model_usage(model_usage) == ()
-
-
-def test_model_usage_keeps_each_model():
-    haiku = {"inputTokens": 10, "outputTokens": 3}
-    found = ModelTokens.from_model_usage({**MODEL_USAGE, "claude-haiku-5-5": haiku})
-    assert found == (REAL, ModelTokens("claude-haiku-5-5", 10, 0, 0, 0, 3))
-
-
-def test_the_parsers_never_raise():
+def test_the_parser_never_raises():
     class Broken:
         def __getattr__(self, name):
             raise RuntimeError("boom")
 
     assert ModelTokens.from_usage("m", Broken()) is None
-    assert ModelTokens.from_model_usage({"m": Broken()}) == ()

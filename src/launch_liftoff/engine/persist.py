@@ -197,7 +197,7 @@ def _usage_columns(usage: UsageSnapshot | None, model_calls: int) -> dict[str, A
         "cache_read_tokens": usage.cache_read_tokens,
         "output_tokens": usage.output_tokens,
         "model_usage": usage.model_usage,
-        "api_cost_usd": usage.api_cost_usd,
+        "api_cost_usd": round_money(usage.api_cost_usd),
         "unpriced_calls": max(0, model_calls - usage.priced_calls),
     }
 

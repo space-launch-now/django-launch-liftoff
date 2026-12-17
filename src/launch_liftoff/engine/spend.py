@@ -16,10 +16,10 @@ import logging
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from typing import Any
 
-from launch_liftoff.types import ModelTokens, VisionReply
+from launch_liftoff.types import ModelTokens, VisionReply, is_count, is_model_name
 
 __all__ = ["CALL_RESERVE_USD", "SpendMeter", "UsageMeter", "UsageSnapshot", "price_entry"]
 
@@ -126,7 +126,7 @@ class UsageSnapshot:
     output_tokens: int = 0
     # model -> calls, the five token counts, and ``cost_usd`` (text; None with no price)
     model_usage: dict[str, dict[str, Any]] = field(default_factory=dict)
-    api_cost_usd: Decimal = Decimal(0)
+    api_cost_usd: Decimal = Decimal(0)  # not rounded: the store rounds it for its column
     priced_calls: int = 0  # the calls whose cost is fully in ``api_cost_usd``
 
 
@@ -137,20 +137,14 @@ class _ModelTotal:
     cost: Decimal | None = None  # None until a call of this model has a price
 
 
-def _is_saved_count(value: object) -> bool:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return False
-    return 0 <= value <= _MAX_COUNT
-
-
 def _saved_total(model: object, entry: Any) -> _ModelTotal | None:
     """One entry of a stored ``model_usage``, or None when it is not what ``snapshot`` writes."""
     try:
         calls = entry["calls"]
         tokens = [entry[name] for name, _ in _TOKEN_KEYS]
-        if not ModelTokens(model, 0, 0, 0, 0, 0).valid:
+        if not is_model_name(model):
             return None
-        if not all(map(_is_saved_count, [calls, *tokens])):
+        if not all(is_count(n, _MAX_COUNT) for n in [calls, *tokens]):
             return None
         cost = entry.get("cost_usd")
         if cost is not None:
@@ -198,7 +192,7 @@ class UsageMeter:
                     complete = False
                 else:
                     self._models[model] = total
-        if complete and _is_saved_count(priced_calls):
+        if complete and is_count(priced_calls, _MAX_COUNT):
             self._priced_calls = priced_calls
 
     def record(self, reply: object) -> None:
@@ -278,8 +272,6 @@ class UsageMeter:
             cache_read_tokens=min(cache_read, _MAX_COUNT),
             output_tokens=min(out, _MAX_COUNT),
             model_usage=model_usage,
-            api_cost_usd=min(cost, MAX_API_COST_USD).quantize(
-                Decimal("0.000001"), rounding=ROUND_HALF_UP
-            ),
+            api_cost_usd=min(cost, MAX_API_COST_USD),
             priced_calls=priced_calls,
         )

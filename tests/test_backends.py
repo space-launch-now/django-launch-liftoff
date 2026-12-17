@@ -22,6 +22,7 @@ from launch_liftoff.backends.claude_cli import (
     LOCKDOWN_ARGS,
     TOKEN_ENV,
     ClaudeCliVision,
+    _model_usage_tokens,
     read_rule,
 )
 from launch_liftoff.errors import VisionError
@@ -427,6 +428,44 @@ def test_claude_cli_vision_without_a_model_usage_counts_under_its_own_model(stan
     (stand_in.dir / "extra.json").write_text(json.dumps({"usage": USAGE}))
 
     assert vision.ask(b"", "p", "strong").usage == (replace(REAL, model="claude-test-1"),)
+
+
+def test_the_real_model_usage_gives_the_same_entry_as_the_real_usage():
+    assert _model_usage_tokens(MODEL_USAGE) == (REAL,)
+
+
+@pytest.mark.parametrize(
+    "model_usage",
+    [
+        None,
+        {},
+        [],
+        "x",
+        7,
+        {"m": None},
+        {"m": []},
+        {"m": {"inputTokens": 1}},
+        {"bad\x00name": MODEL_USAGE["claude-sonnet-5-5"]},
+        {5: MODEL_USAGE["claude-sonnet-5-5"]},
+        {**MODEL_USAGE, "other": {"inputTokens": -1, "outputTokens": 1}},  # one bad: none
+    ],
+)
+def test_model_usage_gives_nothing_unless_every_entry_parses(model_usage):
+    assert _model_usage_tokens(model_usage) == ()
+
+
+def test_model_usage_keeps_each_model():
+    haiku = {"inputTokens": 10, "outputTokens": 3}
+    found = _model_usage_tokens({**MODEL_USAGE, "claude-haiku-5-5": haiku})
+    assert found == (REAL, ModelTokens("claude-haiku-5-5", 10, 0, 0, 0, 3))
+
+
+def test_the_model_usage_parser_never_raises():
+    class Broken:
+        def get(self, name):
+            raise RuntimeError("boom")
+
+    assert _model_usage_tokens({"m": Broken()}) == ()
 
 
 @pytest.mark.parametrize("name", ["claude.cmd", "C:/x/claude.BAT"])
