@@ -42,7 +42,15 @@ def test_types_reexports_errors():
 
 def test_notification_kinds_include_hold():
     kinds = types.NotificationKind.__args__
-    assert set(kinds) == {"liftoff", "scrub", "hold", "no_result"}
+    # ``scrub_pending`` and ``count_resumed`` (Tasks#1862) are notice forms of a hold row.
+    assert set(kinds) == {
+        "liftoff",
+        "scrub",
+        "hold",
+        "no_result",
+        "scrub_pending",
+        "count_resumed",
+    }
 
 
 def test_notification_kind_for_outcomes():

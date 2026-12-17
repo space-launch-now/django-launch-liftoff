@@ -166,18 +166,20 @@ def test_a_liftoff_called_by_the_look_alone_keeps_the_level_medium():
 
 
 def test_a_scrub_call_keeps_its_level_and_stores_the_wire_state(live):
-    launch = Launch(-60, {"clock": [stopped(-40)], "speech": [called_off(-20)]})
+    # Tasks#1862: the first called-off read is a notice; the second sentence is the scrub, and the
+    # call is timed at the first words.
+    launch = Launch(-60, {"clock": [stopped(-40)], "speech": [called_off(-30), called_off(-20)]})
 
     launch.run()
 
     row = launch.row()
     assert row.confidence == "medium"
-    assert launch.sent[1].confidence == "medium"
+    assert launch.sent[-1].confidence == "medium"
     calls = row.progress["extra"]["engine"]["calls"]
-    assert [c["kind"] for c in calls] == ["hold", "scrub"]
+    assert [c["kind"] for c in calls] == ["hold", "scrub_pending", "scrub"]
     assert calls[-1] == {
         "kind": "scrub",
-        "at": iso(sec(-20)),
+        "at": iso(sec(-30)),
         "wires": {"light": None, "motion": None},
     }
 

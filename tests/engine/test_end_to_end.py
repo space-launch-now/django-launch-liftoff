@@ -226,24 +226,40 @@ def test_a_hold_then_the_clock_moves_then_liftoff_gives_hold_then_liftoff(live):
     assert launch.sent[0].event_seen_at == sec(-40)
 
 
-def test_a_hold_then_a_scrub_read_gives_hold_then_scrub(live):
+def test_a_hold_then_one_called_off_read_gives_hold_then_scrub_pending_and_no_scrub(live):
+    # Tasks#1862: one read is a notice, never the scrub; with no second signal the watch ends
+    # with no result, and the notice says that a scrub was called and not confirmed.
     launch = Launch(-60, {"clock": [stopped(-40)], "speech": [called_off(-20)]})
 
     result = launch.run()
 
     row = launch.row()
+    assert result.outcome == "window_closed"
+    assert launch.kinds() == ["hold", "scrub_pending", "no_result"]
+    assert (row.state, row.outcome, row.notify_kind) == ("done", "window_closed", "no_result")
+    assert launch.sent[1].signals == ("speech",)
+    assert launch.sent[1].event_seen_at == sec(-20)
+    assert launch.sent[2].detail.startswith("Scrub called, not confirmed.")
+
+
+def test_a_hold_then_two_called_off_sentences_gives_hold_pending_scrub(live):
+    launch = Launch(-60, {"clock": [stopped(-40)], "speech": [called_off(-30), called_off(-20)]})
+
+    result = launch.run()
+
+    row = launch.row()
     assert result.outcome == "scrub"
-    assert launch.kinds() == ["hold", "scrub"]
-    scrub = launch.sent[1]
+    assert launch.kinds() == ["hold", "scrub_pending", "scrub"]
+    scrub = launch.sent[2]
     assert (scrub.signals, scrub.confidence) == (("speech",), "medium")
-    assert scrub.event_seen_at == sec(-20)
+    assert scrub.event_seen_at == sec(-30)  # the first words
     assert (row.state, row.outcome, row.notify_kind) == ("done", "scrub", "scrub")
-    assert LiftoffEvent.objects.get().resolved_at is not None
+    assert all(e.resolved_at is not None for e in LiftoffEvent.objects.all())
     assert row.evidence[-1]["call"]["kind"] == "scrub"
 
 
 def test_a_second_run_after_a_scrub_sends_nothing_more(live):
-    script = {"clock": [stopped(-40)], "speech": [called_off(-20)]}
+    script = {"clock": [stopped(-40)], "speech": [called_off(-30), called_off(-20)]}
     first = Launch(-60, script)
     first.run()
 
@@ -251,17 +267,18 @@ def test_a_second_run_after_a_scrub_sends_nothing_more(live):
     result = second.run()
 
     assert result.outcome == "scrub"
-    assert first.kinds() == ["hold", "scrub"]
+    assert first.kinds() == ["hold", "scrub_pending", "scrub"]
     assert second.started == []
 
 
-def test_a_scrub_card_in_the_same_minute_lifts_the_level_to_high(live):
+def test_a_scrub_card_in_the_same_minute_makes_the_scrub_final_with_level_high(live):
     script = {"clock": [stopped(-40)], "speech": [called_off(-20)], "text": [scrub_card(-21)]}
     launch = Launch(-60, script)
 
     launch.run()
 
-    scrub = launch.sent[1]
+    assert launch.kinds() == ["hold", "scrub_pending", "scrub"]
+    scrub = launch.sent[2]
     assert (scrub.signals, scrub.confidence) == (("speech", "text"), "high")
 
 
@@ -364,11 +381,11 @@ def test_a_hold_is_resolved_when_the_net_moves_and_the_watch_ends(live):
 
 
 def test_a_hold_is_resolved_when_a_scrub_ends_the_watch_and_no_end_record_says_called(live):
-    launch = Launch(-60, {"clock": [stopped(-40)], "speech": [called_off(-20)]})
+    launch = Launch(-60, {"clock": [stopped(-40)], "speech": [called_off(-30), called_off(-20)]})
 
     launch.run()
 
-    assert LiftoffEvent.objects.get().resolved_at is not None
+    assert [e.resolved_at is not None for e in LiftoffEvent.objects.order_by("pk")] == [True, True]
     assert "end" not in launch.row().progress["extra"]["engine"]  # a scrub is not a liftoff
 
 
@@ -458,13 +475,15 @@ def test_a_retried_hold_from_the_record_says_from_the_record(live):
 
 
 def test_a_retried_hold_still_has_its_signals_after_the_watch_ended(live):
-    script = {"clock": [stopped(-40)], "speech": [called_off(-20)]}
+    script = {"clock": [stopped(-40)], "speech": [called_off(-30), called_off(-20)]}
     launch = Launch(-60, script)
     launch.run()
     assert launch.row().state == "done"
-    event = LiftoffEvent.objects.get()
+    event = LiftoffEvent.objects.order_by(
+        "pk"
+    ).first()  # the hold row; the next is the scrub notice
 
     retry_event_notification(event.pk, launch.deps)
 
-    assert launch.kinds() == ["hold", "scrub", "hold"]
+    assert launch.kinds() == ["hold", "scrub_pending", "scrub", "hold"]
     assert launch.sent[-1].signals == ("clock",)
