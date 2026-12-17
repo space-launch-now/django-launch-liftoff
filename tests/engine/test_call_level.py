@@ -1,4 +1,5 @@
-"""A liftoff call stores the state of the light and motion wires, not a level (unit U29, D35).
+"""A liftoff call stores the state of the light and motion wires (unit U29, D35). Its row keeps a
+level, by ``persist.liftoff_level`` (Tasks#1968).
 
 The run is the real runner, the real table and the real trees. The witnesses are scripted: no
 frame, no model call, no network call. ``progress["extra"]["engine"]["calls"]`` holds one entry for
@@ -153,14 +154,14 @@ def test_the_newest_pulse_at_or_before_the_call_wins_over_an_older_one():
     assert harness.calls()[0]["wires"] == {"light": True, "motion": None}
 
 
-def test_the_row_has_no_confidence_and_the_notice_no_level_for_a_liftoff():
-    harness = WireHarness(-60, rows=LIFTOFF, wires={"light": [(1, True)]})
+def test_a_liftoff_called_by_the_look_alone_keeps_the_level_medium():
+    harness = WireHarness(-60, rows=LIFTOFF, wires={"light": [(1, False)]})
 
     harness.run()
 
-    assert harness.row().confidence in (None, "")
+    assert harness.row().confidence == "medium"
     assert [n.kind for n in harness.sent] == ["liftoff"]
-    assert harness.sent[0].confidence is None
+    assert harness.sent[0].confidence == "medium"
     assert "level" not in harness.row().evidence[-1]["call"]["detail"]
 
 

@@ -16,7 +16,7 @@ as ``watch_step`` does it, and ``finish_and_notify`` claims the one notice.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -38,11 +38,13 @@ from launch_liftoff.attempts import (
 )
 from launch_liftoff.context import StepContext
 from launch_liftoff.engine.actions import Call
+from launch_liftoff.engine.commentary import AGREES
 from launch_liftoff.engine.eventlog import StoredEventWriter
 from launch_liftoff.engine.evidence import Evidence
 from launch_liftoff.engine.hook import MODES
 from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.engine.statuses import is_in_flight
+from launch_liftoff.engine.trees.hold import LEVEL_HIGH, LEVEL_MEDIUM
 from launch_liftoff.mode_changes import MODE_CHANGES_KEY
 from launch_liftoff.models import (
     CallKind,
@@ -60,6 +62,7 @@ from launch_liftoff.notify import (
     finish_and_notify,
     is_replay,
     notify_event,
+    progress_of,
 )
 from launch_liftoff.store import (
     EVIDENCE_KEEP,
@@ -68,7 +71,6 @@ from launch_liftoff.store import (
     finish_row,
     held_keys,
     new_row,
-    progress_of,
     release_stream,
     round_money,
 )
@@ -92,7 +94,22 @@ ENGINE_NAME = MODES
 # ``record``; the notice says what it means.
 FROM_THE_RECORD = "from the record"
 # The levels of a scrub call (D18). The row keeps the level as its confidence.
-SCRUB_LEVELS = ("medium", "high")
+SCRUB_LEVELS = (LEVEL_MEDIUM, LEVEL_HIGH)
+
+
+def liftoff_level(wires: Mapping[str, bool | None] | None, speech_verdict: str) -> str:
+    """The level of a liftoff call, from the signals of that call (the one place that sets it).
+
+    Every liftoff call carries the look. ``high`` when a second kind of signal agrees at the frame
+    time of the call: a wire that is on, or commentary that agrees (``commentary.AGREES``);
+    ``medium`` when the look alone made the call. A wire with no state (``None``, not run or
+    blind) and any other speech verdict do not agree.
+
+    The wire state is what the running watch saw (``runner._WireLog`` is in memory): a watch that
+    resumed after a restart does not know the pulses of the watch before it, so a liftoff that it
+    calls on the look alone is ``medium``, even if a wire was on before the restart."""
+    wire_on = any(on is True for on in (wires or {}).values())
+    return LEVEL_HIGH if wire_on or speech_verdict == AGREES else LEVEL_MEDIUM
 
 
 _CALL_KINDS = frozenset(CallKind.values)  # a call of another kind is a note, not a row
@@ -401,10 +418,16 @@ class WatchRow:
 
     # -- the stream ---------------------------------------------------------------------------
 
-    def acquire(self, now: datetime) -> Acquired:
-        """Find a live stream with the existing search (breaker and dead list included)."""
+    def acquire(self, now: datetime, spec: LaunchSpec | None = None) -> Acquired:
+        """Find a live stream with the existing search (breaker and dead list included).
+
+        ``spec`` is the launch as the step reads it: the search then uses its links, NET and
+        window end, so a link that Launch Library adds during the wait is found (Tasks#2022). The
+        dead list stays: it is in the row, not in the spec."""
         assert self._ctx is not None
         self._ctx.now = now
+        if spec is not None:
+            self._ctx.spec = spec
         found = acquire(self._ctx)
         return Acquired(found.stream, found.wait_s, found.outcome, found.detail)
 
@@ -589,12 +612,15 @@ class WatchRow:
         model_calls: int,
         call: Call | None = None,
         evidence: Evidence | None = None,
+        wires: Mapping[str, bool | None] | None = None,
     ) -> bool:
         """End the row with ``outcome`` and send its one notice. True when this call sent it.
 
         ``call`` is the liftoff or the scrub call: its frame time becomes ``event_seen_at``, the
         time that the notice shows, and its signals go to the notice. The level of a scrub call
-        (``medium`` or ``high``) is kept as the confidence of the row, so the notice shows it.
+        (``medium`` or ``high``) is kept as the confidence of the row, so the notice shows it. A
+        liftoff call gets its level from ``liftoff_level`` (``wires`` is the state of the wires at
+        the call; the speech verdict comes from ``evidence``).
         ``model_calls`` is the count of model calls of the watch; it goes to the ``calls`` column.
         ``evidence`` is the picture (kept in ``evidence_sheet``), the reason lines (kept in
         ``progress.extra["reasons"]``) and the commentary (``heard`` and ``speech`` in the same
@@ -625,6 +651,9 @@ class WatchRow:
             level = call.detail.get("level")
             if call.kind == "scrub" and level in SCRUB_LEVELS:
                 fields["confidence"] = level
+            elif call.kind == "liftoff":
+                verdict = evidence.speech_verdict if evidence is not None else ""
+                fields["confidence"] = liftoff_level(wires, verdict)
         if evidence is not None:
             if evidence.sheet:
                 fields["evidence_sheet"] = evidence.sheet

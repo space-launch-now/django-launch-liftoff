@@ -26,6 +26,8 @@ from launch_liftoff.notify import (
     is_replay,
     lost_stream_run,
     notify_refusal,
+    progress_of,
+    svc_of,
     trip_breaker,
 )
 from launch_liftoff.store import LEASE_MIN_S, open_streams, release_stream
@@ -180,8 +182,9 @@ def end_abandoned_rows(now: datetime, *, keep: Collection[str] = ()) -> int:
             )
             if row is None:
                 continue
-            extra = (row.progress or {}).setdefault("extra", {})
-            extra.setdefault("svc", {})["detail"] = "no watch resumed this row"
+            progress = progress_of(row)
+            progress["extra"]["svc"] = {**svc_of(row), "detail": "no watch resumed this row"}
+            row.progress = progress
             row.state = LiftoffDetection.State.DONE
             row.outcome = "host_closed"
             row.ended_at = now
@@ -237,14 +240,15 @@ def acquire(ctx: StepContext) -> Acquisition:
     seen: dict[str, bool] = {"wait": False}
     details: list[str] = []
     max_age = float(conf.get("MAX_FRAME_AGE"))
+    grace = conf.get("GRACE")
 
     def probe(stream: LiveStream) -> Any:
         return check_live(
             stream,
             spec,
-            clock=lambda: max(now, deps.clock()),
             sleep=ctx.sleep,
             max_frame_age=max_age,
+            grace=grace,
         )
 
     def fail(ref: StreamRef, exc: Exception) -> None:
@@ -272,7 +276,13 @@ def acquire(ctx: StepContext) -> Acquisition:
             stream.close()
             fail(ref, exc)
 
-    for ref in candidates(spec):
+    refs = candidates(spec)
+    if not refs:
+        # The record held a usable link at the start (``due_watches`` starts no watch without
+        # one), so Launch Library took it away during the wait: wait for a new one, with the
+        # existing ends (Tasks#2022). Links that are all on the dead list still end the watch.
+        return Acquisition(wait_s=UPCOMING_RECHECK_S, detail="no link to try; waiting for one")
+    for ref in refs:
         if ref.url in dead:
             continue
         breaker = breaker_active(ref.kind, now)
@@ -296,7 +306,7 @@ def acquire(ctx: StepContext) -> Acquisition:
         except (StreamRefused, StreamEnded, NotLive, StreamError) as exc:
             fail(ref, exc)
             continue
-        if not check.live:  # upcoming, before NET
+        if not check.live:  # upcoming, before or after NET: wait, and never the dead list
             stream.close()
             seen["wait"] = True
             details.append(f"{ref.kind}: upcoming")

@@ -27,7 +27,8 @@ and stops witnesses.
 A call has no level of its own (U29, D35): each call the runner takes goes into
 ``progress["extra"]["engine"]["calls"]`` with its kind, its frame time and the state of the light
 and motion wires at that time (the newest pulse at or before it: ``true``, ``false``, or ``null``
-when the wire never pulsed). The row of a liftoff keeps no confidence; a scrub keeps its level.
+when the wire never pulsed). The row of a liftoff and of a scrub keeps its level
+(``persist.liftoff_level``).
 The same pair goes to the columns ``wire_light`` and ``wire_motion`` of the call row (U32). The
 ``progress`` list stays on purpose: the table holds only the three kinds of ``CallKind``, and the
 list also keeps a call of any other kind (the ``wires_blind_exit`` note of the tree), which has no
@@ -107,6 +108,7 @@ from launch_liftoff.engine.witnesses.wires import (
     wires_installed,
 )
 from launch_liftoff.errors import BudgetExceeded, NotLive, StreamError, StreamRefused
+from launch_liftoff.language import language_note
 from launch_liftoff.mode_changes import (
     ENGINE_WITNESS,
     MODE_CHANGES_KEY,
@@ -125,6 +127,7 @@ from launch_liftoff.types import (
     Frame,
     LaunchSpec,
     LiveStream,
+    SpokenLanguage,
     WatchResult,
 )
 
@@ -332,6 +335,8 @@ class WitnessContext:
     on_heard: Callable[[list[HeardWord]], None] | None = None
     # Called with the cause when the audio ended for good (``SpeechWitness``).
     on_audio_end: Callable[[str], None] | None = None
+    # Called with the language verdict of the audio when it changes (``SpeechWitness``).
+    on_language: Callable[[SpokenLanguage], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -374,6 +379,7 @@ def _speech_witness(ctx: WitnessContext) -> WitnessFactory | None:
         now=ctx.clock,
         on_heard=ctx.on_heard,
         on_audio_end=ctx.on_audio_end,
+        on_language=ctx.on_language,
     )
 
 
@@ -693,11 +699,13 @@ class _Watch:
         self._calls: list[dict[str, Any]] = []
         self._memory: deque[Event] = deque(maxlen=PULSE_MEMORY_MAX)  # for the reasons of a call
         self._heard = HeardLog()  # what the speech witness heard, for the commentary of a call
+        self._language = SpokenLanguage()  # its verdict on the language of the audio
         self._frames_seen = _Counter()
         self._unsubscribe_frames: Callable[[], None] | None = None
         self._stream: LiveStream | None = None
         self._feed: FrameFeedLike | None = None
         self._next_acquire: datetime | None = None
+        self._applied: tuple[str, ...] = ()  # the witnesses the last ``_apply_mode`` wanted
         self._next_checkpoint: datetime | None = None
         self._in_flight_at = self._saved_in_flight(saved)
         self._in_flight_seen_at = self._saved_time(saved, "in_flight_seen_at")
@@ -850,6 +858,7 @@ class _Watch:
             model_calls=self._model_calls.count,
             call=ending.call,
             evidence=self._final_evidence(ending),
+            wires=self._wires.at(ending.call.at) if ending.call else None,
         )
         self._shutdown()  # the notice is out: close the writers before the tail
         self._close_truth(ending)
@@ -935,7 +944,7 @@ class _Watch:
             return None
         if self._next_acquire is not None and now < self._next_acquire:
             return None
-        found = self._row.acquire(now)
+        found = self._row.acquire(now, spec)
         if found.stream is None:
             self._unbind()
             if found.outcome is not None:
@@ -950,6 +959,7 @@ class _Watch:
         witnesses of the current mode."""
         self._group.stop_all()
         self._audio_end = None  # a new stream has its own audio
+        self._language = SpokenLanguage()
         witnesses = self._build_witnesses(
             WitnessContext(
                 stream,
@@ -959,6 +969,7 @@ class _Watch:
                 self._clock,
                 self._heard.set,
                 self._note_audio_end,
+                self._note_language,
             )
         )
         for name, factory in witnesses.factories.items():
@@ -982,11 +993,25 @@ class _Watch:
             self._group.stop_all()
             self._stream = self._feed = None
 
+    def _wanted(self) -> tuple[str, ...]:
+        """The witnesses of the mode now: its row, changed for the late ``PRE_LAUNCH`` and the
+        late ``COUNTDOWN`` (``prelaunch.witnesses_for``, Tasks#2022)."""
+        mode = self._decider.mode
+        return prelaunch.witnesses_for(
+            mode,
+            self._table.row(mode).witnesses,
+            self._decider.window,
+            self._params,
+            self._decider.entered_at,
+        )
+
     def _apply_mode(self) -> None:
-        """Stop the running witnesses that the mode does not name and start the ones it names."""
+        """Stop the running witnesses that the mode does not name and start the ones it names.
+        In the late ``PRE_LAUNCH`` the slow look runs and the clock does not; in a ``COUNTDOWN``
+        entered late with status Go the clock does not run (``_wanted``)."""
         if self._stream is None:
             return
-        wanted = self._table.row(self._decider.mode).witnesses
+        wanted = self._applied = self._wanted()
         before = set(self._group.running())
         stale = [name for name in before if name not in wanted]
         if stale:
@@ -1104,6 +1129,8 @@ class _Watch:
         if changed:
             self._apply_mode()
             self._checkpoint(self._clock())
+        elif self._stream is not None and self._wanted() != self._applied:
+            self._apply_mode()  # the late state began or ended with no mode change
         if final is not None:
             return _Ending(final.kind, ", ".join(final.signals), final)
         if failure is not None:
@@ -1161,6 +1188,10 @@ class _Watch:
     def _note_audio_end(self, reason: str) -> None:
         """The speech witness says its audio ended for good (witness thread)."""
         self._audio_end = reason
+
+    def _note_language(self, language: SpokenLanguage) -> None:
+        """The speech witness's newest verdict on the language of the audio (witness thread)."""
+        self._language = language
 
     def _dead_feeds(self) -> list[str]:
         """The feeds that are stalled or ended now, each as ``<feed>_<state>``: the look feed,
@@ -1228,6 +1259,9 @@ class _Watch:
                     speech_ran=ran,
                     max_bytes=limit,
                 )
+            note = language_note(found.speech_verdict, self._language)
+            if note:
+                found = replace(found, speech_note=note)
             logger.info(
                 "speech %s at the %s: %s",
                 found.speech_verdict or "unknown",

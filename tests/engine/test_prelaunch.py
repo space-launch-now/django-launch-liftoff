@@ -262,8 +262,9 @@ def test_register_puts_the_tree_in_the_registry_once():
     assert registry.names() == (TREE_NAME,)
 
 
-def test_keep_latest_names_the_pulse_kinds_that_carry_a_net():
-    assert set(KEEP_LATEST) == {"record.baseline", "record.net"}
+def test_keep_latest_names_the_pulse_kinds_that_carry_a_net_or_a_status():
+    # The status is read for the late look (Tasks#2022); the record pulses it only on a change.
+    assert set(KEEP_LATEST) == {"record.baseline", "record.net", "record.status"}
 
 
 def test_a_rule_that_runs_first_and_moves_the_mode_ends_the_run():

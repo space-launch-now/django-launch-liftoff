@@ -7,6 +7,15 @@ NET of the newest record pulse (D28); a pair outside that span gives no call and
 ``Call`` of kind ``CALL_OUT_OF_SPAN``, so the decider gives it once). The call has no level (O8).
 Light, motion and speech take no part (P4, P5).
 
+A late entry (Tasks#2022, changes D28): when the mode was entered ``climb_after_s`` or more after
+the NET (a slow look or a heard count of the late ``PRE_LAUNCH``, or a slow look of ``HOLD``) and
+the record status at the entry was Go for Launch, the span runs from the entry to the entry plus
+``climb_after_s``, the same time as the exit below. The NET that Launch Library holds is then
+known to be wrong, so the entry stands in for it. The status is the one at the entry
+(``prelaunch.status_at``): Launch Library often sets In Flight during the climb, and that must not
+take the span away. With any other status at the entry (Hold, In Flight and so on) the span is the
+one around the NET, as before Tasks#2022.
+
 Exits to ``PRE_LAUNCH``: a record NET pulse after the entry that leaves the NET more than
 ``net_move_exit_s`` ahead of the newest tick (P15), and ``climb_after_s`` after the NET with no
 wire on (D17, P17), counted from the entry when the mode was entered later than that (P16). A wire
@@ -38,7 +47,9 @@ from launch_liftoff.engine.modes import LIFTOFF_CONFIRMED, PRE_LAUNCH
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.engine.table import TreeRegistry
-from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, latest_net, now_of
+from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, late_go_entry, latest_net, now_of
+from launch_liftoff.engine.trees.signals import LOOK_KIND, LOOK_WITNESS
+from launch_liftoff.engine.trees.signals import LOOK_YES_KEY as YES_KEY
 from launch_liftoff.engine.witnesses.wires import LIGHT_NAME, MOTION_NAME, blind_kind
 
 __all__ = [
@@ -66,11 +77,9 @@ __all__ = [
 TREE_NAME = "countdown"
 
 # What the tree reads. The look witness (U11) pulses ``look`` / ``look`` with ``yes`` in its value
-# (true, false or None); the record sampler (U8) pulses ``record.baseline`` with the NET in
-# ``net`` and ``record.net`` with the new NET in ``new`` and the move in ``delta_s``.
-LOOK_WITNESS = "look"
-LOOK_KIND = "look"
-YES_KEY = "yes"
+# (true, false or None); the names come from ``signals``. The record sampler (U8) pulses
+# ``record.baseline`` with the NET in ``net`` and ``record.net`` with the new NET in ``new`` and
+# the move in ``delta_s``.
 RECORD_WITNESS = "record"
 BASELINE_KIND = "record.baseline"
 NET_KIND = "record.net"
@@ -114,7 +123,8 @@ def countdown_tree(
     now = now_of(window)
     if net is not None:
         pairs = _yes_pairs(window, params.look_every_s * LOOK_GAP_FACTOR)
-        inside = [t for t in pairs if _in_span(t, net, params)]
+        start = late_go_entry(window, mode.entered_at, params)
+        inside = [t for t in pairs if _in_span(t, net, start, params)]
         if inside:
             yield _call(CALL_LIFTOFF, inside[0], net)
             yield EnterMode(LIFTOFF_CONFIRMED)
@@ -161,7 +171,21 @@ def _yes_pairs(window: tuple[Event, ...], max_gap_s: float) -> list[datetime]:
     ]
 
 
-def _in_span(at: datetime, net: datetime, params: EngineParams) -> bool:
+def _late_entry(net: datetime, mode: ModeState, params: EngineParams) -> datetime | None:
+    """The entry time when the mode was entered ``climb_after_s`` or more after the NET, else
+    None (Tasks#2022)."""
+    entered = mode.entered_at
+    if entered is not None and entered >= net + timedelta(seconds=params.climb_after_s):
+        return entered
+    return None
+
+
+def _in_span(at: datetime, net: datetime, late: datetime | None, params: EngineParams) -> bool:
+    """D28: from ``climb_before_s`` before to ``climb_after_s`` after the NET; after a late entry
+    with status Go (``late``, from ``prelaunch.late_go_entry``), from the entry to
+    ``climb_after_s`` after it."""
+    if late is not None:
+        return late <= at <= late + timedelta(seconds=params.climb_after_s)
     offset = (at - net).total_seconds()
     return -params.climb_before_s <= offset <= params.climb_after_s
 
@@ -243,8 +267,9 @@ def _wire_exit(
     if net is None or now is None:
         return None
     deadline = net + timedelta(seconds=params.climb_after_s)
-    if mode.entered_at is not None and mode.entered_at > deadline:
-        deadline = mode.entered_at + timedelta(seconds=params.climb_after_s)
+    late = _late_entry(net, mode, params)
+    if late is not None:  # an entry at the plain deadline itself also gets its two minutes
+        deadline = late + timedelta(seconds=params.climb_after_s)
     if now < deadline or any(_wire_on(window, name) for name in WIRE_NAMES):
         return None
     if not any(_wire_blind(window, name) for name in WIRE_NAMES):

@@ -46,6 +46,7 @@ __all__ = [
     "SLOW_KEY",
     "LOOK_KIND",
     "WITNESS",
+    "YES_KEY",
     "LookWitness",
     "read_look",
 ]
@@ -56,6 +57,7 @@ WITNESS = "look"
 LOOK_KIND = "look"
 LOOK_ERROR = "look_error"
 SLOW_KEY = "slow"  # in the value of a look of the slow witness (U23)
+YES_KEY = "yes"  # in the value of every look: true, false or None
 QUEUE_FACTOR = 4  # looks held in all (running and waiting) = this many times the pool size
 FRAME_SLACK_S = 0.1  # a live frame has its picture time: gaps are 1/fps, or 0.95/fps in a slew
 _MESSAGE_LIMIT = 200
@@ -215,7 +217,7 @@ class LookWitness(Witness):
             )
         self._meter.end(reply)
         yes, confidence, why = read_look(reply.text)
-        value: dict[str, Any] = {"yes": yes, "confidence": confidence, "why": why}
+        value: dict[str, Any] = {YES_KEY: yes, "confidence": confidence, "why": why}
         if self._slow:
             value[SLOW_KEY] = True
         return self._pulse(LOOK_KIND, value, newest)

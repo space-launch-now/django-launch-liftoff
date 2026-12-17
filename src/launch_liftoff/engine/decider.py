@@ -157,6 +157,12 @@ class Decider:
         return self._mode.name
 
     @property
+    def entered_at(self) -> datetime | None:
+        """The frame time of the event that moved the watch into the current mode (None for the
+        start mode)."""
+        return self._mode.entered_at
+
+    @property
     def done(self) -> bool:
         """True when the watch is in a final mode."""
         return self._table.row(self._mode.name).final

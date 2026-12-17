@@ -30,6 +30,10 @@ __all__ = [
     "Deps",
     "Frame",
     "FrameSource",
+    "LANGUAGE_ENGLISH",
+    "LANGUAGE_NOT_ENGLISH",
+    "LANGUAGE_UNKNOWN",
+    "LanguageDetecting",
     "LaunchSpec",
     "LiftoffError",
     "LiveCheck",
@@ -42,6 +46,7 @@ __all__ = [
     "Progress",
     "Segment",
     "SpeechCall",
+    "SpokenLanguage",
     "StepResult",
     "StreamEnded",
     "StreamError",
@@ -277,6 +282,32 @@ class Transcriber(Protocol):
     def transcribe(self, clip: AudioClip, *, stream: Hashable = None) -> list[Segment]:
         """The segments of ``clip``. ``stream`` names the stream of the clip, so a transcriber
         that keeps state between calls can keep it for each stream."""
+        ...
+
+
+# The language of the commentary. The transcriber writes English whatever it hears,
+# so only a detection pass of the model can say that the commentary is not English.
+LANGUAGE_ENGLISH = "english"
+LANGUAGE_NOT_ENGLISH = "not_english"
+LANGUAGE_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class SpokenLanguage:
+    """The verdict on the language of one stream: ``kind`` is one of the three constants above,
+    ``code`` the language code (``"zh"``) of an ``english`` or ``not_english`` verdict."""
+
+    kind: str = LANGUAGE_UNKNOWN
+    code: str = ""
+
+
+@runtime_checkable
+class LanguageDetecting(Protocol):
+    """A ``Transcriber`` that also says what language it hears. The method is optional: the
+    speech witness takes a transcriber without it as "unknown"."""
+
+    def spoken_language(self, stream: Hashable = None) -> SpokenLanguage:
+        """The newest verdict for ``stream`` (``unknown`` until the evidence is enough)."""
         ...
 
 
