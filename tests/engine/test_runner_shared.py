@@ -109,7 +109,15 @@ def test_not_live_tries_the_next_stream_in_the_list(live):
     assert len(x_source.opened) == 1
 
 
-def test_an_upcoming_stream_is_probed_again_only_after_60_seconds_and_ends_not_live_at_net(live):
+def short_window(spec, now):
+    """A window that ends 3 minutes after the NET (the grace is set to 2 minutes)."""
+    return replace(spec, window_end=NET + timedelta(minutes=3))
+
+
+def test_an_upcoming_stream_is_probed_each_60_seconds_until_the_window_closes(live):
+    # Tasks#2022: upcoming at or after the NET is no failure. The watch waits and probes once a
+    # minute, before and after the NET, and ends by the window rule: window end plus grace.
+    live(GRACE=timedelta(minutes=2))
     upcoming = LiveCheck(live=False, status="upcoming", started_at=NET)
     probed: list[float] = []  # seconds from NET at each new probe of the stream
     states: set[str] = set()
@@ -119,16 +127,95 @@ def test_an_upcoming_stream_is_probed_again_only_after_60_seconds_and_ends_not_l
             probed.append((h.now - NET).total_seconds())
         states.add(h.row().state)
 
-    harness = Harness(-200, live_checks=[upcoming], on_sleep=watch_the_probes)
+    harness = Harness(
+        -200, live_checks=[upcoming], on_sleep=watch_the_probes, spec_over=short_window
+    )
 
     result = harness.run()
 
-    assert len(probed) >= 3
+    assert probed[0] < 0 < probed[-1]  # probed before and after the NET
     assert [b - a for a, b in zip(probed, probed[1:], strict=False)] == [60.0] * (len(probed) - 1)
-    assert states == {"watching"}  # the row waits; it ends only at NET
-    assert result.outcome == "not_live"
-    assert harness.now >= NET
-    assert harness.sent == []  # no notice for a stream that never went live
+    assert len(probed) == 9  # -199 to +281: each 60 s, no faster after the NET
+    assert states == {"watching"}  # the row waits through the NET
+    row = harness.row()
+    assert result.outcome == "window_closed"
+    assert row.ended_at > NET + timedelta(minutes=5)  # window end + grace
+    assert (row.calls, row.stream_kind) == (0, "")  # no frame read, no model call
+    assert row.progress["extra"]["svc"].get("dead", []) == []  # never on the dead list
+
+
+def test_a_stream_upcoming_at_net_that_goes_live_3_minutes_later_is_bound_by_the_same_watch(live):
+    upcoming = LiveCheck(live=False, status="upcoming", started_at=NET)
+    late_live = replace(LIVE, started_at=NET + timedelta(minutes=3))
+    # Probes at -60, 0, +60, +120 say upcoming; the probe at +180 says live.
+    harness = Harness(-60, live_checks=[upcoming] * 4 + [late_live])
+    harness.on_sleep = lambda h: h.stop.set() if h.now >= sec(240) else None
+
+    harness.run()
+
+    assert LiftoffDetection.objects.filter(launch_key="launch-1").count() == 1  # one watch
+    row = harness.row()
+    assert (row.attempt, row.state, row.stream_kind) == (1, "watching", "youtube")
+    assert harness.stream.live_check_calls == 5
+    assert row.progress["extra"]["svc"]["last_live_check"].startswith("2026-12-20T14:03:00")
+
+
+class ByUrl:
+    """A frame source that opens the stream of each URL (both links are YouTube)."""
+
+    kind = "youtube"
+
+    def __init__(self, streams):
+        self.streams = streams
+        self.opened: list[str] = []
+
+    def open(self, ref):
+        self.opened.append(ref.url)
+        return self.streams[ref.url]
+
+
+ALWAYS_ON = StreamRef(kind="youtube", url="https://example.invalid/always-on")
+LAUNCH = StreamRef(kind="youtube", url="https://example.invalid/launch")
+
+
+def test_a_24_7_link_does_not_stop_the_watch_from_waiting_for_an_upcoming_link(live):
+    # The first link is a channel stream that has run for days; the second is the launch webcast,
+    # still upcoming at the NET. The first fails the 12 h limit and goes on the dead list; the
+    # watch waits for the second, past the NET, and binds it when it goes live.
+    always_on = FakeStream(live_checks=[good(started_at=NET - timedelta(days=3))])
+    launch = FakeStream(
+        live_checks=[LiveCheck(live=False, status="upcoming")] * 3
+        + [good(started_at=NET + timedelta(minutes=1))]
+    )
+    source = ByUrl({ALWAYS_ON.url: always_on, LAUNCH.url: launch})
+    harness = with_sources(Harness(-30), source, streams=(ALWAYS_ON, LAUNCH))
+    harness.on_sleep = lambda h: h.stop.set() if h.now >= sec(200) else None
+
+    harness.run()
+
+    row = harness.row()
+    assert (row.state, row.stream_url) == ("watching", LAUNCH.url)
+    assert row.progress["extra"]["svc"]["dead"] == [ALWAYS_ON.url]
+    assert always_on.live_check_calls == 1  # a dead link is not asked again
+    assert launch.live_check_calls == 4  # -30, +30, +90 upcoming; +150 live
+
+
+def test_a_link_still_upcoming_after_net_does_not_block_a_second_link_that_is_live(live):
+    upcoming = FakeStream(live_checks=[LiveCheck(live=False, status="upcoming")])
+    on_x = FakeStream(live_checks=[good()])
+    harness = with_sources(
+        Harness(30, stop_after=3),
+        FakeFrameSource([upcoming]),
+        FakeFrameSource([on_x], kind="x"),
+        streams=(REF, X_REF),
+    )
+
+    harness.run()
+
+    row = harness.row()
+    assert (row.stream_kind, row.state) == ("x", "watching")
+    assert REF.url not in row.progress["extra"]["svc"].get("dead", [])
+    assert upcoming.closed is True  # the upcoming link was probed and let go
 
 
 # --- Refusal and the site breaker -------------------------------------------------------------

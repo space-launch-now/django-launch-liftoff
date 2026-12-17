@@ -240,6 +240,7 @@ def acquire(ctx: StepContext) -> Acquisition:
     seen: dict[str, bool] = {"wait": False}
     details: list[str] = []
     max_age = float(conf.get("MAX_FRAME_AGE"))
+    grace = conf.get("GRACE")
 
     def probe(stream: LiveStream) -> Any:
         return check_live(
@@ -248,6 +249,7 @@ def acquire(ctx: StepContext) -> Acquisition:
             clock=lambda: max(now, deps.clock()),
             sleep=ctx.sleep,
             max_frame_age=max_age,
+            grace=grace,
         )
 
     def fail(ref: StreamRef, exc: Exception) -> None:
@@ -299,7 +301,7 @@ def acquire(ctx: StepContext) -> Acquisition:
         except (StreamRefused, StreamEnded, NotLive, StreamError) as exc:
             fail(ref, exc)
             continue
-        if not check.live:  # upcoming, before NET
+        if not check.live:  # upcoming, before or after NET: wait, and never the dead list
             stream.close()
             seen["wait"] = True
             details.append(f"{ref.kind}: upcoming")
