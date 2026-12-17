@@ -127,8 +127,17 @@ class Launch:
     """A simulated clock, a ``FakeStream``, a stub notifier and the scripted witnesses."""
 
     def __init__(
-        self, start_s, script, *, stop_after=None, spec_over=None, sent=None, feed_ends_at=None
+        self,
+        start_s,
+        script,
+        *,
+        stop_after=None,
+        spec_over=None,
+        sent=None,
+        feed_ends_at=None,
+        parts=None,
     ):
+        self.parts = parts
         self.now = sec(start_s)
         self.feed = None if feed_ends_at is None else EndingFeed(self, sec(feed_ends_at))
         self.script = script  # registry name -> rows
@@ -190,6 +199,7 @@ class Launch:
             sleep=self.sleep,
             stop=self.stop,
             witnesses=self.witnesses,
+            parts=self.parts,
         )
 
     def kinds(self):
@@ -763,3 +773,63 @@ def test_a_hold_and_a_notice_at_one_frame_time_are_two_rows_and_a_repeat_finds_i
     assert WatchRow._event_row(row, at, None).pk == hold.pk
     assert WatchRow._event_row(row, at, "scrub_pending").pk == notice.pk
     assert LiftoffEvent.objects.count() == 2
+
+
+def _parts_where_hold_ignores_the_stream():
+    """The real table and trees, but the ``HOLD`` tree never sees a ``stream_lost`` pulse: the
+    decider gives no scrub for the end of the broadcast (the runner then ends the watch itself)."""
+    from launch_liftoff.engine.eventlog import EngineParts
+    from launch_liftoff.engine.modes import DEFAULT_ROWS
+    from launch_liftoff.engine.runner import engine_parts
+    from launch_liftoff.engine.table import ModeTable, TreeRegistry
+
+    real = engine_parts()
+    trees = TreeRegistry()
+    for row in DEFAULT_ROWS:
+        if row.tree is None:
+            continue
+        tree = real.trees.get(row.tree)
+        if row.tree == "hold":
+            inner = tree
+
+            def tree(window, mode, params, inner=inner):
+                return inner(
+                    tuple(e for e in window if e.pulse.kind != "stream_lost"), mode, params
+                )
+
+        trees.register(row.tree, tree)
+    return EngineParts(ModeTable(DEFAULT_ROWS, trees), trees, real.params, real.keep_latest)
+
+
+def test_the_broadcast_ended_with_a_scrub_open_ends_the_watch_as_before_when_no_scrub_comes(live):
+    # The fallback of ``_decide``: the decider gave no scrub for the end of the broadcast, so the
+    # runner ends the watch with the no-result of a stream that ended, and says that a scrub was
+    # called and not confirmed.
+    script = {"speech": [called_off(-50)], "stream_live": [broadcast_ended(-20)]}
+    launch = Launch(-60, script, parts=_parts_where_hold_ignores_the_stream())
+
+    result = launch.run()
+
+    assert result.outcome == "stream_ended"
+    assert launch.kinds() == ["scrub_pending", "no_result"]
+    assert launch.sent[1].detail.startswith("Scrub called, not confirmed.")
+
+
+def test_the_broadcast_ended_with_no_scrub_open_ends_the_watch_in_hold_as_before(live):
+    script = {"clock": [stopped(-40)], "stream_live": [broadcast_ended(-20)]}
+    launch = Launch(-60, script)
+
+    result = launch.run()
+
+    assert result.outcome == "stream_ended"
+    assert launch.kinds() == ["hold", "no_result"]
+    assert "not confirmed" not in launch.sent[1].detail
+
+
+def test_a_stream_that_stalls_in_hold_does_not_end_the_watch(live):
+    script = {"clock": [stopped(-40)], "stream_live": [stream_stalled(-20)]}
+    launch = Launch(-60, script, stop_after=60)
+
+    result = launch.run()
+
+    assert result.stopped and launch.kinds() == ["hold"]
