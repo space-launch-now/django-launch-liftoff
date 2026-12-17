@@ -133,7 +133,7 @@ from launch_liftoff.mode_changes import (
     saved_changes,
 )
 from launch_liftoff.scorer import score_detection
-from launch_liftoff.timeutil import iso, parse_iso, to_utc
+from launch_liftoff.timeutil import iso, parse_iso, to_utc, utc_or_none
 from launch_liftoff.truth import TruthTracker
 from launch_liftoff.types import (
     NO_RESULT_OUTCOMES,
@@ -752,11 +752,7 @@ class _Watch:
     @staticmethod
     def _saved_time(saved: Mapping[str, Any], key: str) -> datetime | None:
         """A time that an earlier run of this watch saved (None when missing or not a time)."""
-        raw = saved.get(key)
-        try:
-            return to_utc(parse_iso(raw)) if isinstance(raw, str) else None
-        except ValueError:
-            return None
+        return utc_or_none(saved.get(key))
 
     @classmethod
     def _saved_in_flight(cls, saved: Mapping[str, Any]) -> datetime | None:

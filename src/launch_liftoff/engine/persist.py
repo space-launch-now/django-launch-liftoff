@@ -482,16 +482,7 @@ class WatchRow:
             with transaction.atomic():
                 hold = None
                 if call.kind == CallKind.HOLD:
-                    marked = (progress_of(self._row)["extra"].get(EVENT_NOTICES_KEY) or {}).keys()
-                    hold = (
-                        LiftoffEvent.objects.filter(
-                            detection_id=self.detection_id,
-                            kind=LiftoffEvent.Kind.HOLD,
-                            first_seen_at=call.at,
-                        )
-                        .exclude(pk__in=[int(k) for k in marked])
-                        .first()
-                    )
+                    hold = self._find_event_row(self.detection, call.at, None)
                 stored, _ = LiftoffCall.objects.get_or_create(
                     detection_id=self.detection_id,
                     decider=decider,
@@ -569,16 +560,26 @@ class WatchRow:
         )
 
     @staticmethod
-    def _event_row(row: LiftoffDetection, at: datetime, notice: str | None) -> LiftoffEvent:
-        """The hold row of one call: found by its frame time and its form (a plain hold, or the
-        ``notice`` that the marker of the watch row names), made when it is not there. A hold and a
-        notice at the same frame time are two rows, so one never takes the other's notice."""
+    def _find_event_row(
+        row: LiftoffDetection, at: datetime, notice: str | None
+    ) -> LiftoffEvent | None:
+        """The hold row at ``at`` with the form ``notice`` (None is a plain hold), or None."""
         named = progress_of(row)["extra"].get(EVENT_NOTICES_KEY) or {}
         for found in LiftoffEvent.objects.filter(
             detection=row, kind=LiftoffEvent.Kind.HOLD, first_seen_at=at
         ).order_by("pk"):
             if (named.get(str(found.pk)) or None) == notice:
                 return found
+        return None
+
+    @classmethod
+    def _event_row(cls, row: LiftoffDetection, at: datetime, notice: str | None) -> LiftoffEvent:
+        """The hold row of one call: found by its frame time and its form (a plain hold, or the
+        ``notice`` that the marker of the watch row names), made when it is not there. A hold and a
+        notice at the same frame time are two rows, so one never takes the other's notice."""
+        found = cls._find_event_row(row, at, notice)
+        if found is not None:
+            return found
         return LiftoffEvent.objects.create(
             detection=row, kind=LiftoffEvent.Kind.HOLD, first_seen_at=at
         )

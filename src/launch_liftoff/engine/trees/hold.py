@@ -75,6 +75,7 @@ from launch_liftoff.engine.trees.scrub import (
     CALL_SCRUB,
     LEVEL_HIGH,
     LEVEL_MEDIUM,
+    RECORD_NET_KIND,
     SCRUB_CARD_WINDOW_S,
     SPEECH_CALLED_OFF_KEY,
     TEXT_SCRUB_CARD_KEY,
@@ -90,7 +91,7 @@ from launch_liftoff.engine.trees.signals import (
     SPEECH_WITNESS,
     find_hold_signals,
 )
-from launch_liftoff.timeutil import parse_iso, to_utc
+from launch_liftoff.timeutil import utc_or_none
 
 __all__ = [
     "CALL_SCRUB",
@@ -118,7 +119,6 @@ SIGNAL_LOOK = "look"  # the signal name of a slow look that opens the count agai
 # The witnesses are other units; tests compare the names with them.
 CLOCK_MOVING_KIND = "moving"
 SPEECH_RESUMED_KEY = "resumed"
-RECORD_NET_KIND = "record.net"
 LOOK_SLOW_KEY = "slow"  # in the value of a look of the slow witness (look.SLOW_KEY)
 
 # Pulse kinds the runner must pass to ``Decider(keep_latest=...)``: the newest ``stopped`` stays
@@ -203,13 +203,8 @@ def _net_exit(
 
 def _restarted_after(event: Event, at: datetime) -> bool:
     """True when the clock of this ``moving`` pulse started to move again after ``at``."""
-    raw = event.pulse.value.get(RESTARTED_AT_KEY)
-    if not isinstance(raw, str):
-        return False
-    try:
-        return to_utc(parse_iso(raw)) > at
-    except ValueError:
-        return False
+    restarted = utc_or_none(event.pulse.value.get(RESTARTED_AT_KEY))
+    return restarted is not None and restarted > at
 
 
 def _held_until(window: tuple[Event, ...]) -> datetime | None:

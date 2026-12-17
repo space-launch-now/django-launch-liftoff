@@ -32,7 +32,7 @@ READ_CLOCK_MISSING = "clock_missing"
 READ_TEXT_CARD = "text_card"
 READ_RECORD_CHANGED = "record_changed"
 READ_NO_LIFTOFF = "no_liftoff"
-_RECORD_CHANGE_KINDS = ("record.net", "record.status")
+_RECORD_CHANGE_KINDS = (scrub.RECORD_NET_KIND, signals.RECORD_STATUS_KIND)
 
 
 class ReadRequester:

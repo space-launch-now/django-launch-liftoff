@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from launch_liftoff.timeutil import iso, parse_iso, to_utc
+from launch_liftoff.timeutil import iso, parse_iso, to_utc, utc_or_none
 
 __all__ = [
     "QUOTE_END_KEY",
@@ -85,13 +85,8 @@ def said_at(pulse: Pulse) -> datetime:
     reply is handled (Tasks#1862: an older stamp would be dropped as late), and the start of its
     words is in the value: use this for every comparison that means "when the words were spoken".
     Any other pulse, and a value with no readable time, gives ``frame_at``."""
-    raw = pulse.value.get(QUOTE_START_KEY)
-    if isinstance(raw, str):
-        try:
-            return to_utc(parse_iso(raw))
-        except ValueError:
-            pass
-    return pulse.frame_at
+    started = utc_or_none(pulse.value.get(QUOTE_START_KEY))
+    return pulse.frame_at if started is None else started
 
 
 @dataclass(frozen=True)

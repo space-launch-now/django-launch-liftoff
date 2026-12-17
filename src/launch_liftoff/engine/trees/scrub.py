@@ -40,7 +40,7 @@ from launch_liftoff.engine.trees.signals import (
     TEXT_KIND,
     TEXT_WITNESS,
 )
-from launch_liftoff.timeutil import iso, parse_iso, to_utc
+from launch_liftoff.timeutil import iso, parse_iso, to_utc, utc_or_none
 
 __all__ = [
     "CALL_COUNT_RESUMED",
@@ -120,11 +120,7 @@ def pending(calls: Iterable[Call]) -> Pending | None:
 
 
 def _quote_end(call: Call) -> datetime | None:
-    raw = call.detail.get(QUOTE_END_KEY)
-    try:
-        return to_utc(parse_iso(raw)) if isinstance(raw, str) else None
-    except ValueError:
-        return None
+    return utc_or_none(call.detail.get(QUOTE_END_KEY))
 
 
 def _resumed_floor(calls: Iterable[Call]) -> datetime | None:
@@ -179,10 +175,8 @@ def _pending_call(first: Event) -> Call:
 def pending_rule(window: tuple[Event, ...], mode: ModeState, params: EngineParams) -> list[Action]:
     """``PRE_LAUNCH`` and ``COUNTDOWN``: the first called-off read gives ``scrub_pending`` and the
     move to ``HOLD``. A tree-shaped rule: ``prelaunch.compose`` joins it."""
-    first = first_called_off(window, mode.calls)
-    if first is None or pending(mode.calls) is not None:
-        return []
-    return [_pending_call(first), EnterMode(HOLD)]
+    actions = pending_call_in_hold(window, mode)
+    return [*actions, EnterMode(HOLD)] if actions else []
 
 
 def pending_call_in_hold(window: Iterable[Event], mode: ModeState) -> list[Action]:
