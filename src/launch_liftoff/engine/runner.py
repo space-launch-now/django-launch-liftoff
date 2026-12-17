@@ -123,6 +123,7 @@ from launch_liftoff.mode_changes import (
     ENGINE_WITNESS,
     MODE_CHANGES_KEY,
     MODE_KIND,
+    SCRUB_OPEN_KEY,
     append_change,
     is_repeat,
     make_change,
@@ -206,7 +207,6 @@ SCORE_RULE = "d37-v1"  # the rule version of the scorer (D37)
 STREAM_LOST_OUTCOME = "stream_ended"  # the outcome for a stream that ends
 DECIDER_NAME = "modes"  # the name of the decider whose calls go to the notifier (T2 ``decider``)
 FEEDS_SIGNAL = "feeds:"  # a signal of a call made while a feed was dead or stalled
-SCRUB_OPEN_KEY = "scrub_open"  # ``progress["extra"]["engine"]`` holds a scrub that is not confirmed
 MODEL_CALLS_KEY = "model_calls"  # ``progress["extra"]["engine"]`` holds the model calls so far
 _WIRE_KEEP = (
     240  # pulses kept for each wire: two minutes at two pulses a second, the most one gives
@@ -907,12 +907,18 @@ class _Watch:
         self._close_truth(ending)
         return self._row.result(ending.outcome, steps)
 
+    def _ends_unconfirmed(self, ending: _Ending) -> bool:
+        """True for a no-result end, or a NET move, with a scrub called and not confirmed
+        (Tasks#1862): its notice must say so and must not read as a quiet end."""
+        no_result = ending.outcome in NO_RESULT_OUTCOMES or ending.outcome == "net_moved"
+        return ending.call is None and no_result and self._scrub_open()
+
     def _ending_detail(self, ending: _Ending) -> str:
-        """The detail of the end. A no-result end with a scrub that was called and not confirmed
-        says so (Tasks#1862): the notice must not read as a quiet end."""
-        if ending.call is None and ending.outcome in NO_RESULT_OUTCOMES and self._scrub_open():
-            return f"{SCRUB_NOT_CONFIRMED} {ending.detail}".strip()
-        return ending.detail
+        """The detail of the end, which the closing notice shows."""
+        if not self._ends_unconfirmed(ending):
+            return ending.detail
+        detail = "The NET moved." if ending.outcome == "net_moved" else ending.detail
+        return f"{SCRUB_NOT_CONFIRMED} {detail}".strip()
 
     # -- the truth tracker and the scorer -----------------------------------------------------
 
@@ -1419,7 +1425,7 @@ class _Watch:
         """The evidence of the notice that ends the row, or None when the end sends none."""
         if ending.call is not None:
             return self._evidence(ending.call)
-        if ending.outcome in NO_RESULT_OUTCOMES:
+        if ending.outcome in NO_RESULT_OUTCOMES or self._ends_unconfirmed(ending):
             return self._evidence(None)
         return None
 

@@ -18,7 +18,7 @@ from launch_liftoff.engine.pulses import Pulse
 from launch_liftoff.engine.runner import WitnessContext, Witnesses, run_modes_watch
 from launch_liftoff.engine.witness import Witness
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent
-from launch_liftoff.notify import retry_event_notification
+from launch_liftoff.notify import retry_event_notification, retry_notification
 from launch_liftoff.testing import FakeFrameSource, FakeStream
 from launch_liftoff.types import Deps, LaunchSpec, LiveCheck, StreamRef
 from tests.helpers import NET
@@ -668,14 +668,37 @@ def test_a_net_move_to_another_day_with_no_scrub_open_is_net_moved(live):
     assert launch.kinds() == []
 
 
-def test_a_net_move_on_the_same_day_with_a_scrub_open_is_net_moved(live):
+@pytest.mark.parametrize("move", [timedelta(minutes=10), timedelta(hours=6)])
+def test_a_net_move_on_the_same_day_with_a_scrub_open_is_net_moved_with_a_closing_notice(
+    live, move
+):
+    # Ten minutes: the HOLD tree ends the watch. Six hours: the limit on a long delay does.
     script = {"speech": [called_off(-50)]}
-    launch = Launch(-60, script, spec_over=_net_moved_at(-30, timedelta(minutes=10)))
+    launch = Launch(-60, script, spec_over=_net_moved_at(-30, move))
+
+    result = launch.run()
+
+    row = launch.row()
+    assert result.outcome == "net_moved"
+    assert launch.kinds() == ["scrub_pending", "no_result"]
+    assert launch.sent[1].detail.startswith("Scrub called, not confirmed.")
+    assert "NET moved" in launch.sent[1].detail
+    assert (row.state, row.outcome, row.notify_kind) == ("done", "net_moved", "no_result")
+
+    assert retry_notification(row.pk, launch.deps) is True  # a retry sends the same notice
+    assert launch.sent[-1].kind == "no_result"
+    assert launch.sent[-1].detail == launch.sent[1].detail
+
+
+def test_a_net_move_with_no_scrub_open_sends_no_closing_notice(live):
+    launch = Launch(
+        -60, {"clock": [stopped(-40)]}, spec_over=_net_moved_at(-30, timedelta(hours=6))
+    )
 
     result = launch.run()
 
     assert result.outcome == "net_moved"
-    assert launch.kinds() == ["scrub_pending"]
+    assert launch.kinds() == ["hold"]
 
 
 def test_while_a_scrub_is_open_the_look_runs_each_second_and_two_yes_looks_call_the_liftoff(live):

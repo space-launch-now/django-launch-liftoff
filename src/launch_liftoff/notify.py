@@ -10,7 +10,7 @@ from typing import Any
 from django.db import transaction
 
 from launch_liftoff import conf
-from launch_liftoff.mode_changes import mode_change_lines
+from launch_liftoff.mode_changes import SCRUB_OPEN_KEY, mode_change_lines
 from launch_liftoff.models import LiftoffDetection, LiftoffEvent, LiftoffSiteBreaker
 from launch_liftoff.timeutil import parse_iso, to_utc
 from launch_liftoff.types import Deps, Notification, NotificationKind, notification_kind_for
@@ -247,6 +247,18 @@ def detection_notification(row: LiftoffDetection, kind: NotificationKind) -> Not
     )
 
 
+def _result_kind(row: LiftoffDetection) -> NotificationKind | None:
+    """The kind of the notice of a finished row. A NET move sends none, but one with a scrub that
+    was called and not confirmed is a no result, and the notice says so (Tasks#1862). The outcome
+    stays ``net_moved``."""
+    kind = notification_kind_for(row.outcome)
+    if kind is None and row.outcome == "net_moved":
+        engine = extra_of(row).get("engine")
+        if isinstance(engine, dict) and SCRUB_OPEN_KEY in engine:
+            return "no_result"
+    return kind
+
+
 def finish_and_notify(detection: LiftoffDetection | int, deps: Deps) -> bool:
     """Claim and send the one notification for a finished row (plan 5, "Stopping a second").
 
@@ -255,7 +267,7 @@ def finish_and_notify(detection: LiftoffDetection | int, deps: Deps) -> bool:
     """
     pk = detection if isinstance(detection, int) else detection.pk
     row = LiftoffDetection.objects.get(pk=pk)
-    kind = notification_kind_for(row.outcome)
+    kind = _result_kind(row)
     if row.state != LiftoffDetection.State.DONE or kind is None:
         return False
     _keep_lost_stream_count(row)

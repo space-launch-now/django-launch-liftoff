@@ -24,6 +24,7 @@ __all__ = [
     "MODE_CHANGES_KEEP",
     "MODE_CHANGES_KEY",
     "MODE_KIND",
+    "SCRUB_OPEN_KEY",
     "append_change",
     "is_repeat",
     "format_change",
@@ -33,6 +34,9 @@ __all__ = [
 ]
 
 MODE_CHANGES_KEY = "mode_changes"  # in ``progress.extra["engine"]``
+# Also in ``progress.extra["engine"]``, while a scrub is called and not confirmed (Tasks#1862). It
+# stands here because both the runner and ``notify`` read it.
+SCRUB_OPEN_KEY = "scrub_open"
 MODE_CHANGES_KEEP = 20  # the newest moves kept on the row
 ENGINE_WITNESS = "engine"  # the witness name of the stored event; no tree reads it
 MODE_KIND = "mode"  # the kind of the stored event
