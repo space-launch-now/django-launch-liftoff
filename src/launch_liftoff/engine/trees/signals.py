@@ -83,6 +83,13 @@ RECORD_STATUS_KIND = "record.status"
 RECORD_STATUS_KEY = "new"
 RECORD_BASELINE_KIND = "record.baseline"
 RECORD_BASELINE_STATUS_KEY = "status"
+# Look witness (U11, U23, ``witnesses/look.py``): witness "look", kind "look", ``yes`` in the
+# value, and ``slow`` set by the slow witness. The trees read these names from here (the witness
+# module loads the picture code, which the trees must not); a test compares the two.
+LOOK_WITNESS = "look"
+LOOK_KIND = "look"
+LOOK_YES_KEY = "yes"
+LOOK_SLOW_KEY = "slow"
 
 # D33 and A10: these statuses end the watch. Hold and Go for Launch end nothing; In Flight starts
 # the limit of D34 (the runner reads it with ``in_flight_seen``).

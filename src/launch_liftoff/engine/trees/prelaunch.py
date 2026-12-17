@@ -63,6 +63,16 @@ from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event
 from launch_liftoff.engine.statuses import is_go_for_launch
 from launch_liftoff.engine.table import TreeRegistry
+from launch_liftoff.engine.trees.signals import (
+    LOOK_KIND,
+    LOOK_SLOW_KEY,
+    LOOK_WITNESS,
+    LOOK_YES_KEY,
+    RECORD_BASELINE_KIND,
+    RECORD_BASELINE_STATUS_KEY,
+    RECORD_STATUS_KEY,
+)
+from launch_liftoff.engine.trees.signals import RECORD_STATUS_KIND as _MOVE_STATUS_KIND
 from launch_liftoff.engine.witnesses.speech import COUNTDOWN_KIND, SPEECH
 from launch_liftoff.timeutil import parse_iso
 
@@ -94,8 +104,10 @@ _NET_KEYS = {"record.baseline": "net", "record.net": "new"}
 _MOVE_KIND = "record.net"
 END_NET_MOVED = "net_moved"
 # The pulse kinds that carry the record status, and the key of the value that holds it (U8).
-_STATUS_KEYS = {"record.baseline": "status", "record.status": "new"}
-_MOVE_STATUS_KIND = "record.status"
+_STATUS_KEYS = {
+    RECORD_BASELINE_KIND: RECORD_BASELINE_STATUS_KEY,
+    _MOVE_STATUS_KIND: RECORD_STATUS_KEY,
+}
 
 # Pass this to ``Decider(keep_latest=...)``: a NET or a status pulse can be older than the late
 # limit.
@@ -105,12 +117,7 @@ KEEP_LATEST = tuple(dict.fromkeys((*_NET_KEYS, *_STATUS_KEYS)))
 # ones it takes out: the clock reads each 2 s, five times the rate of the slow look.
 LATE_WITNESSES = ("look_slow",)
 LATE_DROPPED = ("clock",)
-# What ``late_look_rule`` reads: a look of the slow witness (``witnesses/look.py``; this module
-# cannot import it, the names are compared in a test).
-LOOK_WITNESS = "look"
-LOOK_KIND = "look"
-LOOK_YES_KEY = "yes"
-LOOK_SLOW_KEY = "slow"
+# ``late_look_rule`` reads a look of the slow witness by the look names of ``signals``.
 
 
 def now_of(window: Sequence[Event]) -> datetime | None:

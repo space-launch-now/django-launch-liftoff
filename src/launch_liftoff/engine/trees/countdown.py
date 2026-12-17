@@ -49,6 +49,8 @@ from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.engine.statuses import is_go_for_launch
 from launch_liftoff.engine.table import TreeRegistry
 from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, latest_net, now_of, status_at
+from launch_liftoff.engine.trees.signals import LOOK_KIND, LOOK_WITNESS
+from launch_liftoff.engine.trees.signals import LOOK_YES_KEY as YES_KEY
 from launch_liftoff.engine.witnesses.wires import LIGHT_NAME, MOTION_NAME, blind_kind
 
 __all__ = [
@@ -76,11 +78,9 @@ __all__ = [
 TREE_NAME = "countdown"
 
 # What the tree reads. The look witness (U11) pulses ``look`` / ``look`` with ``yes`` in its value
-# (true, false or None); the record sampler (U8) pulses ``record.baseline`` with the NET in
-# ``net`` and ``record.net`` with the new NET in ``new`` and the move in ``delta_s``.
-LOOK_WITNESS = "look"
-LOOK_KIND = "look"
-YES_KEY = "yes"
+# (true, false or None); the names come from ``signals``. The record sampler (U8) pulses
+# ``record.baseline`` with the NET in ``net`` and ``record.net`` with the new NET in ``new`` and
+# the move in ``delta_s``.
 RECORD_WITNESS = "record"
 BASELINE_KIND = "record.baseline"
 NET_KIND = "record.net"

@@ -425,9 +425,19 @@ def test_status_at_reads_the_status_before_the_first_change_after_the_time():
 
 
 def test_the_slow_mark_and_look_names_match_the_look_witness():
-    assert prelaunch.LOOK_SLOW_KEY == look_witness.SLOW_KEY
-    assert prelaunch.LOOK_WITNESS == look_witness.WITNESS
-    assert prelaunch.LOOK_KIND == look_witness.LOOK_KIND
+    # One copy in the trees (``signals``); the others take it from there.
+    from launch_liftoff.engine.trees import countdown, signals
+
+    assert signals.LOOK_SLOW_KEY == look_witness.SLOW_KEY
+    assert signals.LOOK_WITNESS == look_witness.WITNESS
+    assert signals.LOOK_KIND == look_witness.LOOK_KIND
+    assert signals.LOOK_YES_KEY == look_witness.YES_KEY
+    assert prelaunch.LOOK_SLOW_KEY is signals.LOOK_SLOW_KEY
+    assert (countdown.LOOK_WITNESS, countdown.LOOK_KIND, countdown.YES_KEY) == (
+        signals.LOOK_WITNESS,
+        signals.LOOK_KIND,
+        signals.LOOK_YES_KEY,
+    )
 
 
 # --- Through the real runner --------------------------------------------------------------------
