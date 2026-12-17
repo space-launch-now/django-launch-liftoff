@@ -10,7 +10,7 @@ import pytest
 
 from launch_liftoff import conf
 from launch_liftoff.engine import hook
-from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.params import _CODE_ONLY, EngineParams
 from launch_liftoff.models import LiftoffAdminSettings
 from launch_liftoff.services import due_watches, watch_launch
 from launch_liftoff.types import StreamRef, WatchResult
@@ -130,9 +130,10 @@ def test_from_settings_reads_every_field_from_its_upper_case_name():
         return EngineParams.__dataclass_fields__[name.lower()].default
 
     assert EngineParams.from_settings(get) == EngineParams()
-    # ``max_model_calls`` is a code default with no setting (Tasks#1919).
+    # The code-only numbers (``max_model_calls``, Tasks#1919; the two speech read times,
+    # Tasks#1862) are code defaults with no setting.
     assert sorted(seen) == sorted(
-        f.name.upper() for f in fields(EngineParams) if f.name != "max_model_calls"
+        f.name.upper() for f in fields(EngineParams) if f.name not in _CODE_ONLY
     )
 
 
@@ -167,7 +168,7 @@ def test_the_engine_params_and_the_settings_have_the_same_names():
     from launch_liftoff import admin
 
     numbers = {name.upper() for name in admin.ENGINE_FIELDS if name != "engine"}
-    # ``max_model_calls`` is a code default with no setting (Tasks#1919).
-    params = {f.name.upper() for f in fields(EngineParams) if f.name != "max_model_calls"}
+    # The code-only numbers are code defaults with no setting (see ``_CODE_ONLY``).
+    params = {f.name.upper() for f in fields(EngineParams) if f.name not in _CODE_ONLY}
     assert params <= set(conf.DEFAULTS), params - set(conf.DEFAULTS)  # a field with no setting
     assert numbers - params == set(NOT_PARAMS), numbers - params  # a setting with no field
