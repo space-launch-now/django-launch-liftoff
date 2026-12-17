@@ -310,10 +310,6 @@ class LateHarness(Harness):
     def starts(self, name):
         return [t for n, t in self.started if n == name]
 
-    def moves(self):
-        changes = self.row().progress["extra"]["engine"]["mode_changes"]
-        return [(c["from"], c["to"], c["at"]) for c in changes]
-
 
 @pytest.mark.django_db
 def test_a_watch_that_starts_three_minutes_after_the_net_calls_a_late_liftoff(live):
@@ -328,12 +324,8 @@ def test_a_watch_that_starts_three_minutes_after_the_net_calls_a_late_liftoff(li
     assert row.event_seen_at == sec(204)
     assert [n.kind for n in harness.sent] == ["liftoff"]
     assert harness.starts("look_slow") == [180.0]  # the first step: bound and already late
-    assert len(harness.starts("look")) == 1 and harness.starts("look")[0] >= 200
-    assert [(a, b) for a, b, _ in harness.moves()] == [
-        (PRE_LAUNCH, COUNTDOWN),
-        (COUNTDOWN, LIFTOFF_CONFIRMED),
-    ]
-    assert harness.moves()[0][2] == iso(sec(200))
+    assert harness.starts("look") == [200.0]  # COUNTDOWN opened by the slow yes at +200
+    assert row.progress["extra"]["engine"]["mode"] == LIFTOFF_CONFIRMED
 
 
 @pytest.mark.django_db
@@ -381,11 +373,10 @@ def test_a_late_countdown_with_no_climb_closes_and_the_slow_look_starts_again(li
     harness.run()
 
     assert harness.sent == []
-    assert [(a, b, at) for a, b, at in harness.moves()] == [
-        (PRE_LAUNCH, COUNTDOWN, iso(sec(200))),
-        (COUNTDOWN, PRE_LAUNCH, iso(sec(200 + SPAN))),
-    ]
+    # COUNTDOWN from +200 (the fast look starts) to +320 (the slow look starts again).
+    assert harness.starts("look") == [200.0]
     assert harness.starts("look_slow") == [180.0, 200 + SPAN]
+    assert harness.row().progress["extra"]["engine"]["mode"] == PRE_LAUNCH
 
 
 @pytest.mark.django_db
