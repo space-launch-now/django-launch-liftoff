@@ -1440,11 +1440,11 @@ class _Watch:
             pulse.witness == stream_live_witness.NAME
             and pulse.kind == stream_live_witness.LOST_KIND
         ):
-            if pulse.value.get("status") == scrub.STREAM_ENDED_STATUS:
+            over = scrub.broadcast_ended(pulse)
+            if over:
                 self._broadcast_over = True
             if self._decider.mode == HOLD and (
-                pulse.value.get("status") != scrub.STREAM_ENDED_STATUS
-                or self._broadcast_ended_in_open_scrub(pulse)
+                not over or self._broadcast_ended_in_open_scrub(pulse)
             ):
                 # In HOLD a stream that stalls, replays or is not yet up is no end: the watcher
                 # can open it again. Only the source saying that the broadcast ended counts, and
@@ -1461,13 +1461,7 @@ class _Watch:
 
     def _broadcast_ended_in_open_scrub(self, pulse: Pulse) -> bool:
         """True for a ``stream_lost`` pulse with status ``ended`` in ``HOLD`` with a scrub open."""
-        return (
-            self._decider.mode == HOLD
-            and self._scrub_open()
-            and pulse.witness == stream_live_witness.NAME
-            and pulse.kind == stream_live_witness.LOST_KIND
-            and pulse.value.get("status") == scrub.STREAM_ENDED_STATUS
-        )
+        return self._decider.mode == HOLD and self._scrub_open() and scrub.broadcast_ended(pulse)
 
     def _tree_failed(self, exc: Exception) -> _Ending | None:
         """A tree broke its contract (or raised). Log each distinct message once, count, and end

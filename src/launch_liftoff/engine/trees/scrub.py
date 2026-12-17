@@ -29,7 +29,7 @@ from launch_liftoff.engine.actions import Action, Call, EnterMode
 from launch_liftoff.engine.decider import ModeState
 from launch_liftoff.engine.modes import HOLD
 from launch_liftoff.engine.params import EngineParams
-from launch_liftoff.engine.pulses import Event, said_at
+from launch_liftoff.engine.pulses import Event, Pulse, said_at
 from launch_liftoff.engine.trees.signals import (
     RECORD_WITNESS,
     SIGNAL_RECORD,
@@ -52,6 +52,7 @@ __all__ = [
     "SIGNAL_STREAM",
     "Confirmation",
     "Pending",
+    "broadcast_ended",
     "confirmations",
     "count_resumed_call",
     "first_called_off",
@@ -217,8 +218,8 @@ def net_to_another_day(event: Event) -> bool:
     return old.date() != new.date()
 
 
-def _broadcast_ended(event: Event) -> bool:
-    pulse = event.pulse
+def broadcast_ended(pulse: Pulse) -> bool:
+    """True for a ``stream_lost`` pulse that says the broadcast ended."""
     return (
         pulse.witness == STREAM_WITNESS
         and pulse.kind == STREAM_LOST_KIND
@@ -256,7 +257,7 @@ def confirmations(
         elif net_to_another_day(event):
             if at >= found.at:
                 out.append(Confirmation(at, SIGNAL_RECORD, True))
-        elif _broadcast_ended(event) and at >= found.at:
+        elif broadcast_ended(event.pulse) and at >= found.at:
             out.append(Confirmation(at, SIGNAL_STREAM, True))
     return sorted(out, key=lambda c: c.at)
 
