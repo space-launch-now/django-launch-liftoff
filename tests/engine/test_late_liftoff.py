@@ -759,9 +759,14 @@ def test_three_hours_of_late_waiting_with_every_witness_stay_under_the_model_cal
 
     from django.core.management import call_command
 
+    from launch_liftoff.management.commands import liftoff_replay
     from launch_liftoff.sources.file import frame_filename
     from launch_liftoff.testing import stub_frame
 
+    if "clock" not in getattr(liftoff_replay, "REPLAYED_WITNESSES", ()):
+        # A hotfix base from before ``--witnesses all``: its replay runs the look witnesses
+        # only, so it cannot count the clock. The runner tests above cover the clock there.
+        pytest.skip("this liftoff_replay runs no clock witness")
     recording = tmp_path / "recording"
     recording.mkdir()
     jpeg = stub_frame(NET).jpeg
