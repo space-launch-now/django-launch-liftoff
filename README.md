@@ -528,7 +528,8 @@ second, on one thread. That thread is the only one that touches the database:
   10 s) and the clock witness does not (it reads each `clock_read_every_s`, 2 s, so with it the
   cap below would end the watch about 55 minutes into the state). A hold then comes from the
   record or from speech only; a clock that stands still is not read. The clock runs again when
-  the state ends (a NET move, a status other than Go) and in `COUNTDOWN` and `HOLD`. A slow
+  the state ends (a NET move, a status other than Go), in `HOLD`, and in a `COUNTDOWN` that is
+  not a late entry with status Go (see below). A slow
   yes, or a countdown heard in the speech, opens `COUNTDOWN`. Only a yes or a count newer than
   the entry into `PRE_LAUNCH` and not older than the start of the late state counts, so the yes
   that opened the last `COUNTDOWN` cannot open it again. With any other status (Hold, In
@@ -545,7 +546,10 @@ second, on one thread. That thread is the only one that touches the database:
   or from `HOLD`) counts its two minutes from the entry. When the record status at the entry was
   Go for Launch, the climb counts from the entry too, and an In Flight status set later in that
   `COUNTDOWN` does not change this; with any other status at the entry (Hold, In Flight) the
-  climb counts around the NET only, so a late pair gives no call.
+  climb counts around the NET only, so a late pair gives no call. A `COUNTDOWN` entered late
+  with status Go runs no clock witness: past the NET the clock on screen often stands still, and
+  a clock witness that starts at the entry would read it as stopped and give a hold during the
+  climb. A hold from the record or from speech still works there.
 - `HOLD`: a hold signal (the clock stopped, a hold read of the speech, a hold card of the text,
   or a Hold status in the record) moves the watch here from either mode. The call writes one
   `LiftoffEvent` (kind `hold`, `first_seen_at` = the frame time of the call) and sends one
@@ -562,7 +566,8 @@ second, on one thread. That thread is the only one that touches the database:
 
 **The live check.** The stream search tries each link of the launch in turn (YouTube first),
 with the links, NET and window end of the record as it reads them at that step, so a link that
-Launch Library adds during the wait is found by the same watch. A link is live when the site says live, its start time lies between NET - 12 h and the latest start
+Launch Library adds during the wait is found by the same watch; a list left with no usable link
+is a wait too (a watch starts only with one). A link is live when the site says live, its start time lies between NET - 12 h and the latest start
 (NET + 1 h, or `window_end + GRACE` when that is later), its newest frame is not older than
 `MAX_FRAME_AGE` and, when the site gives a position, two probes 30 s apart show time moving. The
 12 h limit keeps out old recordings and 24/7 streams; a webcast that starts late inside the watch
