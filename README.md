@@ -193,13 +193,13 @@ of model names, each with an `input` and an `output` price of zero or more.
 | `COUNTDOWN_OPENS_S` | 30 seconds | yes | `PRE_LAUNCH` turns to `COUNTDOWN` when NET is this near. |
 | `NET_MOVE_EXIT_S` | 30 seconds | yes | `COUNTDOWN` turns to `PRE_LAUNCH` when NET moves more than this. |
 | `CLIMB_BEFORE_S` | 120 seconds | yes | A climb counts from this long before NET. |
-| `CLIMB_AFTER_S` | 120 seconds | yes | A climb counts until this long after NET. |
+| `CLIMB_AFTER_S` | 120 seconds | yes | A climb counts until this long after NET (after a late entry into `COUNTDOWN`: after the entry). From this long after NET, with status Go, the late state looks slowly. |
 | `WATCH_START_BEFORE_S` | 300 seconds | yes | A `modes` watch starts when NET is less than this far away. |
 | `CLOCK_STILL_S` | 3 seconds | yes | A clock must stand still this long to be stopped. |
 | `LOOK_EVERY_S` | 1 second | yes | Time between looks. |
 | `LOOK_FRAMES` | 4 frames | yes | Frames in one look. |
 | `LOOK_FRAME_STEP_S` | 1 second | yes | Time between the frames of one look. |
-| `HOLD_LOOK_EVERY_S` | 10 seconds | yes | Time between looks in `HOLD`. |
+| `HOLD_LOOK_EVERY_S` | 10 seconds | yes | Time between looks in `HOLD` and in the late `PRE_LAUNCH`. |
 | `SPEECH_WINDOW_S` | 60 seconds | yes | The speech read covers this much time. |
 | `CLOCK_READ_EVERY_S` | 2 seconds | yes | Time between clock reads. |
 | `TEXT_READ_EVERY_S` | 5 seconds | yes | Time between on-screen text reads. |
@@ -260,6 +260,9 @@ done gets a new attempt (`due_watches` and `watch_launch` ask it). By the outcom
 - `liftoff`: never. `disabled`, `host_closed` and `net_moved`: at once.
 - `stream_refused` and every other outcome (`not_live`, `timeout`, `scrub`, `window_closed`,
   `vision_failed`, `budget`): only when NET is at least `NEW_ATTEMPT_GAP` after the row ended.
+  A webcast that is still upcoming does not end a watch (see "The live check" below), so a watch
+  does not need a new attempt for a webcast that goes live after the NET: the same watch waits
+  for it. A watch whose webcast never goes live ends `window_closed` at `window_end + GRACE`.
 - `stream_ended` (a lost stream): the same gap rule, **or** `STREAM_LOST_RETRY_AFTER` (2 minutes)
   after the row ended, whatever the NET is, so a stream lost in the last 15 minutes before NET,
   or after NET, does not leave the launch unwatched. This holds only while `now` is not past
@@ -516,11 +519,24 @@ stream with the stream search (live check, dead list, site breaker), and then ru
 second, on one thread. That thread is the only one that touches the database:
 
 - `PRE_LAUNCH` (the start): the record and the tick run. At NET - 30 s the time rule opens
-  `COUNTDOWN`.
+  `COUNTDOWN`; a countdown heard in the speech opens it earlier. Neither opens it two minutes or
+  more after the NET, with one exception, the late state below.
+- The late state: two minutes or more after the NET, with the record status Go for Launch and a
+  stream bound. Launch Library often moves the NET only after a late liftoff, so the watch goes
+  on looking: in `PRE_LAUNCH` the slow look runs (`look_slow`, one look each `hold_look_every_s`,
+  10 s). A slow yes, or a countdown heard in the speech, opens `COUNTDOWN`. Only a yes newer than
+  the entry into `PRE_LAUNCH` counts, so the yes that opened the last `COUNTDOWN` cannot open it
+  again. With any other status (Hold, In Flight, TBD and so on) nothing changes. The state ends
+  with the watch: the window end plus `GRACE`, a NET move, the host closes the launch, or the cap
+  of model calls (`max_model_calls`, 2000; the row then ends `budget`). One slow look is one model
+  call, so three hours of the late state alone cost 1080 calls; the clock witness also reads in
+  `PRE_LAUNCH`, one call each `clock_read_every_s` (2 s).
 - `COUNTDOWN`: the strong-look witness runs, one look each second on the newest frames. Two yes
   looks in a row give one `liftoff` call. The row ends `liftoff`, the one notice goes out, and
-  the liftoff time on it is the frame time of the second yes. Two minutes after the NET with no
-  call, the mode goes back to `PRE_LAUNCH`.
+  the liftoff time on it is the frame time of the second yes. A climb counts from two minutes
+  before to two minutes after the NET. Two minutes after the NET with no call, the mode goes back
+  to `PRE_LAUNCH`. A `COUNTDOWN` entered two minutes or more after the NET (from the late state,
+  or from `HOLD`) counts both the climb and its two minutes from the entry instead.
 - `HOLD`: a hold signal (the clock stopped, a hold read of the speech, a hold card of the text,
   or a Hold status in the record) moves the watch here from either mode. The call writes one
   `LiftoffEvent` (kind `hold`, `first_seen_at` = the frame time of the call) and sends one
@@ -534,6 +550,18 @@ second, on one thread. That thread is the only one that touches the database:
   logged and never a notice.
 - `EndWatch` ends the row with an outcome the module has (`net_moved`, `stream_ended`,
   `timeout`, `host_closed`, `window_closed`; an unknown reason gives `window_closed`).
+
+**The live check.** The stream search tries each link of the launch in turn (YouTube first). A
+link is live when the site says live, its start time lies between NET - 12 h and the latest start
+(NET + 1 h, or `window_end + GRACE` when that is later), its newest frame is not older than
+`MAX_FRAME_AGE` and, when the site gives a position, two probes 30 s apart show time moving. The
+12 h limit keeps out old recordings and 24/7 streams; a webcast that starts late inside the watch
+passes. A link that is still upcoming, before or after the NET, is no failure: the watch waits
+and probes again each 60 s (one request a minute for each link; a site that is asked too often
+refuses, and a refusal stops the site for `REFUSAL_BREAKER_H` hours). A link that fails (a replay
+or recording, a start time outside the limits, a stalled or ended stream, a refusal) goes on the
+dead list of the watch and is not probed again; the other links are still tried, so a 24/7 link
+does not stop the watch from waiting for the launch webcast.
 
 The stream is searched for only while none is bound. The live check sleeps 30 s, and a second
 check near the NET would stop the loop in the countdown, so a bound stream is not checked again
