@@ -39,8 +39,8 @@ from launch_liftoff.engine.trees.signals import hold_exit
 from launch_liftoff.engine.witnesses import clock as clock_witness
 from launch_liftoff.engine.witnesses import stream_live as stream_live_witness
 from launch_liftoff.engine.witnesses import text as text_witness
-from tests.engine.builders import pulse, script
 from launch_liftoff.timeutil import iso
+from tests.engine.builders import pulse, script
 from tests.helpers import at
 
 PARAMS = EngineParams()

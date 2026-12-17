@@ -264,6 +264,7 @@ def test_hold_hold_hold_with_a_model_that_says_hold_gives_a_hold_pulse_at_those_
         "quote": "Hold, hold, hold",
         "read_at": at(100).isoformat(),
         "placed": True,
+        "quote_end": at(96.8).isoformat(),  # the end of the quoted words (Tasks#1862)
     }
 
 
