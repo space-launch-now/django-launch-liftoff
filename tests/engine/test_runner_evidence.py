@@ -262,9 +262,9 @@ def test_a_no_result_notice_shows_the_last_looks_and_the_newest_frame(live):
     (notice,) = launch.sent
     assert notice.kind == "no_result"
     assert notice.reasons == (
-        "13:59:49 look no 0.90",
         "13:59:50 look no 0.90",
         "13:59:51 look no 0.90",
+        "13:59:52 look no 0.90",  # queued when the limit saw the lost stream, and still taken
     )
     assert size_of(notice.sheet)[0] == STRIP_WIDTH
 

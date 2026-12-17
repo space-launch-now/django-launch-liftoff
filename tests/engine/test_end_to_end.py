@@ -955,3 +955,16 @@ def test_a_last_read_that_finds_nothing_ends_the_watch_as_before(live):
 
     assert result.outcome == "stream_ended"
     assert launch.kinds() == ["no_result"]
+
+
+def test_words_still_queued_when_a_lost_stream_ends_the_watch_are_taken(live):
+    # A read finished just before the limit check saw the lost stream: its pulse is queued and no
+    # step has taken it. The last read then has nothing left to read.
+    script = {"speech": [called_off(-45)]}
+    launch = Launch(-60, script, feed_ends_at=-45)
+
+    result = launch.run()
+
+    assert result.outcome == "stream_ended"
+    assert launch.kinds() == ["scrub_pending", "no_result"]
+    assert launch.sent[1].detail.startswith("Scrub called, not confirmed.")

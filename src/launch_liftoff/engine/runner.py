@@ -881,8 +881,8 @@ class _Watch:
         self._checkpoint(self._clock())  # a fresh lease: the model may take minutes
         if self._row_lost:
             return _ROW_ENDED
-        if not self._read_trigger.last_read(self._intake.put):
-            return ending  # nothing was left to read
+        self._read_trigger.last_read(self._intake.put)
+        # Also with nothing left to read: a read that ended just now still has its pulses queued.
         after = self._decide()
         found = after is not None and after.call is not None
         if not found and self._broadcast_over and self._scrub_open():
