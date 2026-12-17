@@ -26,11 +26,14 @@ never the scrub call. With a scrub open ("called, not confirmed") four things ca
 
 When more than one is in the window, the one with the earlier frame time wins (P29).
 
-The count is on again only by a signal that is newer than every hold signal in the window, and
-``COUNTDOWN`` then counts from the time of that signal (``EnterMode.at``). So a hold signal that
-the resume answered does not move the watch back to ``HOLD``, also when the event that brought the
-resume is a read of older words (Tasks#1862). With a scrub open a spoken ``resumed`` counts only
-when its words are after the words of the scrub.
+The count is on again only by a signal that is newer than every clock stop and spoken hold in
+the window. A hold card and the Hold status of the record do not count there: the card is read
+again every few seconds and the status can lag, and a spoken reply is handled after its words
+were said, so both would look newer than the words. ``COUNTDOWN`` then counts from after the
+newest hold signal of every kind (``EnterMode.at``). So a hold signal that the resume answered
+does not move the watch back to ``HOLD``, also when the event that brought the resume is a read
+of older words, and a card or status that comes later holds the count again (Tasks#1862). With a
+scrub open a spoken ``resumed`` counts only when its words are after the words of the scrub.
 
 Two rules hold for every signal:
 
@@ -61,7 +64,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from launch_liftoff.engine.actions import Action, Call, EndWatch, EnterMode
 from launch_liftoff.engine.decider import ModeState
@@ -208,8 +211,10 @@ def _restarted_after(event: Event, at: datetime) -> bool:
 
 
 def _held_until(window: tuple[Event, ...]) -> datetime | None:
-    """The time of the newest hold signal in the window: a resume signal must be newer."""
-    return max((s.at for s in find_hold_signals(window)), default=None)
+    """The time of the newest clock stop or spoken hold in the window: a resume signal must be
+    newer. A card or a record status only repeats a state, so it is no newer hold."""
+    events = (SIGNAL_CLOCK, SIGNAL_SPEECH)
+    return max((s.at for s in find_hold_signals(window) if s.name in events), default=None)
 
 
 def _resume_times(
@@ -254,9 +259,15 @@ def _resume_times(
     return sorted(t for t in times if held is None or t[0] > held)
 
 
-def _count_on(at: datetime, signal: str, found: Pending | None) -> tuple[Action, ...]:
-    """The move back to ``COUNTDOWN``. With a scrub open it brings ``Call(count_resumed)``."""
-    move = EnterMode(COUNTDOWN, at)
+def _count_on(
+    window: tuple[Event, ...], at: datetime, signal: str, found: Pending | None
+) -> tuple[Action, ...]:
+    """The move back to ``COUNTDOWN``. With a scrub open it brings ``Call(count_resumed)``.
+
+    ``COUNTDOWN`` counts from ``at``, or from just after the newest hold signal when that is
+    later: every hold signal in the window is answered."""
+    answered = [s.at + timedelta(microseconds=1) for s in find_hold_signals(window)]
+    move = EnterMode(COUNTDOWN, max([at, *answered]))
     if found is None:
         return (move,)
     return (scrub.count_resumed_call(at, signal, found), move)
@@ -269,7 +280,7 @@ def _resume_exit(
     if not times:
         return None
     at, signal = times[0]
-    return _Exit(at, _RANK_RESUME, _count_on(at, signal, found))
+    return _Exit(at, _RANK_RESUME, _count_on(window, at, signal, found))
 
 
 def _look_exit(
@@ -291,7 +302,7 @@ def _look_exit(
     ]
     if not yes:
         return None
-    return _Exit(min(yes), _RANK_LOOK, _count_on(min(yes), SIGNAL_LOOK, found))
+    return _Exit(min(yes), _RANK_LOOK, _count_on(window, min(yes), SIGNAL_LOOK, found))
 
 
 def hold_tree(

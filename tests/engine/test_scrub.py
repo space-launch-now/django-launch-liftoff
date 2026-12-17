@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import random
 
 import pytest
 
@@ -346,3 +347,133 @@ def test_an_answered_hold_signal_stays_answered_when_a_later_move_of_the_run_lea
     )
     assert decider.mode == PRE_LAUNCH
     assert [c.kind for c in decider.calls][-2:] == ["scrub_pending", "count_resumed"]
+
+
+# -- an ordinary hold: a repeat card read or a lagging status is no new hold ----------------------
+
+
+def card(sec):
+    value = {"hold_card": True, "scrub_card": False, "strings": []}
+    return pulse("text", "text", value, at(sec))
+
+
+def hold_status(sec):
+    value = {"old": "Go for Launch", "new": "Hold"}
+    return pulse("record", "record.status", value, at(sec))
+
+
+def slow_yes(sec):
+    return pulse("look", "look", {"yes": True, "slow": True}, at(sec))
+
+
+def tick(sec):
+    return pulse("tick", "tick", {}, at(sec))
+
+
+def watching():
+    """The real decider in ``COUNTDOWN`` and a feeder that gives each pulse the next number."""
+    parts = engine_parts()
+    decider = Decider(
+        parts.table, parts.trees, PARAMS, keep_latest=parts.keep_latest, start_mode=COUNTDOWN
+    )
+    numbers = itertools.count(1)
+
+    def feed(*pulses):
+        for item in pulses:
+            decider.feed(script(item, first_seq=next(numbers))[0])
+
+    return decider, feed
+
+
+def kinds(decider):
+    return [c.kind for c in decider.calls]
+
+
+def test_a_launch_library_hold_status_that_lags_the_resume_words_does_not_keep_the_hold():
+    decider, feed = watching()
+    feed(heard(14, 10, "hold"), hold_status(22))
+    assert decider.mode == HOLD
+    feed(heard(30, 18, "resumed"))
+    assert decider.mode == COUNTDOWN
+    feed(tick(31), tick(70))
+    assert decider.mode == COUNTDOWN
+    assert kinds(decider) == ["hold"]
+
+
+def test_a_card_read_again_after_the_resume_words_does_not_delay_the_resume():
+    decider, feed = watching()
+    feed(card(5), card(10), card(15), card(20), card(25))
+    assert decider.mode == HOLD
+    feed(heard(28, 17, "resumed"))
+    assert decider.mode == COUNTDOWN
+    feed(tick(30), tick(56), tick(90))
+    assert decider.mode == COUNTDOWN
+    assert kinds(decider) == ["hold"]
+
+
+@pytest.mark.parametrize("reply,last_card", [(28, 30), (40, 45)])
+def test_a_card_that_stays_up_past_a_late_reply_is_a_new_hold_after_the_count_resumed(
+    reply, last_card
+):
+    decider, feed = watching()
+    feed(*(card(sec) for sec in range(5, reply, 5)))
+    feed(heard(reply, 17, "resumed"))
+    assert decider.mode == COUNTDOWN
+    feed(card(last_card))
+    assert decider.mode == HOLD
+    assert kinds(decider) == ["hold", "hold"]
+    # the card is gone: the next slow look that sees the count ends this second hold
+    feed(tick(last_card + 10), slow_yes(last_card + 12))
+    assert decider.mode == COUNTDOWN
+
+
+@pytest.mark.parametrize("new_signal", [card, hold_status], ids=["card", "status"])
+def test_a_card_or_status_that_comes_after_the_count_resumed_holds_again(new_signal):
+    decider, feed = watching()
+    feed(heard(14, 10, "hold"), heard(30, 18, "resumed"))
+    assert decider.mode == COUNTDOWN
+    feed(new_signal(35))
+    assert decider.mode == HOLD
+    assert kinds(decider) == ["hold", "hold"]
+
+
+@pytest.mark.parametrize(
+    "newer",
+    [pulse("clock", "stopped", {}, at(25)), heard(27, 25, "hold")],
+    ids=["clock", "speech"],
+)
+def test_a_slow_look_older_than_a_stop_or_a_spoken_hold_does_not_end_the_hold(newer):
+    decider, feed = watching()
+    feed(card(10), newer, slow_yes(20))  # the reply of the look comes late
+    assert decider.mode == HOLD
+    feed(slow_yes(30))
+    assert decider.mode == COUNTDOWN
+
+
+def test_no_random_mix_of_signals_loops_the_modes_or_calls_one_hold_twice():
+    rng = random.Random(1862)
+
+    def one(sec):
+        said = sec - rng.choice([0, 2, 8, 20])
+        kind = rng.randrange(8)
+        if kind < 3:
+            return heard(sec, said, ("hold", "resumed", "called_off")[kind])
+        if kind == 3:
+            return pulse("clock", "stopped", {}, at(said))
+        if kind == 4:
+            return pulse("clock", "moving", {"restarted_at": iso(at(said))}, at(sec))
+        if kind == 5:
+            return card(said)
+        if kind == 6:
+            return hold_status(said)
+        return slow_yes(said)
+
+    for _ in range(3000):
+        decider, feed = watching()
+        sec = 0
+        for _ in range(rng.randrange(2, 9)):
+            sec += rng.choice([1, 3, 7, 15, 35])
+            feed(one(sec))  # no TreeError
+        # a hold signal that the count answered never gives a hold call again
+        held = [c.at for c in decider.calls if c.kind == "hold"]
+        assert held == sorted(set(held))
