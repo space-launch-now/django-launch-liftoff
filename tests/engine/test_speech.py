@@ -32,6 +32,7 @@ from launch_liftoff.engine.witnesses.speech import (
     words_from_segments,
 )
 from launch_liftoff.errors import StreamEnded, VisionError
+from launch_liftoff.phrases import speech_triggers
 from launch_liftoff.prompts import transcript_prompt
 from launch_liftoff.testing import RecordedVision
 from launch_liftoff.types import AudioClip, Segment, Word
@@ -564,3 +565,83 @@ def test_a_witness_names_its_stream_the_same_on_every_call_and_two_witnesses_dif
     assert names[1] == names[3]
     assert names[0] != names[1]
     assert all(name is not None for name in names)
+
+
+# --- Tasks#1862: the phrase list is a fast path, not a gate ------------------------------------
+
+OUTSIDE_THE_LIST = "well that is it for tonight everybody thanks for watching"
+
+
+def test_words_outside_the_phrase_list_get_a_timed_read_about_30_s_after_the_first_listen():
+    assert speech_triggers(OUTSIDE_THE_LIST) == set()  # no listed phrase: no fast path
+    vision = RecordedVision([json_reply(called_off=True, quote="that is it for tonight")])
+    witness, out, clock = make(Script(say(OUTSIDE_THE_LIST, 95, 0.5)), vision)
+    step(witness, out)  # the first listen, t=100: the words are new and nothing is due
+    step(witness, out, clock, 20)  # t=120
+    assert vision.calls == []
+    step(witness, out, clock, 10)  # t=130: 30 s after the first listen
+    assert len(vision.calls) == 1
+    assert [p.value["called_off"] for p in out] == [True]
+
+
+def test_a_timed_read_waits_for_new_words():
+    vision = RecordedVision([json_reply(), json_reply(called_off=True, quote="not launching")])
+    script = Script(say("the weather looks fine tonight", 95, 0.5))
+    witness, out, clock = make(script, vision)
+    step(witness, out)
+    step(witness, out, clock, 30)  # t=130: the timer is due and the words are new: read 1
+    assert len(vision.calls) == 1
+    step(witness, out, clock, 30)  # t=160: the timer is due but no new word came: no read
+    step(witness, out, clock, 30)  # t=190
+    assert len(vision.calls) == 1
+    script.chunks.append(say("we are not launching", 185, 0.5))
+    step(witness, out, clock, 30)  # t=220: new words and the timer: read 2
+    assert len(vision.calls) == 2
+
+
+def test_the_timed_reads_leave_no_gap_in_the_audio():
+    # A read each 30 s covers the last 60 s of words, so the words of one read are in the next.
+    vision = RecordedVision([json_reply(), json_reply()])
+    script = Script(say("alpha bravo", 110, 0.5), [], say("charlie delta", 150, 0.5))
+    witness, out, clock = make(script, vision)
+    step(witness, out)
+    step(witness, out, clock, 30)  # t=130: read 1 holds alpha and bravo
+    step(witness, out, clock, 30)  # t=160: read 2 holds charlie and delta and the words before
+    assert len(vision.calls) == 2
+    first, second = (call["prompt"] for call in vision.calls)
+    assert "alpha" in first and "charlie" in second
+    assert "alpha" in second and "delta" in second  # no word falls between two reads
+
+
+def test_a_request_from_the_watch_loop_starts_a_read_with_no_phrase_and_no_timer():
+    from launch_liftoff.engine.witnesses.speech import ReadTrigger
+
+    trigger = ReadTrigger()
+    vision = RecordedVision([json_reply(called_off=True, quote="that is it for tonight")])
+    witness, out, clock = make(Script(say(OUTSIDE_THE_LIST, 95, 0.5)), vision, trigger=trigger)
+    witness._emit = out.append  # the witness thread sets this while it runs
+    trigger.attach(witness.request_read)
+    step(witness, out)
+    assert vision.calls == []
+    trigger.request("clock_stopped")  # t=100: the clock stopped; the words are new
+    assert len(vision.calls) == 1
+
+
+def test_a_request_with_no_witness_attached_does_nothing():
+    from launch_liftoff.engine.witnesses.speech import ReadTrigger
+
+    ReadTrigger().request("clock_stopped")  # no target: no error
+
+
+def test_the_same_called_off_sentence_in_two_reads_gives_one_pulse():
+    # Tasks#1862 difference 3: with a read each 30 s, two reads can see one sentence. That is one
+    # signal, so the second read gives no pulse.
+    said = json_reply(called_off=True, quote="that is it for tonight")
+    vision = RecordedVision([said, said])
+    script = Script(say(OUTSIDE_THE_LIST, 95, 0.5), [], say("and one more word", 150, 0.5))
+    witness, out, clock = make(script, vision)
+    step(witness, out)
+    step(witness, out, clock, 30)  # read 1
+    step(witness, out, clock, 30)  # read 2 sees the same sentence
+    assert len(vision.calls) == 2
+    assert [p.value["called_off"] for p in out] == [True]

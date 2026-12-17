@@ -131,3 +131,30 @@ def test_call_and_to_hold_far_apart_or_out_of_order_are_no_hold(text):
 def test_a_word_that_only_contains_abort_is_no_scrub():
     assert "scrub" not in speech_triggers("the labor of an aborigine")
     assert "scrub" not in speech_triggers("an abortive attempt")
+
+
+# --- Tasks#1862: the plain misses are on the list, the list is a fast path -----------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "we won't launch today",
+        "we won\u2019t launch today",  # a curly apostrophe is a plain one
+        "We are not gonna launch tonight",
+        "we are not going to launch",
+        "that is not launching today",
+        "no launch tonight folks",
+        "we will call it for today",
+        "we are done for the day",
+        "the teams are done for tonight",
+        "another scrubs the attempt",
+    ],
+)
+def test_the_plain_misses_start_a_scrub_read(text):
+    assert speech_triggers(text) == {"scrub"}
+
+
+def test_words_that_no_phrase_holds_start_no_read_by_phrase():
+    # The timed reads of the speech witness hear these (tests/engine/test_speech.py).
+    assert speech_triggers("well that is it for tonight everybody") == set()

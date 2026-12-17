@@ -33,7 +33,7 @@ def live(liftoff_settings):
 
 REF = StreamRef(kind="youtube", url="https://example.invalid/live")
 LIVE = LiveCheck(live=True, status="live", started_at=NET - timedelta(hours=1))
-WITNESS_NAMES = ("look", "look_slow", "clock", "speech", "text")
+WITNESS_NAMES = ("look", "look_slow", "clock", "speech", "text", "stream_live")
 
 
 def sec(offset: float):
@@ -99,6 +99,14 @@ def scrub_card(offset):
     return (offset, "text", {"scrub_card": True})
 
 
+def broadcast_ended(offset):
+    return (offset, "stream_lost", {"status": "ended"})
+
+
+def stream_stalled(offset):
+    return (offset, "stream_lost", {"status": "stalled"})
+
+
 def hold_card(offset):
     return (offset, "text", {"hold_card": True, "scrub_card": False, "strings": []})
 
@@ -129,6 +137,7 @@ class Launch:
         self.sleeps = 0
         self.sent = [] if sent is None else sent
         self.started: list[Scripted] = []  # every witness the runner started, in order
+        self.read_requests: list[str] = []  # the reasons of the speech read requests of the loop
         self.spec_over = spec_over or (lambda spec, now: spec)
         self.deps = Deps(
             frame_sources=[FakeFrameSource([FakeStream(live_checks=[LIVE])])],
@@ -159,6 +168,8 @@ class Launch:
             self.stop.set()
 
     def witnesses(self, ctx: WitnessContext) -> Witnesses:
+        ctx.read_trigger.attach(self.read_requests.append)  # stands in for the speech witness
+
         def maker(name):
             pulse_witness = "look" if name == "look_slow" else name
 
@@ -487,3 +498,268 @@ def test_a_retried_hold_still_has_its_signals_after_the_watch_ended(live):
 
     assert launch.kinds() == ["hold", "scrub_pending", "scrub", "hold"]
     assert launch.sent[-1].signals == ("clock",)
+
+
+# --- Tasks#1862: a scrub in any mode (the rows of the design table) ----------------------------
+# NET is at offset 0; a watch that starts at -60 is in PRE_LAUNCH until -30, then in COUNTDOWN.
+
+
+def test_scrub_said_once_in_countdown_gives_a_notice_and_then_the_scrub_on_a_second_signal(live):
+    # Row 1: words with a listed phrase, in COUNTDOWN (the clock never stopped). Seconds later a
+    # scrub card on screen is the second signal.
+    script = {"speech": [called_off(-20)], "text": [scrub_card(-12)]}
+    launch = Launch(-25, script)
+
+    result = launch.run()
+
+    assert result.outcome == "scrub"
+    assert launch.kinds() == ["scrub_pending", "scrub"]
+    assert launch.sent[0].signals == ("speech",)
+    assert launch.sent[0].event_seen_at == sec(-20)
+    assert (launch.sent[1].signals, launch.sent[1].confidence) == (("speech", "text"), "high")
+
+
+def test_scrub_said_once_in_prelaunch_gives_the_notice_and_moves_to_hold(live):
+    launch = Launch(-60, {"speech": [called_off(-50)]}, stop_after=20)
+
+    launch.run()
+
+    assert launch.kinds() == ["scrub_pending"]
+    assert launch.row().progress["extra"]["engine"]["mode"] == "HOLD"
+    assert LiftoffEvent.objects.count() == 1
+    assert launch.row().state == "watching"  # the watch goes on
+
+
+def test_last_weeks_scrub_misread_in_hold_is_one_notice_and_the_watch_goes_on(live):
+    # Row 3: the model calls a past scrub "called off" in HOLD. One notice; no scrub, no end.
+    script = {"clock": [stopped(-40)], "speech": [called_off(-30)]}
+    launch = Launch(-60, script, stop_after=50)
+
+    result = launch.run()
+
+    assert result.stopped and result.outcome is None
+    assert launch.kinds() == ["hold", "scrub_pending"]
+    assert launch.row().state == "watching"
+
+
+def test_called_off_then_the_broadcast_ends_gives_the_scrub_with_level_high(live):
+    # Row 4: outside HOLD this used to be a NO RESULT; it is a scrub now.
+    script = {"speech": [called_off(-50)], "stream_live": [broadcast_ended(-20)]}
+    launch = Launch(-60, script)
+
+    result = launch.run()
+
+    assert result.outcome == "scrub"
+    assert launch.kinds() == ["scrub_pending", "scrub"]
+    assert (launch.sent[1].signals, launch.sent[1].confidence) == (("speech", "stream"), "high")
+
+
+def test_a_broadcast_that_only_stalls_is_no_second_signal_and_does_not_end_the_hold(live):
+    script = {"speech": [called_off(-50)], "stream_live": [stream_stalled(-20)]}
+    launch = Launch(-60, script, stop_after=50)
+
+    result = launch.run()
+
+    assert result.stopped and launch.kinds() == ["scrub_pending"]
+
+
+def test_called_off_then_the_count_resumes_gives_the_notice_then_count_resumed_then_liftoff(live):
+    # Row 5: the clock stops, the words come (false alarm), the clock moves: "Count resumed"; the
+    # liftoff is still seen.
+    script = {
+        "clock": [stopped(-40), moving(-30)],
+        "speech": [called_off(-35)],
+        "look": [look(-20, True), look(-19, True)],
+    }
+    launch = Launch(-60, script)
+
+    result = launch.run()
+
+    assert result.outcome == "liftoff"
+    assert launch.kinds() == ["hold", "scrub_pending", "count_resumed", "liftoff"]
+    assert launch.sent[2].signals == ("clock",)
+    markers = launch.row().progress["extra"]["event_notices"]
+    assert sorted(markers.values()) == ["count_resumed", "scrub_pending"]
+
+
+def test_a_stopped_clock_with_a_scrub_open_is_no_second_signal_but_starts_a_read(live):
+    # Difference 2: a real hold stops the clock, so the clock cannot confirm a scrub. It asks the
+    # speech witness for a read (the request is recorded) and nothing more.
+    script = {"speech": [called_off(-50)], "clock": [stopped(-40), (-30, "no_clock", {})]}
+    launch = Launch(-60, script, stop_after=45)
+
+    result = launch.run()
+
+    assert result.stopped
+    # the scrub notice moved the watch to HOLD already, so the stopped clock gives no hold call
+    assert launch.kinds() == ["scrub_pending"]
+    assert "clock_stopped" in launch.read_requests
+    assert "clock_missing" in launch.read_requests
+
+
+def test_a_no_result_end_with_a_scrub_open_says_scrub_called_not_confirmed(live):
+    script = {"speech": [called_off(-50)]}
+    launch = Launch(-60, script)  # the window closes with no result
+
+    result = launch.run()
+
+    assert result.outcome == "window_closed"
+    assert launch.kinds() == ["scrub_pending", "no_result"]
+    assert launch.sent[1].detail.startswith("Scrub called, not confirmed.")
+
+
+def test_a_no_result_end_with_no_scrub_open_has_no_such_words(live):
+    launch = Launch(-60, {"clock": [stopped(-40)]})
+
+    launch.run()
+
+    assert launch.kinds() == ["hold", "no_result"]
+    assert "not confirmed" not in launch.sent[1].detail
+
+
+def _net_moved_at(offset, delta):
+    def spec_over(spec, now):
+        if now >= sec(offset):
+            return replace(spec, net=spec.net + delta, window_end=spec.window_end + delta)
+        return spec
+
+    return spec_over
+
+
+def test_a_net_move_to_another_day_with_a_scrub_open_is_the_second_signal(live):
+    script = {"speech": [called_off(-50)]}
+    launch = Launch(-60, script, spec_over=_net_moved_at(-30, timedelta(days=1)))
+
+    result = launch.run()
+
+    assert result.outcome == "scrub"
+    assert launch.kinds() == ["scrub_pending", "scrub"]
+    assert launch.sent[1].confidence == "high"
+
+
+def test_a_net_move_to_another_day_with_no_scrub_open_is_net_moved(live):
+    launch = Launch(-60, {}, spec_over=_net_moved_at(-30, timedelta(days=1)))
+
+    result = launch.run()
+
+    assert result.outcome == "net_moved"
+    assert launch.kinds() == []
+
+
+def test_a_net_move_on_the_same_day_with_a_scrub_open_is_net_moved(live):
+    script = {"speech": [called_off(-50)]}
+    launch = Launch(-60, script, spec_over=_net_moved_at(-30, timedelta(minutes=10)))
+
+    result = launch.run()
+
+    assert result.outcome == "net_moved"
+    assert launch.kinds() == ["scrub_pending"]
+
+
+def test_while_a_scrub_is_open_the_look_runs_each_second_and_two_yes_looks_call_the_liftoff(live):
+    script = {
+        "speech": [called_off(-50)],
+        "look": [look(-20, True), look(-19, True)],
+        "look_slow": [],
+    }
+    launch = Launch(-60, script)
+
+    result = launch.run()
+
+    assert result.outcome == "liftoff"
+    assert launch.kinds() == ["scrub_pending", "liftoff"]
+    names = [w.name for w in launch.started if w.name.startswith("look")]
+    assert names == ["look"]  # the notice opened HOLD and the look of COUNTDOWN runs in it
+
+
+def test_with_no_scrub_open_hold_runs_only_the_slow_look(live):
+    launch = Launch(-60, {"clock": [stopped(-40)]}, stop_after=40)
+
+    launch.run()
+
+    assert [w.name for w in launch.started if w.name.startswith("look")] == ["look_slow"]
+    assert "look" not in launch.running_names()
+
+
+def test_the_loop_asks_for_a_read_on_a_card_a_record_change_and_after_t0_once_for_each_net(live):
+    def spec_over(spec, now):
+        return replace(spec, status="Hold") if now >= sec(-10) else spec
+
+    script = {"clock": [stopped(-45)], "text": [hold_card(-40), hold_card(-39)]}
+    launch = Launch(-60, script, spec_over=spec_over, stop_after=100)
+
+    launch.run()
+
+    requests = launch.read_requests
+    assert requests.count("text_card") == 1  # a card that stays up asks once
+    assert requests.count("record_changed") == 1  # the status changed once
+    assert requests.count("no_liftoff") == 1  # 20 s after T-0, once for this NET
+
+
+def test_a_new_net_gets_its_own_read_after_t0(live):
+    def spec_over(spec, now):
+        if now >= sec(30):  # the NET moves 2 minutes later: a new NET
+            return replace(spec, net=spec.net + timedelta(minutes=2))
+        return spec
+
+    launch = Launch(-60, {}, spec_over=spec_over, stop_after=260)
+
+    launch.run()
+
+    assert launch.read_requests.count("no_liftoff") == 2
+    assert launch.read_requests.count("record_changed") == 1
+
+
+def test_a_restart_keeps_an_open_scrub(live):
+    first = Launch(-60, {"clock": [stopped(-40)], "speech": [called_off(-30)]}, stop_after=32)
+    first.run()
+    assert first.kinds() == ["hold", "scrub_pending"]
+    saved = first.row().progress["extra"]["engine"]
+    assert saved["mode"] == "HOLD" and saved["scrub_open"]["at"]
+    LiftoffDetection.objects.update(lease_until=None)  # the first process died
+
+    # The second process knows nothing but the row: a second sentence now confirms the scrub.
+    second = Launch(-26, {"speech": [called_off(-20)]}, sent=first.sent)
+    result = second.run()
+
+    assert result.outcome == "scrub"
+    assert first.kinds() == ["hold", "scrub_pending", "scrub"]  # no second notice
+    assert first.sent[-1].event_seen_at == sec(-30)  # timed at the first words
+
+
+def test_a_restart_with_no_open_scrub_or_an_old_state_loads_as_before(live):
+    first = Launch(-60, {"clock": [stopped(-40)]}, stop_after=25)
+    first.run()
+    row = first.row()
+    assert first.kinds() == ["hold"]
+    assert "scrub_open" not in row.progress["extra"]["engine"]  # nothing open: no key
+    row.progress["extra"]["engine"]["scrub_open"] = {"at": "not a time"}  # a damaged key
+    row.save()
+    LiftoffDetection.objects.update(lease_until=None)
+
+    # A damaged key loads as no open scrub: one called-off read is a notice, not a scrub.
+    second = Launch(-34, {"speech": [called_off(-20)]}, stop_after=20, sent=first.sent)
+    second.run()
+
+    assert first.kinds() == ["hold", "scrub_pending"]
+
+
+def test_a_hold_and_a_notice_at_one_frame_time_are_two_rows_and_a_repeat_finds_its_own(live):
+    # The same frame time for a hold call and a scrub notice: two event rows, so one never takes
+    # the other's notice form. The same call again finds its own row (a restart).
+    from launch_liftoff.engine.persist import WatchRow
+    from launch_liftoff.notify import EVENT_NOTICES_KEY
+
+    row = LiftoffDetection.objects.create(
+        launch_key="launch-1", attempt=1, state="watching", started_at=sec(-60)
+    )
+    at = sec(-20)
+    hold = WatchRow._event_row(row, at, None)
+    row.progress = {"extra": {EVENT_NOTICES_KEY: {}}}
+    notice = WatchRow._event_row(row, at, "scrub_pending")
+    row.progress = {"extra": {EVENT_NOTICES_KEY: {str(notice.pk): "scrub_pending"}}}
+
+    assert hold.pk != notice.pk
+    assert WatchRow._event_row(row, at, None).pk == hold.pk
+    assert WatchRow._event_row(row, at, "scrub_pending").pk == notice.pk
+    assert LiftoffEvent.objects.count() == 2
