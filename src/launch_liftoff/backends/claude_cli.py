@@ -324,17 +324,22 @@ def _result_event(data: Any) -> dict[str, Any]:
     return data
 
 
-def _reply_usage(event: Mapping[str, Any], model: str) -> tuple[ModelTokens, ...]:
-    """The tokens of a ``result`` event: ``modelUsage`` (each model of the turn), else ``usage``
-    under ``model``, else ``()``. Never raises.
+def _reply_usage(event: Mapping[str, Any], model: str) -> tuple[tuple[ModelTokens, ...], bool]:
+    """``VisionReply.usage`` and ``usage_complete`` of a ``result`` event. Never raises.
+
+    The tokens are ``modelUsage`` (each model of the turn), else ``usage`` under ``model``, else
+    ``()``. They are not complete when ``modelUsage`` holds something that cannot be read in full:
+    ``usage`` may then lack the tokens of another model.
 
     ``modelUsage`` is a running total since the last ``/clear``. The pool clears before each look
     on a used process and kills a process whose turn failed, so here it holds one look."""
-    by_model = ModelTokens.from_model_usage(event.get("modelUsage"))
+    model_usage = event.get("modelUsage")
+    by_model = ModelTokens.from_model_usage(model_usage)
     if by_model:
-        return by_model
+        return by_model, True
+    complete = model_usage is None or (isinstance(model_usage, Mapping) and not model_usage)
     turn = ModelTokens.from_usage(model, event.get("usage"))
-    return (turn,) if turn else ()
+    return ((turn,) if turn else ()), complete
 
 
 def _result_text(data: Any) -> str:
@@ -426,8 +431,8 @@ class ClaudeCliVision:
             stdout = _run(self._argv(text, d), d, self.timeout)
         data = extract_json(stdout)
         reply = _result_text(data)
-        usage = _reply_usage(_result_event(data), self.model)
-        return VisionReply(text=reply, tokens_in=0, tokens_out=0, model=self.model, usage=usage)
+        usage, complete = _reply_usage(_result_event(data), self.model)
+        return VisionReply(reply, 0, 0, self.model, usage=usage, usage_complete=complete)
 
     def _argv(self, text: str, folder: str) -> list[str]:
         tool_args = ["--tools", "Read", "--allowedTools", read_rule(folder)]
@@ -690,8 +695,8 @@ class ClaudeCliPool:
             self._release(child, healthy)
         if not text.strip():
             raise VisionError("The claude command returned no text")
-        usage = _reply_usage(event, self.model)
-        return VisionReply(text=text, tokens_in=0, tokens_out=0, model=self.model, usage=usage)
+        usage, complete = _reply_usage(event, self.model)
+        return VisionReply(text, 0, 0, self.model, usage=usage, usage_complete=complete)
 
     def _read_result(self, child: _PoolChild, deadline: float) -> tuple[str, dict[str, Any]]:
         """Read events until the turn's ``result``; return its text and the event. Raise on any

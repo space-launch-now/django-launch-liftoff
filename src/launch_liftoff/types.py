@@ -329,6 +329,8 @@ class VisionReply:
     model: str
     # Every token of the reply by model, for the API-price figure of the row only (never the cap).
     usage: tuple[ModelTokens, ...] = ()
+    # False when ``usage`` is known to lack some of the reply's tokens: the call is then unpriced.
+    usage_complete: bool = True
 
 
 @dataclass(frozen=True)

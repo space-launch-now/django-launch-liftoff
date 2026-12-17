@@ -108,12 +108,22 @@ def test_a_price_table_with_no_cache_keys_takes_them_from_the_defaults():
 
 def test_a_cache_key_that_no_table_has_leaves_the_call_unpriced():
     usage = meter({"own-model": {"input": "1", "output": "1"}})
-    usage.record(reply(ModelTokens("own-model", 5, 0, 0, 0, 5)))
+    usage.record(reply(ModelTokens("own-model", 5, 0, 0, 1, 5)))
 
     found = usage.snapshot()
 
     assert found.model_usage["own-model"]["cost_usd"] is None
     assert (found.priced_calls, found.api_cost_usd) == (0, Decimal(0))
+
+
+def test_a_missing_price_for_a_count_of_0_leaves_the_call_priced():
+    usage = meter({"own-model": {"input": "1", "output": "1"}})
+    usage.record(reply(ModelTokens("own-model", 5, 0, 0, 0, 5)))
+
+    found = usage.snapshot()
+
+    assert found.model_usage["own-model"]["cost_usd"] == "0.00001"
+    assert found.priced_calls == 1
 
 
 @pytest.mark.parametrize(

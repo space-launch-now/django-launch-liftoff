@@ -6,6 +6,7 @@ the fake child of ``test_claude_cli_pool``, or from a script; no model call and 
 
 from __future__ import annotations
 
+from datetime import timedelta
 from decimal import Decimal
 
 import pytest
@@ -15,10 +16,13 @@ from django.db.migrations.executor import MigrationExecutor
 
 from launch_liftoff import conf
 from launch_liftoff.engine import hook
+from launch_liftoff.engine.runner import WitnessContext, Witnesses
+from launch_liftoff.engine.witnesses.look import LookWitness
 from launch_liftoff.errors import VisionError
 from launch_liftoff.models import LiftoffDetection
+from launch_liftoff.testing import stub_frame
 from launch_liftoff.types import ModelTokens, VisionReply
-from tests.engine.test_runner_call_cap import CallingHarness, capped
+from tests.engine.test_runner_call_cap import AskingWitness, CallingHarness, capped
 from tests.helpers import NET
 from tests.test_claude_cli_pool import pool  # noqa: F401  (the fixture of the pool tests)
 from tests.test_model_tokens import MODEL_USAGE, REAL, USAGE
@@ -91,9 +95,34 @@ class Recorded:
         return found
 
 
+class LookingWitness(AskingWitness):
+    """``AskingWitness`` with the real look for its ask, so each reply is charged to the shared
+    ``SpendMeter`` as in a watch: ``begin``, the ask, ``end(reply)``."""
+
+    def __init__(self, look: LookWitness) -> None:
+        super().__init__(None)
+        self._look = look
+
+    def pump(self, now):
+        if not self._ready.wait(1.0) or self._stop.is_set():
+            return
+        self._look.look([stub_frame(now - timedelta(seconds=ago)) for ago in (3, 2, 1, 0)])
+
+
+class LookingHarness(CallingHarness):
+    def witnesses(self, ctx: WitnessContext) -> Witnesses:
+        def make():
+            look = LookWitness(None, ctx.deps.vision, ctx.meter, ctx.params, now=ctx.clock)
+            witness = LookingWitness(look)
+            self.instances.append(witness)
+            return witness
+
+        return Witnesses({"look": make})
+
+
 def harness_on(vision, start_s=-60, **kwargs):
     kwargs.setdefault("stop_after", 200)
-    harness = CallingHarness(start_s, **kwargs)
+    harness = LookingHarness(start_s, **kwargs)
     harness.vision = vision
     harness.deps.vision = vision
     return harness
@@ -195,14 +224,35 @@ def test_no_or_bad_usage_keeps_the_text_and_counts_the_call_as_unpriced(live, po
     assert (row.api_cost_usd, row.unpriced_calls) == (Decimal(0), 3)
 
 
-def test_a_bad_model_usage_falls_back_to_the_usage_of_the_turn(live, pool):  # noqa: F811
-    pool.extra({"usage": USAGE, "modelUsage": {SONNET: None}})
+@pytest.mark.parametrize(
+    ("extra", "unpriced"),
+    [
+        ({}, 0),
+        ({"modelUsage": {}}, 0),
+        ({"modelUsage": {SONNET: None}}, 1),  # there and unreadable: a model may be missing
+    ],
+)
+def test_the_usage_of_the_turn_stands_in_for_model_usage(live, pool, extra, unpriced):  # noqa: F811
+    pool.extra({"usage": USAGE, **extra})
     harness = harness_on(pool(model=SONNET))
 
     harness.run(params=capped(1))
 
     row = harness.row()
-    assert (row.model_usage[SONNET]["cost_usd"], row.unpriced_calls) == ("0.0056889", 0)
+    assert row.model_usage[SONNET]["cost_usd"] == "0.0056889"
+    assert row.unpriced_calls == unpriced
+
+
+def test_one_unreadable_model_of_a_turn_leaves_the_call_unpriced(live, pool):  # noqa: F811
+    bad = {"inputTokens": -1, "outputTokens": 1}
+    pool.extra({"usage": USAGE, "modelUsage": {**MODEL_USAGE, HAIKU: bad}})
+    harness = harness_on(pool(model=SONNET))
+
+    harness.run(params=capped(1))
+
+    row = harness.row()
+    assert list(row.model_usage) == [SONNET]  # the tokens of the turn are kept
+    assert (row.output_tokens, row.unpriced_calls) == (4, 1)
 
 
 def test_a_failed_call_raises_as_before_and_counts_as_unpriced(live):
@@ -219,7 +269,8 @@ def test_a_failed_call_raises_as_before_and_counts_as_unpriced(live):
 
 
 def test_a_huge_usage_never_ends_the_watch_on_cost(live, pool):  # noqa: F811
-    pool.extra({"usage": {"input_tokens": 10**9, "output_tokens": 10**9}})
+    # $120 a call at list prices: far past the cap, and it still fits ``cost_usd`` if it leaked.
+    pool.extra({"usage": {"input_tokens": 10**7, "output_tokens": 10**7}})
     harness = harness_on(pool(model=SONNET), stop_after=45)
 
     result = harness.run(params=capped(1000))

@@ -209,6 +209,7 @@ class UsageMeter:
                 return
             spent = [e for e in usage if isinstance(e, ModelTokens) and e.valid]
             costs = [self._cost(e) for e in spent]
+            complete = getattr(reply, "usage_complete", True)
             with self._lock:
                 for entry, cost in zip(spent, costs, strict=True):
                     total = self._models.setdefault(entry.model, _ModelTotal())
@@ -217,13 +218,14 @@ class UsageMeter:
                         total.tokens[i] += getattr(entry, name)
                     if cost is not None:
                         total.cost = cost if total.cost is None else total.cost + cost
-                if len(spent) == len(usage) and None not in costs:
+                if complete and len(spent) == len(usage) and None not in costs:
                     self._priced_calls += 1
         except Exception as exc:  # noqa: BLE001 - never raises into a model call
             self._warn(exc)
 
     def _cost(self, entry: ModelTokens) -> Decimal | None:
-        """USD for one entry at the list prices; None when a price is missing or unusable."""
+        """USD for one entry at the list prices. None when a price is unusable, or is missing
+        for a count above 0."""
         try:
             prices = price_entry(self._prices, entry.model)
             if prices is None:
@@ -231,15 +233,18 @@ class UsageMeter:
             defaults = price_entry(self._defaults, entry.model) or {}
             total = Decimal(0)
             for name, key in _TOKEN_KEYS:
+                count = getattr(entry, name)
                 rate = prices.get(key)
                 if rate is None and key.startswith("cache_"):
                     rate = defaults.get(key)
                 if rate is None:
-                    return None
+                    if count:
+                        return None
+                    continue
                 rate = Decimal(str(rate))
                 if not (rate.is_finite() and 0 <= rate <= _MAX_RATE_USD):
                     return None
-                total += getattr(entry, name) * rate
+                total += count * rate
             return total / _PER_MILLION
         except Exception as exc:  # noqa: BLE001 - the tokens still count with no price
             self._warn(exc)

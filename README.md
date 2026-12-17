@@ -169,7 +169,7 @@ times its default. `SITES` is a multiple choice of `youtube` and `x`. `PRICES` m
 of model names, each with an `input` and an `output` price of zero or more, and optionally
 `cache_write_5m`, `cache_write_1h` and `cache_read`. Only `api_cost_usd` reads the three cache
 prices. A model whose entry has none takes them from the defaults for the same model; with no
-default either, its calls count as `unpriced_calls`.
+default either, a call of it that used those cache tokens counts in `unpriced_calls`.
 
 | Setting | Default | Admin | Meaning |
 |---|---|---|---|
@@ -614,8 +614,8 @@ written with `calls`: `input_tokens`, `cache_write_tokens` (5 minute and 1 hour 
 counts and `cost_usd` as text, or null with no price), `api_cost_usd` and `unpriced_calls`.
 `api_cost_usd` is no bill (a subscription pays for the `claude` command), it never counts to
 `MAX_COST_USD`, and it is a floor: `unpriced_calls` counts the model calls whose cost it does not
-fully hold (a failed or unanswered call, a reply with no readable tokens, a model with no price,
-a call made before these columns). All seven are null on a row that did not record them.
+fully hold (a failed or unanswered call, a reply with no readable tokens or with tokens by model
+that cannot all be read, a model with no price, a call made before these columns). All seven are null on a row that did not record them.
 `progress` has two keys: `signals` (the signals of the call, for the notice) and `extra`
 (`svc`, `engine`, `replay`, `reasons`, `heard`, `speech` and the hold keys). The keys of the
 removed rules engine (`mode`, `tiles`, `hold`, `candidate` and the like) are not written to a
