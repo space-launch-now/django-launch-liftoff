@@ -678,8 +678,45 @@ def test_while_a_scrub_is_open_the_look_runs_each_second_and_two_yes_looks_call_
 
     assert result.outcome == "liftoff"
     assert launch.kinds() == ["scrub_pending", "liftoff"]
-    names = [w.name for w in launch.started if w.name.startswith("look")]
-    assert names == ["look"]  # the notice opened HOLD and the look of COUNTDOWN runs in it
+    names = sorted(w.name for w in launch.started if w.name.startswith("look"))
+    # the notice opened HOLD: the slow look runs as before and the look of COUNTDOWN beside it
+    assert names == ["look", "look_slow"]
+
+
+@pytest.mark.parametrize("t", [100, 300, 1200])
+def test_a_false_scrub_in_a_real_hold_does_not_lose_the_liftoff(live, t):
+    # The clock stops at T-40, one read wrongly says "called off", Launch Library does not move
+    # the NET and the rocket goes at T+t. Past the climb span only the slow look can open
+    # COUNTDOWN again, so it must go on running while the scrub is open.
+    script = {
+        "clock": [stopped(-40)],
+        "speech": [called_off(-30)],
+        "look_slow": [look(t, True, slow=True)],
+        "look": [look(t + 1, True), look(t + 2, True), look(t + 3, True)],
+    }
+    launch = Launch(-60, script)
+
+    result = launch.run()
+
+    assert result.outcome == "liftoff"
+    assert launch.kinds() == ["hold", "scrub_pending", "count_resumed", "liftoff"]
+    assert launch.sent[2].signals == ("look",)
+
+
+def test_a_slow_look_that_says_no_does_not_break_the_two_yes_looks_of_an_open_scrub(live):
+    # Both looks run while the scrub is open: a slow "no" between two fast "yes" is another
+    # witness's look, not a look in the row.
+    script = {
+        "speech": [called_off(-50)],
+        "look": [look(-20, True), look(-19, True)],
+        "look_slow": [look(-19.5, False, slow=True)],
+    }
+    launch = Launch(-60, script, stop_after=60)
+
+    result = launch.run()
+
+    assert result.outcome == "liftoff"
+    assert launch.kinds() == ["scrub_pending", "liftoff"]
 
 
 def test_with_no_scrub_open_hold_runs_only_the_slow_look(live):

@@ -24,7 +24,7 @@ heard words, and the watch goes to ``HOLD`` and goes on. A second signal gives t
 the count on again gives a ``count_resumed`` call ("Count resumed") and ``COUNTDOWN``. Both new
 calls are notes (no ``LiftoffCall`` row) and ride on a hold event row: the notice form is a marker
 in ``progress["extra"]["event_notices"]``. While a scrub is open the loop starts the look of
-``COUNTDOWN`` in ``HOLD`` in place of the slow look (``_wanted``), and a stream that is lost ends
+``COUNTDOWN`` in ``HOLD`` beside the slow look (``_wanted``), and a stream that is lost ends
 the watch in ``HOLD`` only when the source says the broadcast ended. The loop also asks the speech
 witness for a read at once when a witness sees a strange event (``_request_reads``).
 
@@ -200,7 +200,6 @@ IN_FLIGHT_LIMIT_OUTCOME = "timeout"
 END_LIFTOFF = "liftoff"
 END_IN_FLIGHT_LIMIT = "in_flight_limit"
 LIGHT, MOTION = countdown.WIRE_NAMES
-SLOW_LOOK = "look_slow"  # the slow look of HOLD (the name the mode row and the registry use)
 OPEN_SCRUB_LOOK = "look"  # the look of COUNTDOWN, which HOLD runs while a scrub is open
 STORE_CLOSE_S = 5.0  # how long the end of a watch waits for the stored log to drain
 SCORE_RULE = "d37-v1"  # the rule version of the scorer (D37)
@@ -1062,8 +1061,9 @@ class _Watch:
         )
         if mode == HOLD and self._scrub_open():
             # A scrub that is not confirmed: the liftoff must not get slower (Tasks#1862). The look
-            # of COUNTDOWN runs each second in place of the slow look.
-            wanted = tuple(dict.fromkeys(OPEN_SCRUB_LOOK if n == SLOW_LOOK else n for n in wanted))
+            # of COUNTDOWN runs each second beside the slow look. The slow look stays: past the
+            # climb span only its yes opens COUNTDOWN again, as with no scrub.
+            wanted = tuple(dict.fromkeys((*wanted, OPEN_SCRUB_LOOK)))
         return wanted
 
     def _scrub_open(self) -> bool:

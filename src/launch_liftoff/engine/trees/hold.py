@@ -16,8 +16,8 @@ never the scrub call. With a scrub open ("called, not confirmed") four things ca
   ``Call(count_resumed)``, so the watch says that the scrub was a false alarm;
 * the NET changes in the record (D22): ``EndWatch("net_moved")`` and the mode ``ENDED`` (P30). A
   move to another day while a scrub is open is the second signal and gives the scrub;
-* a liftoff, while a scrub is open: the look runs each second then (the runner swaps the slow look
-  for the look of ``COUNTDOWN``) and two yes looks in a row inside the climb span give
+* a liftoff, while a scrub is open: the look runs each second then (the runner starts the look of
+  ``COUNTDOWN`` beside the slow look) and two yes looks in a row inside the climb span give
   ``Call(liftoff)`` and ``LIFTOFF_CONFIRMED``, by the rule of ``COUNTDOWN`` (``liftoff_rule``).
   No new mode: a scrub that is not confirmed must not make the liftoff slower;
 * a slow look says yes (U23, P24, D36, guess G20): ``COUNTDOWN``, with no call. A climb is called
@@ -156,8 +156,11 @@ def _scrub_exit(window: tuple[Event, ...], found: Pending, mode: ModeState) -> _
 
 def _liftoff_exit(window: tuple[Event, ...], mode: ModeState, params: EngineParams) -> _Exit | None:
     """The liftoff call of ``COUNTDOWN`` while a scrub is open (the note of a pair outside the
-    climb span is dropped here: ``COUNTDOWN`` gives it, and this mode is not the place)."""
-    actions = liftoff_rule(window, mode, params)
+    climb span is dropped here: ``COUNTDOWN`` gives it, and this mode is not the place). Both
+    looks run then: the pair is two looks of the fast one, so a slow look between them does not
+    break it (``_look_exit`` reads the slow one)."""
+    fast = tuple(e for e in window if not _flag(e, LOOK_WITNESS, LOOK_KIND, LOOK_SLOW_KEY))
+    actions = liftoff_rule(fast, mode, params)
     if not any(isinstance(action, EnterMode) for action in actions):
         return None
     call = actions[0]
