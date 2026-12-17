@@ -182,7 +182,7 @@ class Launch:
     def witnesses(self, ctx: WitnessContext) -> Witnesses:
         ctx.read_trigger.attach(self.read_requests.append)  # stands in for the speech witness
 
-        def last_read(emit):
+        def last_read(emit, stopped):
             for kind, value in self.last_words:
                 emit(Pulse("speech", kind, value, self.now, self.now))
             return bool(self.last_words)
@@ -986,3 +986,19 @@ def test_a_count_that_stopped_before_the_words_and_moves_after_them_is_said_to_r
 
     assert launch.kinds() == ["hold", "scrub_pending", "count_resumed"]
     assert launch.sent[2].signals == ("clock",)
+
+
+def test_a_watch_that_is_told_to_stop_starts_no_last_read(live):
+    # The host stops the watch in the step that also sees the lost stream. A child is killed soon
+    # after that, so no new model read may start.
+    def spec_over(spec, now):
+        if now >= sec(-45):
+            launch.stop.set()
+        return spec
+
+    launch = Launch(-60, last_words=LAST_WORDS, feed_ends_at=-45, script={}, spec_over=spec_over)
+
+    result = launch.run()
+
+    assert result.outcome == "stream_ended"
+    assert launch.kinds() == ["no_result"]

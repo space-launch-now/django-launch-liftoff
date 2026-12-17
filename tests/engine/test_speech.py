@@ -26,6 +26,7 @@ from launch_liftoff.engine.witnesses.speech import (
     AUDIO_ERROR_KIND,
     CLIP_S,
     COUNTDOWN_KIND,
+    LAST_READ_WAIT_S,
     SPEECH,
     SpeechWitness,
     find_countdowns,
@@ -35,6 +36,7 @@ from launch_liftoff.engine.witnesses.speech import (
 from launch_liftoff.errors import StreamEnded, VisionError
 from launch_liftoff.phrases import speech_triggers
 from launch_liftoff.prompts import transcript_prompt
+from launch_liftoff.store import LEASE_MIN_S
 from launch_liftoff.testing import RecordedVision
 from launch_liftoff.types import AudioClip, Segment, Word
 from tests.helpers import NET, at
@@ -697,3 +699,30 @@ def test_the_last_read_waits_for_the_read_in_flight_and_reads_only_new_words():
     assert len(vision.calls) == 2
     fresh, _, _ = make(Script())
     assert fresh.last_read(out.append) is False  # nothing was ever left to read
+
+
+def test_the_last_read_starts_no_read_when_the_stop_comes_while_it_waits():
+    tasks: list = []
+    vision = RecordedVision([json_reply(), json_reply()])
+    script = Script(say("alpha bravo", 95, 0.5), say("we are resuming", 120, 0.5))
+    witness, out, clock = make(script, vision, spawn=tasks.append)
+    step(witness, out)
+    step(witness, out, clock, 30)  # read 1 is in flight
+    witness._remember(say("and resuming", 128, 0.5))  # words that no read holds
+    stop = threading.Event()
+    last = threading.Thread(target=witness.last_read, args=(out.append, stop.is_set), daemon=True)
+    last.start()
+    last.join(0.2)
+    assert last.is_alive()  # it waits for read 1
+    stop.set()
+
+    tasks[0]()
+    last.join(5)
+
+    assert not last.is_alive()
+    assert len(vision.calls) == 1
+
+
+def test_the_wait_for_a_read_in_flight_leaves_half_of_the_lease():
+    # The loop saves a fresh lease just before the last read; the new read needs the rest of it.
+    assert LAST_READ_WAIT_S <= LEASE_MIN_S / 2

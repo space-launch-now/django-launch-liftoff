@@ -826,7 +826,7 @@ class _Watch:
         )
         try:
             while True:
-                if self._stop is not None and self._stop.is_set():
+                if self._stopping():
                     self._checkpoint(self._clock())
                     return self._row.result(None, steps, stopped=True)
                 spec = self._spec_for()
@@ -841,6 +841,10 @@ class _Watch:
                 self._sleep(LOOP_STEP_S)
         finally:
             self._shutdown()
+
+    def _stopping(self) -> bool:
+        """True when the host has told the watch to stop."""
+        return self._stop is not None and self._stop.is_set()
 
     def _step(self, spec: LaunchSpec | None, now: datetime) -> _Ending | None:
         if self._row_lost:
@@ -881,7 +885,8 @@ class _Watch:
         self._checkpoint(self._clock())  # a fresh lease: the model may take minutes
         if self._row_lost:
             return _ROW_ENDED
-        self._read_trigger.last_read(self._intake.put)
+        if not self._stopping():  # a child is killed soon after a stop: start no model read
+            self._read_trigger.last_read(self._intake.put, self._stopping)
         # Also with nothing left to read: a read that ended just now still has its pulses queued.
         after = self._decide()
         found = after is not None and after.call is not None
@@ -969,9 +974,7 @@ class _Watch:
     def _read_tail(self, truth: TruthTracker) -> None:
         """Read the spec once each loop step while the tail is open. The witnesses are stopped.
         A stop ends the tail early; the clock and the sleep are the loop's own."""
-        while truth.tail_open(self._clock()) and not (
-            self._stop is not None and self._stop.is_set()
-        ):
+        while truth.tail_open(self._clock()) and not self._stopping():
             self._sleep(LOOP_STEP_S)
             truth.poll(self._spec_for, self._clock())
 

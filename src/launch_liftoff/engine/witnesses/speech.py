@@ -111,9 +111,10 @@ _TIME_UNITS = frozenset(
     {"second", "seconds", "sec", "secs", "minute", "minutes", "min", "mins", "hour", "hours"}
 )
 _TRIGGERS_IGNORED = frozenset({"liftoff"})  # a liftoff phrase starts no read: P5 drops its answer
-# How long ``last_read`` waits for a read in flight. The model call has its own time limit, under
-# this one; this is a stop for a call that never returns.
-LAST_READ_WAIT_S = 300.0
+# How long ``last_read`` waits for a read in flight. The loop saves a fresh lease of 180 s
+# (``store.LEASE_MIN_S``, which the engine may not import) just before, and the new read needs the
+# rest of it: so half of the lease at most.
+LAST_READ_WAIT_S = 90.0
 
 
 def _number(text: str) -> int | None:
@@ -207,6 +208,10 @@ def _same_word(a: HeardWord, b: HeardWord) -> bool:
     return overlap > 0 and overlap >= _SAME_SPAN * max(lengths)
 
 
+def _never_stopped() -> bool:
+    return False
+
+
 class ReadTrigger:
     """A hand from the watch loop to the speech witness: "read the transcript now".
 
@@ -223,21 +228,22 @@ class ReadTrigger:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._target: Callable[[str], None] | None = None
-        self._last: Callable[[Emit], bool] | None = None
+        self._last: Callable[[Emit, Callable[[], bool]], bool] | None = None
 
-    def attach_last_read(self, target: Callable[[Emit], bool]) -> None:
+    def attach_last_read(self, target: Callable[[Emit, Callable[[], bool]], bool]) -> None:
         with self._lock:
             self._last = target
 
-    def last_read(self, emit: Emit) -> bool:
+    def last_read(self, emit: Emit, stopped: Callable[[], bool] = _never_stopped) -> bool:
         """One last read; its pulses go to ``emit``. Blocks for as long as the model takes.
-        False when there was nothing to read (``SpeechWitness.last_read``)."""
+        False when there was nothing to read (``SpeechWitness.last_read``). No new read starts
+        when ``stopped()`` is true."""
         with self._lock:
             target = self._last
         if target is None:
             return False
         try:
-            return target(emit)
+            return target(emit, stopped)
         except Exception as exc:  # the watch must still end
             logger.warning("the last speech read failed: %s", type(exc).__name__)
             return False
@@ -360,7 +366,7 @@ class SpeechWitness(Witness):
                 except StreamEnded as exc:
                     self._audio_ended(str(exc))
                     if not stop.is_set():
-                        self.last_read(emit)
+                        self.last_read(emit, stop.is_set)
                     return
                 stop.wait(self._listen_every_s)
         finally:
@@ -560,17 +566,17 @@ class SpeechWitness(Witness):
             self._read_ended()
             raise
 
-    def last_read(self, emit: Emit) -> bool:
+    def last_read(self, emit: Emit, stopped: Callable[[], bool] = _never_stopped) -> bool:
         """Read, on the calling thread, the words that no read has held: the audio or the watch
         has ended and no later read will come. The gap, the timer and the triggers do not count.
         A read in flight is waited for first, so its pulses are out when this returns. True when
         a read was waited for or made, now or by an earlier ``last_read``: its pulses may not
-        be taken yet."""
+        be taken yet. No new read starts when ``stopped()`` is true after the wait."""
         with self._read_done:
             waited = self._in_flight
             if not self._read_done.wait_for(lambda: not self._in_flight, LAST_READ_WAIT_S):
                 return waited
-            if not self._has_unread_words():
+            if stopped() or not self._has_unread_words():
                 return waited or self._made_last_read
             self._made_last_read = True
             now = self._now()
