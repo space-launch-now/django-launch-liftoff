@@ -216,3 +216,34 @@ def test_a_decider_that_starts_with_the_call_has_the_scrub_open_and_never_return
         out.extend(decider.feed(event))
     assert [a.kind for a in out if isinstance(a, Call)] == ["scrub"]
     assert out[-1] == EnterMode("SCRUBBED")
+
+
+# -- Tasks#1862 difference 1: the timed reads run in PRE_LAUNCH too -------------------------------
+
+
+def test_the_speech_witness_runs_in_prelaunch_in_every_state_of_it():
+    # A scrub said in PRE_LAUNCH in words outside the list would leave the 30 s window before
+    # COUNTDOWN opens. The speech witness (with its timed reads) is in the row, and the late state
+    # of PRE_LAUNCH (Tasks#2022) changes the clock and the look but never the speech.
+    from launch_liftoff.engine.trees import prelaunch
+
+    row = next(r for r in DEFAULT_ROWS if r.name == PRE_LAUNCH)
+    assert "speech" in row.witnesses
+    record = pulse(
+        "record", "record.baseline", {"net": iso(at(0)), "status": "Go for Launch"}, at(0)
+    )
+    late = tuple(script(record, pulse("tick", "tick", {"second": 1}, at(500))))
+    assert prelaunch.late_state(PRE_LAUNCH, late, PARAMS)  # the late state holds here
+    assert "speech" in prelaunch.witnesses_for(PRE_LAUNCH, row.witnesses, late, PARAMS)
+    assert "speech" in prelaunch.witnesses_for(PRE_LAUNCH, row.witnesses, (), PARAMS)
+
+
+def test_a_called_off_read_in_prelaunch_is_no_longer_ignored():
+    parts = engine_parts()
+    decider = Decider(ModeTable(DEFAULT_ROWS, parts.trees), parts.trees, PARAMS)
+    assert decider.mode == PRE_LAUNCH
+    out = []
+    for event in script(read(10)):
+        out.extend(decider.feed(event))
+    assert [a.kind for a in out if isinstance(a, Call)] == ["scrub_pending"]
+    assert decider.mode == HOLD
