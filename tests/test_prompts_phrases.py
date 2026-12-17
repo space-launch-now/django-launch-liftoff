@@ -158,3 +158,10 @@ def test_the_plain_misses_start_a_scrub_read(text):
 def test_words_that_no_phrase_holds_start_no_read_by_phrase():
     # The timed reads of the speech witness hear these (tests/engine/test_speech.py).
     assert speech_triggers("well that is it for tonight everybody") == set()
+
+
+def test_the_called_off_quote_is_the_newest_sentence_that_says_it():
+    # Tasks#1862: the words said again confirm a scrub only when the model quotes the new ones.
+    flat = " ".join(prompts.transcript_prompt("[3 s ago] we are done for today").split())
+    question = flat[flat.index("2. called_off") : flat.index("3. hold")]
+    assert "quote the newest sentence that says it" in question
