@@ -648,3 +648,52 @@ def test_the_same_called_off_sentence_in_two_reads_gives_one_pulse():
     step(witness, out, clock, 30)  # read 2 sees the same sentence
     assert len(vision.calls) == 2
     assert [p.value["called_off"] for p in out] == [True]
+
+
+# --- Tasks#1862: the words that no read held are read once when the audio ends ------------------
+
+
+def test_the_end_of_the_audio_forces_one_last_read_of_the_words_not_yet_read():
+    words = say(OUTSIDE_THE_LIST, 95, 0.5)
+    script = Script(words)
+    listens = []
+
+    def audio(seconds):
+        listens.append(seconds)
+        if len(listens) > 1:
+            raise StreamEnded("over")
+        return clip(0)
+
+    vision = RecordedVision([json_reply(called_off=True, quote="that is it for tonight")])
+    out: list = []
+    witness = SpeechWitness(audio, script, vision, now=Clock(), listen_every_s=0.01)
+
+    witness.run(out.append, threading.Event())
+
+    assert len(vision.calls) == 1
+    assert [p.value["called_off"] for p in out] == [True]
+
+
+def test_the_last_read_waits_for_the_read_in_flight_and_reads_only_new_words():
+    tasks: list = []
+    vision = RecordedVision([json_reply(), json_reply(resumed=True, resumed_quote="resuming")])
+    script = Script(say("alpha bravo", 95, 0.5), say("we are resuming", 120, 0.5))
+    witness, out, clock = make(script, vision, spawn=tasks.append)
+    step(witness, out)
+    step(witness, out, clock, 30)  # t=130: read 1 is in flight; the new words are not in it yet
+    witness._remember(say("and resuming", 128, 0.5))
+    last = threading.Thread(target=witness.last_read, args=(out.append,), daemon=True)
+    last.start()
+    last.join(0.2)
+    assert last.is_alive()  # it waits for read 1
+
+    tasks[0]()
+    last.join(5)
+
+    assert not last.is_alive()
+    assert len(vision.calls) == 2
+    assert [p.value["resumed"] for p in out] == [True]
+    assert witness.last_read(out.append) is True  # no new word: no read; its pulses may wait
+    assert len(vision.calls) == 2
+    fresh, _, _ = make(Script())
+    assert fresh.last_read(out.append) is False  # nothing was ever left to read

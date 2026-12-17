@@ -26,7 +26,9 @@ calls are notes (no ``LiftoffCall`` row) and ride on a hold event row: the notic
 in ``progress["extra"]["event_notices"]``. While a scrub is open the loop starts the look of
 ``COUNTDOWN`` in ``HOLD`` beside the slow look (``_wanted``), and a stream that is lost ends
 the watch in ``HOLD`` only when the source says the broadcast ended. The loop also asks the speech
-witness for a read at once when a witness sees a strange event (``_request_reads``).
+witness for a read at once when a witness sees a strange event (``_request_reads``). A watch that
+ends because the stream is gone first has the speech witness read the words that no read held
+(``_hear_last_words``).
 
 What a call does here (unit U20). ``liftoff`` ends the row with outcome ``liftoff`` and sends the
 one notice, with the frame time of the call as the liftoff time. ``scrub`` does the same with
@@ -733,6 +735,7 @@ class _Watch:
         self._net: datetime | None = None  # the NET of the newest record pulse
         self._no_liftoff_asked: set[datetime] = set()  # the NETs that got their read after T-0
         self._audio_end: str | None = None  # why the audio ended for good (a feeds note), or None
+        self._broadcast_over = False  # the source said that the broadcast ended
         self._calls: list[dict[str, Any]] = []
         self._memory: deque[Event] = deque(maxlen=PULSE_MEMORY_MAX)  # for the reasons of a call
         self._heard = HeardLog()  # what the speech witness heard, for the commentary of a call
@@ -842,6 +845,8 @@ class _Watch:
                 self._observe_truth(spec, now)
                 ending = self._step(spec, now)
                 if ending is not None:
+                    if ending.outcome == STREAM_LOST_OUTCOME:
+                        ending = self._hear_last_words(ending)
                     return self._end(ending, steps)
                 self._sleep(LOOP_STEP_S)
         finally:
@@ -876,6 +881,30 @@ class _Watch:
                 return _Ending("disabled", "switched off")
             self._checkpoint(now)
         return None
+
+    def _hear_last_words(self, ending: _Ending) -> _Ending:
+        """The stream is gone and no timed read will come: the speech witness reads once the words
+        that no read held (Tasks#1862), and the decider takes what it finds before the watch ends.
+        Words that call the attempt off give the notice "not confirmed"; with the broadcast over
+        they give the scrub (the words, then the end of the broadcast)."""
+        self._stop_witnesses()
+        self._checkpoint(self._clock())  # a fresh lease: the model may take minutes
+        if self._row_lost:
+            return _ROW_ENDED
+        if not self._read_trigger.last_read(self._intake.put):
+            return ending  # nothing was left to read
+        after = self._decide()
+        found = after is not None and after.call is not None
+        if not found and self._broadcast_over and self._scrub_open():
+            # The end of the broadcast came before the words were read: give it to the decider
+            # again, after the notice, as the second signal.
+            now = self._clock()
+            lost = {"status": scrub.STREAM_ENDED_STATUS}
+            witness, kind = stream_live_witness.NAME, stream_live_witness.LOST_KIND
+            self._intake.put(Pulse(witness, kind, lost, now, now))
+            after = self._decide()
+            found = after is not None and after.call is not None
+        return after if found else ending
 
     def _end(self, ending: _Ending, steps: int) -> WatchResult:
         now = self._clock()
@@ -1019,6 +1048,7 @@ class _Watch:
         witnesses of the current mode."""
         self._group.stop_all()
         self._audio_end = None  # a new stream has its own audio
+        self._broadcast_over = False
         self._language = SpokenLanguage()
         witnesses = self._build_witnesses(
             WitnessContext(
@@ -1079,8 +1109,9 @@ class _Watch:
     def _apply_mode(self) -> None:
         """Stop the running witnesses that the mode does not name and start the ones it names.
         In the late ``PRE_LAUNCH`` the slow look runs and the clock does not; in a ``COUNTDOWN``
-        entered late with status Go the clock does not run (``_wanted``)."""
-        if self._stream is None:
+        entered late with status Go the clock does not run (``_wanted``). Nothing starts once the
+        watch is ending."""
+        if self._stream is None or self._witnesses_stopped:
             return
         wanted = self._applied = self._wanted()
         before = set(self._group.running())
@@ -1463,6 +1494,8 @@ class _Watch:
             pulse.witness == stream_live_witness.NAME
             and pulse.kind == stream_live_witness.LOST_KIND
         ):
+            if pulse.value.get("status") == scrub.STREAM_ENDED_STATUS:
+                self._broadcast_over = True
             if self._decider.mode == HOLD and (
                 pulse.value.get("status") != scrub.STREAM_ENDED_STATUS
                 or self._broadcast_ended_in_open_scrub(pulse)

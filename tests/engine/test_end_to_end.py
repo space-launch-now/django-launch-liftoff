@@ -136,8 +136,10 @@ class Launch:
         sent=None,
         feed_ends_at=None,
         parts=None,
+        last_words=(),
     ):
         self.parts = parts
+        self.last_words = last_words  # the (kind, value) pulses of the forced last speech read
         self.now = sec(start_s)
         self.feed = None if feed_ends_at is None else EndingFeed(self, sec(feed_ends_at))
         self.script = script  # registry name -> rows
@@ -178,6 +180,13 @@ class Launch:
 
     def witnesses(self, ctx: WitnessContext) -> Witnesses:
         ctx.read_trigger.attach(self.read_requests.append)  # stands in for the speech witness
+
+        def last_read(emit):
+            for kind, value in self.last_words:
+                emit(Pulse("speech", kind, value, self.now, self.now))
+            return bool(self.last_words)
+
+        ctx.read_trigger.attach_last_read(last_read)
 
         def maker(name):
             pulse_witness = "look" if name == "look_slow" else name
@@ -905,3 +914,44 @@ def test_a_stream_that_stalls_in_hold_does_not_end_the_watch(live):
     result = launch.run()
 
     assert result.stopped and launch.kinds() == ["hold"]
+
+
+# --- Tasks#1862: the words that only the forced last read finds --------------------------------
+
+LAST_WORDS = (("read", {"called_off": True}),)
+
+
+def test_called_off_words_found_by_the_last_read_and_the_broadcast_over_give_the_scrub(live):
+    script = {"stream_live": [broadcast_ended(-45)]}
+    launch = Launch(-60, script, last_words=LAST_WORDS)
+
+    result = launch.run()
+
+    assert result.outcome == "scrub"
+    assert launch.kinds() == ["scrub_pending", "scrub"]
+    assert (launch.sent[1].signals, launch.sent[1].confidence) == (("speech", "stream"), "high")
+
+
+@pytest.mark.parametrize(
+    "lost",
+    [{"script": {}, "feed_ends_at": -45}, {"script": {"stream_live": [stream_stalled(-45)]}}],
+    ids=["feed", "stall"],
+)
+def test_called_off_words_found_by_the_last_read_of_a_lost_stream_are_said(live, lost):
+    # A lost stream is not the broadcast over: the notice, and no scrub.
+    launch = Launch(-60, last_words=LAST_WORDS, **lost)
+
+    result = launch.run()
+
+    assert result.outcome == "stream_ended"
+    assert launch.kinds() == ["scrub_pending", "no_result"]
+    assert launch.sent[1].detail.startswith("Scrub called, not confirmed.")
+
+
+def test_a_last_read_that_finds_nothing_ends_the_watch_as_before(live):
+    launch = Launch(-60, {"stream_live": [broadcast_ended(-45)]})
+
+    result = launch.run()
+
+    assert result.outcome == "stream_ended"
+    assert launch.kinds() == ["no_result"]
