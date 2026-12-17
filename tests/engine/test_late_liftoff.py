@@ -1,13 +1,16 @@
 """A liftoff after the NET that Launch Library has not moved (Tasks#2022, changes D17 and D28).
 
 When the NET is ``climb_after_s`` or more past, the status is Go and a stream is bound, the watch
-looks slowly in ``PRE_LAUNCH`` (the ``look_slow`` witness of ``HOLD``). A slow yes, or a heard
+looks slowly in ``PRE_LAUNCH`` (the ``look_slow`` witness of ``HOLD``) and the clock witness does
+not run. A slow yes, or a heard
 countdown, opens ``COUNTDOWN``; there the climb counts from the entry, and two yes looks in a row
 call liftoff as before. With no climb ``COUNTDOWN`` closes ``climb_after_s`` after its entry.
 
 The first half runs hand-written pulses through a real ``Decider`` with the real trees
 (``engine_parts``). The second half runs the real runner on a simulated clock with scripted
-witnesses. No model call, no network call, no real stream. Names and times are invented.
+witnesses. The last test runs ``liftoff_replay`` over three hours of made-up frames with a stub
+backend that counts its calls. No model call, no network call, no real stream. Names and times are
+invented.
 """
 
 from __future__ import annotations
@@ -20,12 +23,13 @@ import pytest
 from launch_liftoff.engine import hook
 from launch_liftoff.engine.actions import Call, EnterMode
 from launch_liftoff.engine.decider import Decider
-from launch_liftoff.engine.modes import COUNTDOWN, LIFTOFF_CONFIRMED, PRE_LAUNCH
+from launch_liftoff.engine.modes import COUNTDOWN, HOLD, LIFTOFF_CONFIRMED, PRE_LAUNCH
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Pulse, Sequencer
 from launch_liftoff.engine.runner import Witnesses, engine_parts
 from launch_liftoff.engine.trees import prelaunch
 from launch_liftoff.engine.trees.countdown import CALL_LIFTOFF, CALL_OUT_OF_SPAN
+from launch_liftoff.engine.trees.signals import CALL_HOLD
 from launch_liftoff.engine.witnesses import look as look_witness
 from launch_liftoff.timeutil import iso
 from tests.engine.test_runner import Harness, ScriptedWitness, sec
@@ -84,6 +88,22 @@ class Script:
         value = {"old": old, "new": new, "from_record": True}
         return self.feed(Pulse("record", "record.status", value, sec(offset), sec(offset)))
 
+    def net_move(self, offset: float, new_net_s: float) -> list:
+        value = {"old": iso(NET), "new": iso(sec(new_net_s)), "from_record": True}
+        return self.feed(Pulse("record", "record.net", value, sec(offset), sec(offset)))
+
+    def spoken_hold(self, offset: float) -> list:
+        value = {"hold": True, "quote": "we are holding"}
+        return self.feed(Pulse("speech", "read", value, sec(offset), sec(offset)))
+
+    def clock(self, offset: float, state: str) -> list:
+        return self.feed(Pulse("clock", state, {}, sec(offset), sec(offset)))
+
+    def witnesses(self) -> tuple[str, ...]:
+        """What the runner would run now (``prelaunch.witnesses_for`` on the real row)."""
+        row = engine_parts().table.row(self.mode).witnesses
+        return prelaunch.witnesses_for(self.mode, row, self.decider.window, PARAMS)
+
     @property
     def mode(self) -> str:
         return self.decider.mode
@@ -99,6 +119,74 @@ def test_the_late_state_starts_two_minutes_after_the_net_with_status_go():
     script.tick(SPAN)
     assert prelaunch.late_watch(script.decider.window, PARAMS) is True
     assert prelaunch.LATE_WITNESSES == ("look_slow",)
+    assert prelaunch.LATE_DROPPED == ("clock",)
+
+
+def test_in_the_late_state_the_slow_look_runs_in_place_of_the_clock():
+    early = Script()
+    early.tick(-60)
+    assert early.witnesses() == ("stream_live", "speech", "clock")  # the row, as today
+    late = Script()
+    late.tick(SPAN)
+    assert late.mode == PRE_LAUNCH
+    assert late.witnesses() == ("stream_live", "speech", "look_slow")
+
+
+def test_the_late_state_changes_no_other_row():
+    script = Script()
+    script.ticks(SPAN, 200)
+    rows = engine_parts().table
+    for mode in (COUNTDOWN, HOLD):
+        row = rows.row(mode).witnesses
+        assert "clock" in row
+        assert prelaunch.witnesses_for(mode, row, script.decider.window, PARAMS) == tuple(row)
+
+
+def test_a_net_move_ends_the_late_state_and_the_clock_runs_again():
+    script = Script()
+    script.ticks(SPAN, 200)
+    assert "clock" not in script.witnesses()
+    assert script.net_move(201, 400) == []  # 199 s ahead: under the 5 minutes that end the watch
+    script.tick(201)
+    assert script.mode == PRE_LAUNCH
+    assert script.witnesses() == ("stream_live", "speech", "clock")
+
+
+def test_the_last_clock_pulse_before_the_stop_gives_no_hold():
+    # The clock read ``moving`` until the late state began. A ``moving`` pulse is no hold signal,
+    # and the clock emits nothing after its stop (``test_clock``: a read that ends after the stop
+    # gives no pulse), so the window holds no ``stopped`` from the stop.
+    script = Script()
+    for offset in range(-60, SPAN, 2):
+        script.ticks(offset, offset + 1)
+        script.clock(offset + 0.5, "moving")
+    assert script.mode == COUNTDOWN
+    assert script.ticks(SPAN, 300) == [EnterMode(PRE_LAUNCH)]  # COUNTDOWN closes, nothing else
+    assert script.mode == PRE_LAUNCH
+    assert "clock" not in script.witnesses()
+    assert script.calls(CALL_HOLD) == []
+
+
+def test_a_record_hold_in_the_late_state_calls_a_hold():
+    script = Script()
+    script.ticks(SPAN, 200)
+    out = script.status(201, "Hold")
+    assert [type(a) for a in out] == [Call, EnterMode]
+    (call,) = script.calls(CALL_HOLD)
+    assert call.at == sec(201) and call.signals == ("record",)
+    assert script.mode == HOLD
+    assert "clock" in script.witnesses()  # the HOLD row, clock included, as today
+
+
+def test_a_spoken_hold_in_the_late_state_calls_a_hold():
+    script = Script()
+    script.ticks(SPAN, 200)
+    assert "speech" in script.witnesses()  # speech still runs in the late state
+    out = script.spoken_hold(201)
+    assert [type(a) for a in out] == [Call, EnterMode]
+    (call,) = script.calls(CALL_HOLD)
+    assert call.at == sec(201) and call.signals == ("speech",)
+    assert script.mode == HOLD
 
 
 @pytest.mark.parametrize("status", ["Hold", "In Flight", "TBD", "Payload Deployed", None])
@@ -280,31 +368,71 @@ def fast_rows(*rows):
     return [(offset, "look", {"yes": yes}) for offset, yes in rows]
 
 
-class LateHarness(Harness):
-    """The runner harness with two scripted witnesses, ``look`` and ``look_slow``. ``started``
-    keeps the name and the clock of each start."""
+class NamedWitness(ScriptedWitness):
+    """A ``ScriptedWitness`` whose pulses carry the witness name ``who`` (``clock``, ``speech``)."""
 
-    def __init__(self, start_s, *, fast=(), slow=(), status="Go for Launch", **kw):
+    def __init__(self, who, rows, born, lag_s=0.0):
+        super().__init__(rows, born, lag_s)
+        self.who = who
+
+    def pump(self, now):
+        if not self.ready.wait(1.0) or self.stopped:
+            return
+        while self._emitted < len(self._rows):
+            offset, kind, value = self._rows[self._emitted]
+            frame = sec(offset)
+            if frame + self._lag > now:
+                return
+            self._emitted += 1
+            if frame > self._born:
+                self._emit(Pulse(self.who, kind, value, frame, frame))
+
+
+class LateHarness(Harness):
+    """The runner harness with four scripted witnesses: ``look``, ``look_slow``, ``clock`` and
+    ``speech``. ``started`` keeps the name and the clock of each start; ``clock_off`` keeps the
+    seconds from NET, after each sleep, at which no clock witness ran."""
+
+    def __init__(
+        self, start_s, *, fast=(), slow=(), clock=(), speech=(), status="Go for Launch", **kw
+    ):
         super().__init__(start_s, **kw)
         self.fast, self.slow = list(fast), list(slow)
+        self.clock_rows, self.speech_rows = list(clock), list(speech)
         self.started: list[tuple[str, float]] = []
+        self.made: list[tuple[str, ScriptedWitness]] = []
+        self.clock_off: list[float] = []
         base = self.spec_over
         self.spec_over = lambda spec, now: base(replace(spec, status=status), now)
+        self.on_sleep = self.note_clock
+
+    def note_clock(self, harness):
+        if not any(n == "clock" and not w.stopped for n, w in self.made):
+            self.clock_off.append((self.now - NET).total_seconds())
 
     def witnesses(self, ctx):
         self.meter = ctx.meter
 
-        def make(name, rows):
+        def make(name, rows, who=None):
             def build():
                 self.started.append((name, (self.now - NET).total_seconds()))
-                witness = ScriptedWitness(rows, self.now, self.lag_s)
+                if who is None:
+                    witness = ScriptedWitness(rows, self.now, self.lag_s)
+                else:
+                    witness = NamedWitness(who, rows, self.now, self.lag_s)
                 self.instances.append(witness)
+                self.made.append((name, witness))
                 return witness
 
             return build
 
         return Witnesses(
-            {"look": make("look", self.fast), "look_slow": make("look_slow", self.slow)}
+            {
+                "look": make("look", self.fast),
+                "look_slow": make("look_slow", self.slow),
+                "clock": make("clock", self.clock_rows, "clock"),
+                "speech": make("speech", self.speech_rows, "speech"),
+            }
         )
 
     def starts(self, name):
@@ -400,10 +528,194 @@ def test_a_stream_that_goes_live_late_is_read_and_its_late_liftoff_called(live):
     assert harness.starts("look_slow") == [180.0]  # bound at +180 and already late
 
 
+def moving_clock(first, last):
+    """A clock that counts: ``moving`` each 2 s from ``first`` to ``last`` seconds from NET."""
+    return [(t, "moving", {}) for t in range(first, last + 1, 2)]
+
+
+def spans(seconds):
+    """``[first, last]`` runs of whole seconds in ``seconds`` (one step apart)."""
+    out: list[list[float]] = []
+    for t in seconds:
+        if out and t - out[-1][1] <= 1:
+            out[-1][1] = t
+        else:
+            out.append([t, t])
+    return out
+
+
+@pytest.mark.django_db
+def test_the_clock_does_not_run_in_the_late_state_and_runs_again_in_countdown(live):
+    # A still clock in the late state (``stopped`` at +150) is not read: the clock witness is
+    # not running then. That is the price of the stop; a record or a spoken hold still works.
+    harness = LateHarness(
+        -60,
+        clock=[*moving_clock(-58, 400), (150, "stopped", {})],
+        slow=slow_rows((200, True)),
+        stop_after=280,
+    )
+
+    harness.run()
+
+    assert harness.starts("clock") == [-60.0, 200.0]  # the watch start, then COUNTDOWN at +200
+    # ``clock_off`` is read after each 1 s sleep, before the step of that second: the step at +120
+    # stops the clock and the step at +200 starts it.
+    assert spans(harness.clock_off) == [[SPAN + 1, 200.0]]
+    assert harness.starts("look_slow") == [SPAN]
+    assert harness.sent == []  # no hold from the stop, and none from the unread still clock
+    assert harness.row().progress["extra"]["engine"]["mode"] == COUNTDOWN
+
+
+@pytest.mark.django_db
+def test_a_net_move_ends_the_late_state_and_the_clock_starts_again(live):
+    # At +200 the record moves the NET to +400: 200 s ahead, so the watch goes on (under the
+    # 5 minutes that end it), the late state ends and PRE_LAUNCH runs its own row again.
+    def move(spec, now):
+        return replace(spec, net=sec(400)) if now >= sec(200) else spec
+
+    harness = LateHarness(180, clock=moving_clock(182, 400), spec_over=move, stop_after=100)
+
+    harness.run()
+
+    assert harness.starts("look_slow") == [180.0]
+    # The bind at +180 starts the PRE_LAUNCH row before the first tick says "late", and the same
+    # step stops the clock again; the NET move starts it once more.
+    first, restart = harness.starts("clock")
+    assert first == 180.0
+    assert 200 <= restart < 240
+    assert spans(harness.clock_off) == [[181.0, restart]]
+    assert harness.sent == []
+    assert harness.row().progress["extra"]["engine"]["mode"] == PRE_LAUNCH
+
+
+@pytest.mark.django_db
+def test_a_spoken_hold_in_the_late_state_calls_a_hold_and_the_clock_runs_in_hold(live):
+    harness = LateHarness(
+        180, speech=[(200, "read", {"hold": True, "quote": "holding"})], stop_after=40
+    )
+
+    harness.run()
+
+    assert [n.kind for n in harness.sent] == ["hold"]
+    assert harness.starts("speech") == [180.0]
+    # Started by the bind and stopped in the same step (see the NET-move test), then run by HOLD.
+    assert harness.starts("clock") == [180.0, 200.0]
+    assert spans(harness.clock_off) == [[181.0, 200.0]]
+    assert harness.row().progress["extra"]["engine"]["mode"] == HOLD
+
+
+@pytest.mark.django_db
+def test_a_record_hold_in_the_late_state_calls_a_hold_through_the_runner(live):
+    def hold(spec, now):
+        return replace(spec, status="Hold") if now >= sec(200) else spec
+
+    harness = LateHarness(180, spec_over=hold, stop_after=60)
+
+    harness.run()
+
+    assert [n.kind for n in harness.sent] == ["hold"]
+    assert harness.starts("clock")[-1] >= 200  # the late state ended with the Go status
+    assert harness.row().progress["extra"]["engine"]["mode"] == HOLD
+
+
+# --- Three hours late through liftoff_replay, every model call counted ---------------------------
+
+LATE_WAIT_S = 3 * 3600
+
+
+class CountingBackend:
+    """A stub vision backend, made with no arguments, that counts the calls of each witness by
+    their prompt. The look says no; the clock reads a clock that counts (never "stopped")."""
+
+    made: list[CountingBackend] = []
+
+    def __init__(self):
+        self.calls = {"clock": 0, "look": 0, "other": 0}
+        CountingBackend.made.append(self)
+
+    def ask(self, image, prompt, tier, max_tokens=None, thinking=None):
+        from launch_liftoff.engine.prompts_look import look_prompt
+        from launch_liftoff.prompts import fast_frame_prompt
+        from launch_liftoff.testing import tiles_reply
+        from launch_liftoff.types import ClockReading, TileReading, VisionReply
+
+        if prompt == fast_frame_prompt():
+            self.calls["clock"] += 1
+            n = self.calls["clock"]
+            clock = ClockReading(0, f"T+00:{n // 60 % 60:02d}:{n % 60:02d}")
+            text = tiles_reply([TileReading(taken_at=NET, state="pad", clock=clock)])
+        elif prompt == look_prompt(PARAMS.look_frames):
+            self.calls["look"] += 1
+            text = '{"climbing": false, "confidence": 0.9, "why": "stub"}'
+        else:
+            self.calls["other"] += 1
+            text = "{}"
+        return VisionReply(text, 0, 0, "stub")
+
+
+@pytest.mark.django_db
+def test_three_hours_of_late_waiting_with_every_witness_stay_under_the_model_call_cap(tmp_path):
+    """The watch starts at NET - 60 s with every witness a replay can run (look, look_slow,
+    clock, text, light, motion; speech has no audio in a recording, and calls the model only
+    on a heard trigger). The time rule opens COUNTDOWN at NET - 30 s; it closes at NET + 120 s;
+    then three hours of the late PRE_LAUNCH with status Go. Frames come each second up to
+    NET + 120 s and each 2 s after it, so a clock that ran would read (and pay) each 2 s."""
+    from io import StringIO
+
+    from django.core.management import call_command
+
+    from launch_liftoff.sources.file import frame_filename
+    from launch_liftoff.testing import stub_frame
+
+    recording = tmp_path / "recording"
+    recording.mkdir()
+    jpeg = stub_frame(NET).jpeg
+    end = SPAN + LATE_WAIT_S
+    for second in [*range(-60, SPAN), *range(SPAN, end + 1, 2)]:
+        (recording / frame_filename(sec(second))).write_bytes(jpeg)
+    CountingBackend.made.clear()
+    out = StringIO()
+
+    call_command(
+        "liftoff_replay",
+        str(recording),
+        "--net",
+        NET.isoformat(),
+        "--window-end",
+        sec(end + 600).isoformat(),
+        "--backend",
+        f"{__name__}.CountingBackend",
+        "--witnesses",
+        "all",
+        "--allow-near-now",
+        stdout=out,
+    )
+
+    text = out.getvalue()
+    (backend,) = CountingBackend.made
+    calls = backend.calls
+    total = sum(calls.values())
+    assert "outcome: budget" not in text
+    assert f"calls: {total} " in text
+    assert calls["other"] == 0  # no text read: HOLD never opened
+    # The clock reads at most each 2 s from NET - 60 s to NET + 120 s (90 reads) and never after:
+    # in the late state it would read each 2 s for three hours (5400 reads).
+    assert 0 < calls["clock"] <= (SPAN + 60) / PARAMS.clock_read_every_s
+    # Fast looks in COUNTDOWN (about 150) and one slow look each 10 s for three hours (1080).
+    slow = LATE_WAIT_S / PARAMS.hold_look_every_s
+    assert slow + 140 <= calls["look"] <= slow + 160
+    assert "outcome: window_closed" in text
+    assert total < PARAMS.max_model_calls
+    print(f"three hours late: {total} model calls {calls}")  # the count for the PR body
+
+
 def test_three_hours_of_late_waiting_stay_under_the_model_call_cap():
     # One slow look is one model call. Three hours of the late PRE_LAUNCH at one look each
-    # ``hold_look_every_s`` is 1080 calls, under ``max_model_calls`` (2000). The rate itself is
-    # tested on the real witness in ``test_slow_look.py``.
+    # ``hold_look_every_s`` is 1080 calls, under ``max_model_calls`` (2000). With the clock
+    # witness too (one read each ``clock_read_every_s``) it would be 6480: the cap would end the
+    # watch after about 55 minutes. So the late state does not run the clock.
     looks = 3 * 3600 / PARAMS.hold_look_every_s
     assert looks == 1080
     assert looks < PARAMS.max_model_calls
+    with_clock = looks + 3 * 3600 / PARAMS.clock_read_every_s
+    assert with_clock > PARAMS.max_model_calls

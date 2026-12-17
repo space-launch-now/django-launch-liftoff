@@ -705,7 +705,7 @@ class _Watch:
         self._stream: LiveStream | None = None
         self._feed: FrameFeedLike | None = None
         self._next_acquire: datetime | None = None
-        self._late_on = False  # the slow look of the late PRE_LAUNCH runs (Tasks#2022)
+        self._late_on = False  # the witnesses of the late PRE_LAUNCH run (Tasks#2022)
         self._next_checkpoint: datetime | None = None
         self._in_flight_at = self._saved_in_flight(saved)
         self._in_flight_seen_at = self._saved_time(saved, "in_flight_seen_at")
@@ -993,18 +993,21 @@ class _Watch:
             self._group.stop_all()
             self._stream = self._feed = None
 
-    def _late_witnesses(self) -> tuple[str, ...]:
-        """The slow look of the late ``PRE_LAUNCH`` (Tasks#2022), read from the decider's window."""
-        return prelaunch.late_witnesses(self._decider.mode, self._decider.window, self._params)
+    def _late_state(self) -> bool:
+        """The late ``PRE_LAUNCH`` (Tasks#2022), read from the decider's window."""
+        return prelaunch.late_state(self._decider.mode, self._decider.window, self._params)
 
     def _apply_mode(self) -> None:
-        """Stop the running witnesses that the mode does not name and start the ones it names,
-        with the slow look of the late ``PRE_LAUNCH`` (``prelaunch.late_witnesses``) added."""
+        """Stop the running witnesses that the mode does not name and start the ones it names.
+        In the late ``PRE_LAUNCH`` the slow look runs and the clock does not
+        (``prelaunch.witnesses_for``)."""
         if self._stream is None:
             return
-        late = self._late_witnesses()
-        self._late_on = bool(late)
-        wanted = (*self._table.row(self._decider.mode).witnesses, *late)
+        mode = self._decider.mode
+        self._late_on = self._late_state()
+        wanted = prelaunch.witnesses_for(
+            mode, self._table.row(mode).witnesses, self._decider.window, self._params
+        )
         before = set(self._group.running())
         stale = [name for name in before if name not in wanted]
         if stale:
@@ -1122,7 +1125,7 @@ class _Watch:
         if changed:
             self._apply_mode()
             self._checkpoint(self._clock())
-        elif self._stream is not None and bool(self._late_witnesses()) != self._late_on:
+        elif self._stream is not None and self._late_state() != self._late_on:
             self._apply_mode()  # the late state began or ended with no mode change
         if final is not None:
             return _Ending(final.kind, ", ".join(final.signals), final)

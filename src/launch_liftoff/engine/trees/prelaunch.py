@@ -9,13 +9,16 @@ The window is ``-climb_after_s < net - now <= countdown_opens_s``.
 
 The late state (Tasks#2022, changes D17 and D28): the tick is ``climb_after_s`` or more past the
 NET and the newest record status is Go for Launch (``late_watch``). Launch Library often moves the
-NET only after a late liftoff, so the watch goes on looking: the runner starts the slow look
-(``LATE_WITNESSES``, the ``look_slow`` witness of ``HOLD``, one look each ``hold_look_every_s``)
-while the mode is ``PRE_LAUNCH`` and the state holds, and ``late_look_rule`` opens ``COUNTDOWN``
-on a slow look that says yes. A heard countdown opens it too. The ``COUNTDOWN`` tree then counts
-its two minutes and the climb span from the entry (P16), so the two trees cannot loop. Only a
-yes newer than the entry into ``PRE_LAUNCH`` and not older than the late state counts, so the yes
-that opened the last ``COUNTDOWN`` cannot open it again. With any other status nothing changes.
+NET only after a late liftoff, so the watch goes on looking: while the mode is ``PRE_LAUNCH``
+and the state holds, the runner starts the slow look (``LATE_WITNESSES``, the ``look_slow``
+witness of ``HOLD``, one look each ``hold_look_every_s``) and stops the clock witness
+(``LATE_DROPPED``, one read each 2 s), so a long late wait stays inside ``max_model_calls``.
+In that state a hold comes only from the record or from speech. ``late_look_rule`` opens
+``COUNTDOWN`` on a slow look that says yes. A heard countdown opens it too. The ``COUNTDOWN``
+tree then counts its two minutes and the climb span from the entry (P16), so the two trees
+cannot loop. Only a yes newer than the entry into ``PRE_LAUNCH`` and not older than the late
+state counts, so the yes that opened the last ``COUNTDOWN`` cannot open it again. With any other
+status nothing changes.
 
 No liftoff call is possible here (P34): the tree never returns a ``Call``, whatever the window
 holds. The hold exits are U17.
@@ -65,19 +68,21 @@ from launch_liftoff.timeutil import parse_iso
 
 __all__ = [
     "KEEP_LATEST",
+    "LATE_DROPPED",
     "LATE_WITNESSES",
     "TREE_NAME",
     "compose",
     "heard_countdown_rule",
     "late_look_rule",
+    "late_state",
     "late_watch",
-    "late_witnesses",
     "latest_net",
     "net_move_end_rule",
     "now_of",
     "register",
     "status_of",
     "time_rule",
+    "witnesses_for",
 ]
 
 # The tree name the mode table gives the PRE_LAUNCH row (``modes.DEFAULT_ROWS``).
@@ -94,8 +99,10 @@ _STATUS_KEYS = {"record.baseline": "status", "record.status": "new"}
 # limit.
 KEEP_LATEST = tuple(dict.fromkeys((*_NET_KEYS, *_STATUS_KEYS)))
 
-# The witnesses the runner adds to the ``PRE_LAUNCH`` row while ``late_watch`` holds.
+# The witnesses the runner adds to the ``PRE_LAUNCH`` row while ``late_watch`` holds, and the
+# ones it takes out: the clock reads each 2 s, five times the rate of the slow look.
 LATE_WITNESSES = ("look_slow",)
+LATE_DROPPED = ("clock",)
 # What ``late_look_rule`` reads: a look of the slow witness (``witnesses/look.py``; this module
 # cannot import it, the names are compared in a test).
 LOOK_WITNESS = "look"
@@ -175,15 +182,29 @@ def status_of(window: Sequence[Event]) -> str | None:
 
 def late_watch(window: Sequence[Event], params: EngineParams) -> bool:
     """The late state (Tasks#2022): the tick is ``climb_after_s`` or more past the NET and the
-    newest record status is Go for Launch. The runner starts ``LATE_WITNESSES`` in
-    ``PRE_LAUNCH`` while it holds."""
+    newest record status is Go for Launch. The runner changes the witnesses of ``PRE_LAUNCH``
+    while it holds (``witnesses_for``)."""
     return _past_climb_span(window, params) and is_go_for_launch(status_of(window))
 
 
-def late_witnesses(mode: str, window: Sequence[Event], params: EngineParams) -> tuple[str, ...]:
-    """The witnesses the runner adds to those of the mode row: ``LATE_WITNESSES`` in
-    ``PRE_LAUNCH`` while ``late_watch`` holds, else none."""
-    return LATE_WITNESSES if mode == PRE_LAUNCH and late_watch(window, params) else ()
+def late_state(mode: str, window: Sequence[Event], params: EngineParams) -> bool:
+    """True when the mode is ``PRE_LAUNCH`` and ``late_watch`` holds."""
+    return mode == PRE_LAUNCH and late_watch(window, params)
+
+
+def witnesses_for(
+    mode: str, row: Iterable[str], window: Sequence[Event], params: EngineParams
+) -> tuple[str, ...]:
+    """The witnesses to run for ``mode``: the mode row, and in the late state (``late_state``)
+    the row without ``LATE_DROPPED`` and with ``LATE_WITNESSES`` added.
+
+    A witness that stops emits nothing after its stop, and one that starts again is a new one
+    with no memory: the clock pulses ``stopped`` only after it has read the same text for
+    ``clock_still_s``, so neither the stop nor the start gives a hold signal by itself."""
+    if not late_state(mode, window, params):
+        return tuple(row)
+    kept = (name for name in row if name not in LATE_DROPPED)
+    return tuple(dict.fromkeys((*kept, *LATE_WITNESSES)))
 
 
 def heard_countdown_rule(
