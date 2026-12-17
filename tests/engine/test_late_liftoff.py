@@ -289,6 +289,23 @@ def test_a_heard_countdown_in_the_late_state_opens_countdown():
     assert [c.at for c in script.calls(CALL_LIFTOFF)] == [sec(211)]
 
 
+def test_a_count_from_before_the_late_state_opens_nothing_after_the_net_moves_back():
+    # The reviewer's case: in PRE_LAUNCH the record moves the NET back, so the tick is at once in
+    # the late state. A count pulse that arrives then, with a frame time before the start of the
+    # late state, must not open COUNTDOWN: that COUNTDOWN would be no late entry, its two
+    # minutes over, and the trees would loop (a TreeError).
+    script = Script()
+    script.ticks(-200, -100)
+    assert script.mode == PRE_LAUNCH
+    script.net_move(-99, -229)  # the late state starts at -109, ten seconds before the tick
+    assert script.tick(-99) == []
+    assert prelaunch.late_watch(script.decider.window, PARAMS) is True
+    # Inside the decider's late limit (30 s), so the pulse is read, but before -109.
+    assert script.heard(-115) == []
+    assert script.mode == PRE_LAUNCH
+    assert script.heard(-98) == [EnterMode(COUNTDOWN)]  # a count after the start opens it
+
+
 def test_a_heard_countdown_past_the_span_with_a_status_other_than_go_opens_nothing():
     script = Script()
     script.ticks(SPAN, 200)

@@ -238,17 +238,30 @@ def heard_countdown_rule(
     Only a ``countdown`` pulse that is newer than the entry into ``PRE_LAUNCH`` counts: after an
     exit from ``COUNTDOWN`` (P15, time-out) the old pulse can still be in the window and must not
     reopen the mode. A count heard when the tick is past the climb span opens the mode only in the
-    late state (``late_watch``: status Go); with any other status it opens nothing.
+    late state (``late_watch``: status Go), and only a count not older than the start of the late
+    state (``_late_from``), as in ``late_look_rule``. An older count would open a ``COUNTDOWN``
+    that is not a late entry and whose two minutes are over, and the two trees would loop. With
+    any other status it opens nothing.
     """
+    floor = None
+    if _past_climb_span(window, params):
+        if not late_watch(window, params):
+            return []
+        floor = _late_from(window, params)
     heard = any(
         event.pulse.witness == SPEECH
         and event.pulse.kind == COUNTDOWN_KIND
         and (mode.entered_at is None or event.pulse.frame_at > mode.entered_at)
+        and (floor is None or event.pulse.frame_at >= floor)
         for event in window
     )
-    if heard and (not _past_climb_span(window, params) or late_watch(window, params)):
-        return [EnterMode(COUNTDOWN)]
-    return []
+    return [EnterMode(COUNTDOWN)] if heard else []
+
+
+def _late_from(window: Sequence[Event], params: EngineParams) -> datetime | None:
+    """The start of the late state: the NET plus ``climb_after_s``, or None with no NET."""
+    net = latest_net(window)
+    return None if net is None else net + timedelta(seconds=params.climb_after_s)
 
 
 def late_look_rule(
@@ -261,10 +274,9 @@ def late_look_rule(
     the start of the late state (NET plus ``climb_after_s``). No call is made here (P34): the
     ``COUNTDOWN`` tree calls liftoff on two yes looks in a row, as from ``HOLD``.
     """
-    net = latest_net(window)
-    if net is None or not late_watch(window, params):
+    late_from = _late_from(window, params)
+    if late_from is None or not late_watch(window, params):
         return []
-    late_from = net + timedelta(seconds=params.climb_after_s)
     for event in window:
         pulse = event.pulse
         if (
