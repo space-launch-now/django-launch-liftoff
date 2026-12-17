@@ -55,6 +55,7 @@ from launch_liftoff.models import (
     LiftoffWitnessEvent,
 )
 from launch_liftoff.notify import (
+    EVENT_NOTICES_KEY,
     HEARD_KEY,
     REASONS_KEY,
     REPLAY_KEY,
@@ -481,11 +482,16 @@ class WatchRow:
             with transaction.atomic():
                 hold = None
                 if call.kind == CallKind.HOLD:
-                    hold = LiftoffEvent.objects.filter(
-                        detection_id=self.detection_id,
-                        kind=LiftoffEvent.Kind.HOLD,
-                        first_seen_at=call.at,
-                    ).first()
+                    marked = (progress_of(self._row)["extra"].get(EVENT_NOTICES_KEY) or {}).keys()
+                    hold = (
+                        LiftoffEvent.objects.filter(
+                            detection_id=self.detection_id,
+                            kind=LiftoffEvent.Kind.HOLD,
+                            first_seen_at=call.at,
+                        )
+                        .exclude(pk__in=[int(k) for k in marked])
+                        .first()
+                    )
                 stored, _ = LiftoffCall.objects.get_or_create(
                     detection_id=self.detection_id,
                     decider=decider,
@@ -547,9 +553,7 @@ class WatchRow:
                 MODE_CHANGES_KEY: list(mode_changes),
             }
             row.progress = progress
-        event, _ = LiftoffEvent.objects.get_or_create(
-            detection=row, kind=LiftoffEvent.Kind.HOLD, first_seen_at=call.at
-        )
+        event = self._event_row(row, call.at, notice)
         signals = (FROM_THE_RECORD,) if call.from_record else tuple(call.signals)
         evidence = evidence or Evidence()
         return notify_event(
@@ -562,6 +566,21 @@ class WatchRow:
             heard=evidence.heard,
             speech=(evidence.speech_verdict, evidence.speech_note),
             notice=notice,
+        )
+
+    @staticmethod
+    def _event_row(row: LiftoffDetection, at: datetime, notice: str | None) -> LiftoffEvent:
+        """The hold row of one call: found by its frame time and its form (a plain hold, or the
+        ``notice`` that the marker of the watch row names), made when it is not there. A hold and a
+        notice at the same frame time are two rows, so one never takes the other's notice."""
+        named = progress_of(row)["extra"].get(EVENT_NOTICES_KEY) or {}
+        for found in LiftoffEvent.objects.filter(
+            detection=row, kind=LiftoffEvent.Kind.HOLD, first_seen_at=at
+        ).order_by("pk"):
+            if (named.get(str(found.pk)) or None) == notice:
+                return found
+        return LiftoffEvent.objects.create(
+            detection=row, kind=LiftoffEvent.Kind.HOLD, first_seen_at=at
         )
 
     def close_holds(self, now: datetime) -> None:

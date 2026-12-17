@@ -109,7 +109,9 @@ class Decider:
 
     ``start_mode`` makes the decider begin in another mode than the table's start mode, with an
     empty window (a watch that restarts enters the mode it saved). It must be a mode of the
-    table and not a final one.
+    table and not a final one. ``start_calls`` are calls that an earlier run of the watch made and
+    that the mode still needs (an open scrub, Tasks#1862): the decider holds them as returned, so
+    a tree reads them in ``ModeState.calls`` and never returns them again.
 
     A mode change inside ``feed`` takes effect at once: the tree of the new mode runs on the
     same window before ``feed`` returns, so one event can bring a mode change and the call that
@@ -125,6 +127,7 @@ class Decider:
         late_limit_s: float = LATE_LIMIT_S,
         keep_latest: Collection[str] = (),
         start_mode: str | None = None,
+        start_calls: Iterable[Call] = (),
     ) -> None:
         if (
             isinstance(late_limit_s, bool)
@@ -146,8 +149,8 @@ class Decider:
             raise ModeError(f"start_mode {start_mode!r} is unknown or final")
         self._mode = ModeState(table.start if start_mode is None else start_mode)
         self._window: list[Event] = []
-        self._issued: set[tuple] = set()
-        self._calls: list[Call] = []
+        self._calls: list[Call] = list(start_calls)
+        self._issued: set[tuple] = {_call_key(call) for call in self._calls}
         self._dropped: deque[Event] = deque(maxlen=_DROPPED_KEPT)
         self._dropped_count = 0
 

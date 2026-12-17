@@ -207,6 +207,7 @@ SCORE_RULE = "d37-v1"  # the rule version of the scorer (D37)
 STREAM_LOST_OUTCOME = "stream_ended"  # the outcome for a stream that ends
 DECIDER_NAME = "modes"  # the name of the decider whose calls go to the notifier (T2 ``decider``)
 FEEDS_SIGNAL = "feeds:"  # a signal of a call made while a feed was dead or stalled
+SCRUB_OPEN_KEY = "scrub_open"  # ``progress["extra"]["engine"]`` holds a scrub that is not confirmed
 MODEL_CALLS_KEY = "model_calls"  # ``progress["extra"]["engine"]`` holds the model calls so far
 _WIRE_KEEP = (
     240  # pulses kept for each wire: two minutes at two pulses a second, the most one gives
@@ -705,7 +706,7 @@ class _Watch:
         self._deps = replace(deps, vision=_CountedVision(deps.vision, self._model_calls))
         saved_seq = saved.get("seq") if isinstance(saved.get("seq"), int) else 0
         self._table = parts.table
-        self._decider = self._make_decider(parts, saved.get("mode"))
+        self._decider = self._make_decider(parts, saved.get("mode"), saved.get(SCRUB_OPEN_KEY))
         path = event_path
         self._store_events = store_events
         last_seq = max(
@@ -771,14 +772,20 @@ class _Watch:
         return cls._saved_time(saved, "in_flight_at")
 
     @staticmethod
-    def _make_decider(parts: EngineParts, saved_mode: object) -> Decider:
+    def _make_decider(
+        parts: EngineParts, saved_mode: object, saved_scrub: object = None
+    ) -> Decider:
         def build(start: str | None) -> Decider:
+            # A scrub that was open at the last checkpoint stays open (Tasks#1862). Only in HOLD:
+            # any other saved mode never holds one. A state with no key, or a damaged one, loads.
+            open_scrub = scrub.restored_call(saved_scrub) if start == HOLD else None
             return Decider(
                 parts.table,
                 parts.trees,
                 parts.params,
                 keep_latest=parts.keep_latest,
                 start_mode=start,
+                start_calls=(open_scrub,) if open_scrub is not None else (),
             )
 
         if isinstance(saved_mode, str):
@@ -1127,6 +1134,7 @@ class _Watch:
         final: Call | None = None  # the liftoff or scrub call that ends the row
         end: EndWatch | None = None
         changed = False
+        noticed = False  # a scrub notice call came: the open state is saved at once
         failure: _Ending | None = None  # a limit or a tree failure; a liftoff call beats it
         called: list[_Decided] = []  # every call of this batch; the wires are read once drained
         for event in self._intake.drain():
@@ -1167,6 +1175,7 @@ class _Watch:
                             action, self._evidence(action), list(self._mode_changes)
                         )
                     elif action.kind in _NOTICE_CALLS:
+                        noticed = True
                         # A scrub that is not confirmed, or the count on again: a notice of its
                         # own on a hold row (no new column; a marker gives the form).
                         self._row.open_hold(
@@ -1207,8 +1216,11 @@ class _Watch:
         if changed:
             self._apply_mode()
             self._checkpoint(self._clock())
-        elif self._stream is not None and self._wanted() != self._applied:
-            self._apply_mode()  # the late state began or ended with no mode change
+        else:
+            if self._stream is not None and self._wanted() != self._applied:
+                self._apply_mode()  # the late state or an open scrub began or ended
+            if noticed:
+                self._checkpoint(self._clock())
         if final is not None:
             return _Ending(final.kind, ", ".join(final.signals), final)
         if failure is not None:
@@ -1505,6 +1517,9 @@ class _Watch:
             state["in_flight_at"] = iso(self._in_flight_at)
         if self._in_flight_seen_at is not None:
             state["in_flight_seen_at"] = iso(self._in_flight_seen_at)
+        open_scrub = scrub.saved_state(scrub.pending(self._decider.calls))
+        if open_scrub is not None:
+            state[SCRUB_OPEN_KEY] = open_scrub
         if self._calls:
             # Stays beside the ``LiftoffCall`` table: a note of another kind than a ``CallKind``
             # (``wires_blind_exit``) has no row there (see the module docstring).

@@ -59,6 +59,8 @@ __all__ = [
     "pending",
     "pending_call_in_hold",
     "pending_rule",
+    "restored_call",
+    "saved_state",
     "scrub_call",
 ]
 
@@ -146,6 +148,27 @@ def first_called_off(window: Iterable[Event], calls: Sequence[Call]) -> Event | 
     floor = _resumed_floor(calls)
     found = [e for e in window if _is_called_off(e) and (floor is None or e.pulse.frame_at > floor)]
     return min(found, key=lambda e: (e.pulse.frame_at, e.seq), default=None)
+
+
+def saved_state(found: Pending | None) -> dict[str, str] | None:
+    """The open scrub as the runner saves it in the engine state (ISO times only), or None."""
+    if found is None:
+        return None
+    return {"at": iso(found.at), "quote_end": iso(found.quote_end)}
+
+
+def restored_call(saved: object) -> Call | None:
+    """The ``scrub_pending`` call that an open scrub saved by ``saved_state`` stands for, or None
+    when ``saved`` is missing or damaged (an engine state from before Tasks#1862 has none). A
+    restart seeds the decider with it, so the watch still knows that a scrub is not confirmed."""
+    if not isinstance(saved, dict):
+        return None
+    try:
+        at = to_utc(parse_iso(saved["at"]))
+        end = to_utc(parse_iso(saved["quote_end"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return Call(CALL_SCRUB_PENDING, at, (SIGNAL_SPEECH,), {QUOTE_END_KEY: iso(max(end, at))})
 
 
 def _pending_call(first: Event) -> Call:
