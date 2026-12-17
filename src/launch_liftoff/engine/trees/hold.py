@@ -247,11 +247,11 @@ def hold_tree(
     """The decision tree of ``HOLD``: the earliest exit in the window, or ``[]``.
 
     With no scrub open, a called-off read gives ``Call(scrub_pending)`` first (the watch stays in
-    ``HOLD``; a second signal that is already in the window follows it in the same list). Then it returns ``[Call(liftoff), EnterMode(
-    LIFTOFF_CONFIRMED)]`` (a scrub is open and two yes looks in a row show the climb),
-    ``[Call(scrub), EnterMode(SCRUBBED)]`` (a second signal confirms an open scrub),
-    ``[EnterMode(COUNTDOWN)]`` (the count is on again, or a
-    slow look said yes; with a scrub open also ``Call(count_resumed)`` first) or
+    ``HOLD``; a second signal that is already in the window follows it in the same list). Then it
+    returns ``[Call(liftoff), EnterMode(LIFTOFF_CONFIRMED)]`` (a scrub is open and two yes looks
+    in a row show the climb), ``[Call(scrub), EnterMode(SCRUBBED)]`` (a second signal confirms an
+    open scrub), ``[EnterMode(COUNTDOWN)]`` (the count is on again, or a slow look said yes; with a
+    scrub open also ``Call(count_resumed)`` first) or
     ``[EndWatch("net_moved")]``. It returns nothing in any other mode.
     """
     if mode.name != HOLD:

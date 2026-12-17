@@ -1,4 +1,4 @@
-"""The pure rules of a scrub in any mode (Tasks#1862, ``trees/scrub.py``). Every word is invented."""
+"""The pure rules of a scrub in any mode (Tasks#1862, ``trees/scrub.py``). All words are invented."""
 
 from __future__ import annotations
 
