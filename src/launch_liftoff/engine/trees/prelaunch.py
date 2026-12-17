@@ -7,6 +7,16 @@ It opens only while ``now - net < climb_after_s`` (120 s): from that time on the
 tree exits to ``PRE_LAUNCH`` (D17, P17), and a tree that reopened it would loop with that one.
 The window is ``-climb_after_s < net - now <= countdown_opens_s``.
 
+The late state (Tasks#2022, changes D17 and D28): the tick is ``climb_after_s`` or more past the
+NET and the newest record status is Go for Launch (``late_watch``). Launch Library often moves the
+NET only after a late liftoff, so the watch goes on looking: the runner starts the slow look
+(``LATE_WITNESSES``, the ``look_slow`` witness of ``HOLD``, one look each ``hold_look_every_s``)
+while the mode is ``PRE_LAUNCH`` and the state holds, and ``late_look_rule`` opens ``COUNTDOWN``
+on a slow look that says yes. A heard countdown opens it too. The ``COUNTDOWN`` tree then counts
+its two minutes and the climb span from the entry (P16), so the two trees cannot loop. Only a
+yes newer than the entry into ``PRE_LAUNCH`` and not older than the late state counts, so the yes
+that opened the last ``COUNTDOWN`` cannot open it again. With any other status nothing changes.
+
 No liftoff call is possible here (P34): the tree never returns a ``Call``, whatever the window
 holds. The hold exits are U17.
 
@@ -24,7 +34,8 @@ more than 5 minutes away ends the watch in the same ``feed``.
 the look included, never moves it.
 
 What the decider must keep: the record sampler pulses only on a change, so the decider must hold
-the newest NET pulse past its late limit. Build the ``Decider`` with ``keep_latest=KEEP_LATEST``.
+the newest NET pulse and the newest status pulse past its late limit. Build the ``Decider`` with
+``keep_latest=KEEP_LATEST``.
 
 A heard countdown (U21, D13, D19): a speech ``countdown`` pulse opens ``COUNTDOWN`` before the
 time rule; with none heard the time rule still opens it. "The NET at 30 s or a countdown heard,
@@ -33,7 +44,8 @@ the first of the two."
 Joining the hold exits (U17): ``register`` takes ``rules``, tree-shaped functions that run first.
 The first rule that moves the mode ends the run. The order is: the caller's rules (a hold must
 win, it is a stop signal), the NET rule (a NET far away ends the watch, and a stale count must
-not keep it alive), the heard-countdown rule, the time rule (the fallback when nothing was heard).
+not keep it alive), the heard-countdown rule, the late-look rule, the time rule (the fallback
+when nothing was heard).
 """
 
 from __future__ import annotations
@@ -43,22 +55,28 @@ from datetime import datetime, timedelta
 
 from launch_liftoff.engine.actions import Action, EndWatch, EnterMode
 from launch_liftoff.engine.decider import ModeState, Tree
-from launch_liftoff.engine.modes import COUNTDOWN
+from launch_liftoff.engine.modes import COUNTDOWN, PRE_LAUNCH
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event
+from launch_liftoff.engine.statuses import is_go_for_launch
 from launch_liftoff.engine.table import TreeRegistry
 from launch_liftoff.engine.witnesses.speech import COUNTDOWN_KIND, SPEECH
 from launch_liftoff.timeutil import parse_iso
 
 __all__ = [
     "KEEP_LATEST",
+    "LATE_WITNESSES",
     "TREE_NAME",
     "compose",
     "heard_countdown_rule",
+    "late_look_rule",
+    "late_watch",
+    "late_witnesses",
     "latest_net",
     "net_move_end_rule",
     "now_of",
     "register",
+    "status_of",
     "time_rule",
 ]
 
@@ -69,9 +87,21 @@ TREE_NAME = "pre_launch"
 _NET_KEYS = {"record.baseline": "net", "record.net": "new"}
 _MOVE_KIND = "record.net"
 END_NET_MOVED = "net_moved"
+# The pulse kinds that carry the record status, and the key of the value that holds it (U8).
+_STATUS_KEYS = {"record.baseline": "status", "record.status": "new"}
 
-# Pass this to ``Decider(keep_latest=...)``: a NET pulse can be older than the late limit.
-KEEP_LATEST = tuple(_NET_KEYS)
+# Pass this to ``Decider(keep_latest=...)``: a NET or a status pulse can be older than the late
+# limit.
+KEEP_LATEST = tuple(dict.fromkeys((*_NET_KEYS, *_STATUS_KEYS)))
+
+# The witnesses the runner adds to the ``PRE_LAUNCH`` row while ``late_watch`` holds.
+LATE_WITNESSES = ("look_slow",)
+# What ``late_look_rule`` reads: a look of the slow witness (``witnesses/look.py``; this module
+# cannot import it, the names are compared in a test).
+LOOK_WITNESS = "look"
+LOOK_KIND = "look"
+LOOK_YES_KEY = "yes"
+LOOK_SLOW_KEY = "slow"
 
 
 def now_of(window: Sequence[Event]) -> datetime | None:
@@ -124,12 +154,36 @@ def net_move_end_rule(
 
 def _past_climb_span(window: Sequence[Event], params: EngineParams) -> bool:
     """True when the tick is ``climb_after_s`` or more past the NET: ``COUNTDOWN`` exits there
-    (U15, D17), so a tree that opened it would move the mode back and forth inside one event."""
+    (U15, D17), so the time rule never opens it from then on. Only the late state may (see
+    ``late_watch``): its ``COUNTDOWN`` counts its time-out from the entry."""
     now = now_of(window)
     net = latest_net(window)
     if now is None or net is None:
         return False
     return now - net >= timedelta(seconds=params.climb_after_s)
+
+
+def status_of(window: Sequence[Event]) -> str | None:
+    """The status in the newest record pulse that carries one (the raw text), or None."""
+    for event in reversed(window):
+        key = _STATUS_KEYS.get(event.pulse.kind)
+        if key is not None:
+            raw = event.pulse.value.get(key)
+            return raw if isinstance(raw, str) else None
+    return None
+
+
+def late_watch(window: Sequence[Event], params: EngineParams) -> bool:
+    """The late state (Tasks#2022): the tick is ``climb_after_s`` or more past the NET and the
+    newest record status is Go for Launch. The runner starts ``LATE_WITNESSES`` in
+    ``PRE_LAUNCH`` while it holds."""
+    return _past_climb_span(window, params) and is_go_for_launch(status_of(window))
+
+
+def late_witnesses(mode: str, window: Sequence[Event], params: EngineParams) -> tuple[str, ...]:
+    """The witnesses the runner adds to those of the mode row: ``LATE_WITNESSES`` in
+    ``PRE_LAUNCH`` while ``late_watch`` holds, else none."""
+    return LATE_WITNESSES if mode == PRE_LAUNCH and late_watch(window, params) else ()
 
 
 def heard_countdown_rule(
@@ -139,8 +193,8 @@ def heard_countdown_rule(
 
     Only a ``countdown`` pulse that is newer than the entry into ``PRE_LAUNCH`` counts: after an
     exit from ``COUNTDOWN`` (P15, time-out) the old pulse can still be in the window and must not
-    reopen the mode. A count heard when the tick is past the climb span opens nothing, for the
-    reason in ``_past_climb_span``.
+    reopen the mode. A count heard when the tick is past the climb span opens the mode only in the
+    late state (``late_watch``: status Go); with any other status it opens nothing.
     """
     heard = any(
         event.pulse.witness == SPEECH
@@ -148,8 +202,36 @@ def heard_countdown_rule(
         and (mode.entered_at is None or event.pulse.frame_at > mode.entered_at)
         for event in window
     )
-    if heard and not _past_climb_span(window, params):
+    if heard and (not _past_climb_span(window, params) or late_watch(window, params)):
         return [EnterMode(COUNTDOWN)]
+    return []
+
+
+def late_look_rule(
+    window: tuple[Event, ...], mode: ModeState, params: EngineParams
+) -> list[Action]:
+    """``EnterMode(COUNTDOWN)`` in the late state when a slow look says yes (Tasks#2022).
+
+    The look must carry the slow mark, be newer than the entry into ``PRE_LAUNCH`` (strictly: the
+    yes that opened the last ``COUNTDOWN`` is older than the exit from it) and not be older than
+    the start of the late state (NET plus ``climb_after_s``). No call is made here (P34): the
+    ``COUNTDOWN`` tree calls liftoff on two yes looks in a row, as from ``HOLD``.
+    """
+    net = latest_net(window)
+    if net is None or not late_watch(window, params):
+        return []
+    late_from = net + timedelta(seconds=params.climb_after_s)
+    for event in window:
+        pulse = event.pulse
+        if (
+            pulse.witness == LOOK_WITNESS
+            and pulse.kind == LOOK_KIND
+            and pulse.value.get(LOOK_YES_KEY) is True
+            and pulse.value.get(LOOK_SLOW_KEY) is True
+            and pulse.frame_at >= late_from
+            and (mode.entered_at is None or pulse.frame_at > mode.entered_at)
+        ):
+            return [EnterMode(COUNTDOWN)]
     return []
 
 
@@ -190,9 +272,10 @@ def compose(*rules: Tree) -> Tree:
 def register(registry: TreeRegistry, rules: Iterable[Tree] = ()) -> None:
     """Register the ``PRE_LAUNCH`` tree under ``TREE_NAME``.
 
-    ``rules`` run before the NET rule, the heard-countdown rule and the time rule (U17 passes its
-    hold exits here).
+    ``rules`` run before the NET rule, the heard-countdown rule, the late-look rule and the time
+    rule (U17 passes its hold exits here).
     """
     registry.register(
-        TREE_NAME, compose(*rules, net_move_end_rule, heard_countdown_rule, time_rule)
+        TREE_NAME,
+        compose(*rules, net_move_end_rule, heard_countdown_rule, late_look_rule, time_rule),
     )
