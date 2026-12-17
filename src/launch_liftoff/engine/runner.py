@@ -98,6 +98,7 @@ from launch_liftoff.engine.modes import DEFAULT_ROWS, ENDED, HOLD, ModeError
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.persist import WatchRow
 from launch_liftoff.engine.pulses import Event, Pulse, Sequencer
+from launch_liftoff.engine.read_requests import ReadRequester
 from launch_liftoff.engine.registry import WitnessFactory, WitnessRegistry
 from launch_liftoff.engine.speech_read import HeardWord
 from launch_liftoff.engine.spend import SpendMeter
@@ -177,13 +178,6 @@ CALL_COUNT_RESUMED = scrub.CALL_COUNT_RESUMED
 # The calls that open an event row with a notice of their own (a hold row with a marker).
 _NOTICE_CALLS = (CALL_SCRUB_PENDING, CALL_COUNT_RESUMED)
 SCRUB_NOT_CONFIRMED = "Scrub called, not confirmed."  # the start of a no-result detail
-# The reasons of a speech read request: fixed codes, no pulse value and no quote.
-READ_CLOCK_STOPPED = "clock_stopped"
-READ_CLOCK_MISSING = "clock_missing"
-READ_TEXT_CARD = "text_card"
-READ_RECORD_CHANGED = "record_changed"
-READ_NO_LIFTOFF = "no_liftoff"
-_RECORD_CHANGE_KINDS = ("record.net", "record.status")
 _FINAL_CALLS = (CALL_LIFTOFF, CALL_SCRUB)  # the calls that end the row and send its notice
 IN_FLIGHT_LIMIT_DETAIL = "no liftoff call within the limit after In Flight"
 _END_OUTCOMES = {
@@ -729,9 +723,7 @@ class _Watch:
         self._ticker = Ticker()
         self._wires = _WireLog()
         self._read_trigger = ReadTrigger()
-        self._clock_kind: str | None = None  # the newest state of the clock witness
-        self._card_up = False  # the newest text read showed a card
-        self._no_liftoff_asked: set[datetime] = set()  # the NETs that got their read after T-0
+        self._reads = ReadRequester(params)
         self._audio_end: str | None = None  # why the audio ended for good (a feeds note), or None
         self._broadcast_over = False  # the source said that the broadcast ended
         self._calls: list[dict[str, Any]] = []
@@ -1273,47 +1265,10 @@ class _Watch:
 
     def _request_reads(self, pulse: Pulse) -> None:
         """Ask the speech witness for a read at once when another witness sees something strange
-        (Tasks#1862): the clock stops or goes away, a card shows, the Launch Library record
-        changes, or T-0 passes with no liftoff (once for each NET, ``no_liftoff_read_after_s``
-        after it). A request is a hint; the witness reads when new words and the gap allow it. The
-        reason is a fixed code: no pulse value and no quote."""
-        reason = self._read_reason(pulse)
+        (``ReadRequester``)."""
+        reason = self._reads.reason(pulse, self._decider.window)
         if reason is not None:
             self._read_trigger.request(reason)
-
-    def _read_reason(self, pulse: Pulse) -> str | None:
-        witness, kind = pulse.witness, pulse.kind
-        if witness == clock_witness.NAME and kind in (
-            clock_witness.MOVING,
-            clock_witness.STOPPED,
-            clock_witness.NO_CLOCK,
-        ):
-            changed = kind != self._clock_kind
-            self._clock_kind = kind
-            if changed and kind == clock_witness.STOPPED:
-                return READ_CLOCK_STOPPED
-            if changed and kind == clock_witness.NO_CLOCK:
-                return READ_CLOCK_MISSING
-        elif witness == text_witness.NAME and kind == text_witness.KIND:
-            card = (
-                pulse.value.get(scrub.TEXT_SCRUB_CARD_KEY) is True
-                or pulse.value.get(signals.TEXT_HOLD_CARD_KEY) is True
-            )
-            appeared = card and not self._card_up
-            self._card_up = card
-            if appeared:
-                return READ_TEXT_CARD
-        elif witness == signals.RECORD_WITNESS and kind in _RECORD_CHANGE_KINDS:
-            return READ_RECORD_CHANGED
-        elif kind == "tick":
-            net = prelaunch.latest_net(self._decider.window)
-            if net is None:
-                return None
-            due = net + timedelta(seconds=self._params.no_liftoff_read_after_s)
-            if pulse.frame_at >= due and net not in self._no_liftoff_asked:
-                self._no_liftoff_asked.add(net)
-                return READ_NO_LIFTOFF
-        return None
 
     def _note_mode_changes(self, old: str, actions: list[Action], cause: Event) -> None:
         """Keep each mode change that ``actions`` bring (Tasks#1974), from mode ``old``: on the
