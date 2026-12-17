@@ -246,7 +246,6 @@ def acquire(ctx: StepContext) -> Acquisition:
         return check_live(
             stream,
             spec,
-            clock=lambda: max(now, deps.clock()),
             sleep=ctx.sleep,
             max_frame_age=max_age,
             grace=grace,

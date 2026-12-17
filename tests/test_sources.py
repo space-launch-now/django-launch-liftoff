@@ -46,72 +46,60 @@ def live(**over) -> LiveCheck:
 
 
 def test_classify_applies_the_start_time_and_frame_age_tests():
-    now = NET - timedelta(minutes=5)
-    assert classify(live(), SPEC, now, max_frame_age=90).live is True
-    old = classify(live(started_at=NET - timedelta(hours=13)), SPEC, now, max_frame_age=90)
+    assert classify(live(), SPEC, max_frame_age=90).live is True
+    old = classify(live(started_at=NET - timedelta(hours=13)), SPEC, max_frame_age=90)
     assert (old.live, old.status) == (False, "replay")
-    late = classify(live(started_at=NET + timedelta(hours=2)), SPEC, now, max_frame_age=90)
+    late = classify(live(started_at=NET + timedelta(hours=2)), SPEC, max_frame_age=90)
     assert late.status == "replay"
-    stalled = classify(live(newest_frame_age_s=91.0), SPEC, now, max_frame_age=90)
+    stalled = classify(live(newest_frame_age_s=91.0), SPEC, max_frame_age=90)
     assert (stalled.live, stalled.status) == (False, "stalled")
-    assert classify(live(newest_frame_age_s=90.0), SPEC, now, max_frame_age=90).live is True
-    assert classify(live(started_at=None), SPEC, now, max_frame_age=90).status == "replay"
-    assert classify(LiveCheck(live=False), SPEC, now, max_frame_age=90).status == "replay"
+    assert classify(live(newest_frame_age_s=90.0), SPEC, max_frame_age=90).live is True
+    assert classify(live(started_at=None), SPEC, max_frame_age=90).status == "replay"
+    assert classify(LiveCheck(live=False), SPEC, max_frame_age=90).status == "replay"
 
 
-def test_an_upcoming_stream_stays_upcoming_before_at_and_after_net():
-    # Tasks#2022: a webcast can go live after the NET; upcoming is never a failure.
-    up = LiveCheck(live=False, status="upcoming")
-    for offset in (-1, 0, 1, 600, 3 * 3600):
-        check = classify(up, SPEC, NET + timedelta(seconds=offset), max_frame_age=90)
-        assert (check.live, check.status) == (False, "upcoming")
+def test_an_upcoming_stream_stays_upcoming():
+    # Tasks#2022: a webcast can go live after the NET; upcoming is never a failure, so the check
+    # reads no clock at all.
+    check = classify(LiveCheck(live=False, status="upcoming"), SPEC, max_frame_age=90)
+    assert (check.live, check.status) == (False, "upcoming")
 
 
 def test_a_stream_that_starts_late_inside_the_watch_window_is_live():
     # A NET that Launch Library has not moved: the webcast starts 2 h after it, inside a 3 h
     # window. The latest start is NET + 1 h or the window end plus the grace, the later one.
     spec = Rig(timeline()).spec(window_end=NET + timedelta(hours=3))
-    now = NET + timedelta(hours=2, minutes=5)
-    two_h = classify(live(started_at=NET + timedelta(hours=2)), spec, now, max_frame_age=90)
+    two_h = classify(live(started_at=NET + timedelta(hours=2)), spec, max_frame_age=90)
     assert two_h.live is True
     grace = timedelta(minutes=30)
     edge = spec.window_end + grace
-    inside = classify(live(started_at=edge), spec, edge, max_frame_age=90, grace=grace)
+    inside = classify(live(started_at=edge), spec, max_frame_age=90, grace=grace)
     assert inside.live is True
     after = edge + timedelta(seconds=1)
-    past = classify(live(started_at=after), spec, after, max_frame_age=90, grace=grace)
+    past = classify(live(started_at=after), spec, max_frame_age=90, grace=grace)
     assert (past.live, past.status) == (False, "replay")
-    no_grace = classify(live(started_at=after), spec, after, max_frame_age=90)
+    no_grace = classify(live(started_at=after), spec, max_frame_age=90)
     assert no_grace.status == "replay"
 
 
 def test_the_12_hour_lower_limit_still_keeps_out_an_old_stream():
     # A 24/7 stream or an old recording started long before the NET is never live for a watch.
     for started in (NET - timedelta(hours=12, seconds=1), NET - timedelta(days=3)):
-        check = classify(live(started_at=started), SPEC, NET, max_frame_age=90)
+        check = classify(live(started_at=started), SPEC, max_frame_age=90)
         assert (check.live, check.status) == (False, "replay")
-    edge = classify(live(started_at=NET - timedelta(hours=12)), SPEC, NET, max_frame_age=90)
+    edge = classify(live(started_at=NET - timedelta(hours=12)), SPEC, max_frame_age=90)
     assert edge.live is True
 
 
-def test_check_live_returns_an_upcoming_stream_after_net():
-    now = {"t": NET + timedelta(minutes=10)}
+def test_check_live_returns_an_upcoming_stream_with_one_probe():
     stream = FakeStream(live_checks=[LiveCheck(live=False, status="upcoming")])
-    up = check_live(stream, SPEC, clock=lambda: now["t"], sleep=lambda s: None, max_frame_age=90)
+    up = check_live(stream, SPEC, sleep=lambda s: None, max_frame_age=90)
     assert (up.live, up.status) == (False, "upcoming")
     assert stream.live_check_calls == 1  # no second probe for an upcoming stream
 
 
 def probe(stream, **kw):
-    now = {"t": NET - timedelta(minutes=5)}
-    return check_live(
-        stream,
-        SPEC,
-        clock=lambda: now["t"],
-        sleep=lambda s: now.update(t=now["t"] + timedelta(seconds=s)),
-        max_frame_age=90,
-        **kw,
-    )
+    return check_live(stream, SPEC, sleep=lambda s: None, max_frame_age=90, **kw)
 
 
 def test_two_probes_30_seconds_apart_must_advance_30_seconds():

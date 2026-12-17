@@ -51,7 +51,6 @@ def latest_start(spec: LaunchSpec, grace: timedelta = timedelta(0)) -> datetime:
 def classify(
     check: LiveCheck,
     spec: LaunchSpec,
-    now: datetime,
     *,
     max_frame_age: float,
     grace: timedelta = timedelta(0),
@@ -59,9 +58,8 @@ def classify(
     """Apply tests 1, 3 and 4 to one probe. Pure. Returns a LiveCheck.
 
     The result has ``live`` true only when the stream is live. Its ``status`` says why not; an
-    ``upcoming`` stream stays ``upcoming`` at any time. ``grace`` is the module's ``GRACE``: it
-    moves the latest start to the end of the watch. ``now`` is the caller's clock; no test reads
-    it since an upcoming stream after the NET stopped being a failure (Tasks#2022).
+    ``upcoming`` stream stays ``upcoming`` at any time (Tasks#2022), so no test reads the clock.
+    ``grace`` is the module's ``GRACE``: it moves the latest start to the end of the watch.
     """
     if check.status in ("ended", "upcoming", "stalled"):
         return replace(check, live=False)
@@ -99,7 +97,6 @@ def check_live(
     stream: LiveStream,
     spec: LaunchSpec,
     *,
-    clock: Callable[[], datetime],
     sleep: Callable[[float], None],
     max_frame_age: float,
     probe_gap_s: float = PROBE_GAP_S,
@@ -114,7 +111,7 @@ def check_live(
 
     def probe() -> LiveCheck:
         check = stream.live_check()
-        return raise_for(classify(check, spec, clock(), max_frame_age=max_frame_age, grace=grace))
+        return raise_for(classify(check, spec, max_frame_age=max_frame_age, grace=grace))
 
     first = probe()
     if not first.live:
