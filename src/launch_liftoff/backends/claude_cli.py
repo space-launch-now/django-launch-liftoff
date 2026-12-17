@@ -2,6 +2,7 @@
 
 ``ClaudeCliVision`` is the simple development path (one process per call). ``ClaudeCliPool``
 (below) keeps long-lived processes and answers a look in about 1 s; its notes are on the class.
+``ask_claude`` asks the command one text question, with no tool, for a host that reads text.
 
 It proves plumbing, not accuracy: the command is slow (about 7.5 s a call) and its answers differ
 from the API's (Tasks#1865 part 2: they agreed on 50 of 60 looks). Never quote its answers as a
@@ -100,11 +101,13 @@ def read_rule(folder: str) -> str:
     return f"Read(/{path.rstrip('/')}/**)"
 
 
-def _scrub(text: str) -> str:
+def _without_token(text: str) -> str:
     token = os.environ.get(TOKEN_ENV)
-    if token:
-        text = text.replace(token, "<removed>")
-    return _KEY_LIKE.sub("<removed>", text)
+    return text.replace(token, "<removed>") if token else text
+
+
+def _scrub(text: str) -> str:
+    return _KEY_LIKE.sub("<removed>", _without_token(text))
 
 
 @functools.lru_cache(maxsize=1)
@@ -272,6 +275,96 @@ def _own_group() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+def _run(argv: list[str], folder: str, timeout: float) -> str:
+    """Run one ``claude -p`` process in ``folder`` and return its standard output."""
+    try:
+        proc = _start(
+            argv,
+            cwd=folder,
+            env=child_environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        raise VisionError(f"claude command could not start: {type(exc).__name__}") from exc
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill_tree(proc)
+        try:
+            proc.communicate(timeout=KILL_GRACE_S)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            pass
+        raise VisionError(f"claude command timed out after {timeout:g} s") from exc
+    finally:
+        _end_job(proc)
+    if proc.returncode != 0:
+        logger.debug("claude command output: %s", _scrub(err or out or "")[-300:])
+        raise VisionError(
+            f"claude command failed (exit {proc.returncode}); is it signed in, "
+            "and is the account out of room? Run it by hand to see why"
+        )
+    return out
+
+
+def _result_text(output: str) -> str:
+    """The ``result`` text of the command's JSON output (which may sit in a code fence)."""
+    data = extract_json(output)
+    if isinstance(data, list):  # a verbose run prints a list of events; the result is last
+        data = next(
+            (x for x in reversed(data) if isinstance(x, dict) and x.get("type") == "result"),
+            None,
+        )
+    if not isinstance(data, dict):
+        raise VisionError("Unreadable output from the claude command")
+    result = data.get("result")
+    if data.get("is_error"):
+        logger.debug("claude command error result: %s", _scrub(str(result))[:300])
+        raise VisionError("The claude command reported an error; run it by hand to see why")
+    if not isinstance(result, str) or not result.strip():
+        raise VisionError("The claude command returned no text")
+    return result
+
+
+def ask_claude(
+    prompt: str,
+    *,
+    system: str,
+    model: str = DEFAULT_MODEL,
+    command: str | Sequence[str] = DEFAULT_COMMAND,
+    timeout: float = 120.0,
+) -> str:
+    """Ask the ``claude`` command one question and return its answer as text.
+
+    One ``claude -p`` process with no tool at all, in an empty temporary folder. ``prompt`` may
+    hold untrusted text; the child is locked down as in ``ClaudeCliVision``. Every failure raises
+    ``VisionError``.
+    """
+    argv = [
+        *_command_list(command, "ask_claude"),
+        "-p",
+        "--model", model,
+        "--output-format", "json",
+        "--tools", "",
+        "--system-prompt", system,
+        *LOCKDOWN_ARGS,
+        "--disable-slash-commands",
+        "--",  # the prompt is untrusted text: never read it as a flag
+        prompt,
+    ]  # fmt: skip
+    try:
+        with tempfile.TemporaryDirectory(prefix="liftoff-claude-", ignore_cleanup_errors=True) as d:
+            stdout = _run(argv, d, timeout)
+    except (OSError, ValueError) as exc:  # no folder, or a null byte in an argument
+        raise VisionError(f"claude command could not run: {type(exc).__name__}") from exc
+    # An "is not JSON" error quotes the output, so the token leaves the output first.
+    return _result_text(_without_token(stdout))
+
+
 class ClaudeCliVision:
     def __init__(
         self,
@@ -301,10 +394,8 @@ class ClaudeCliVision:
                 with open(path, "wb") as fh:
                     fh.write(image)
                 text = f"{prompt}\n\nThe picture is the file {path}. Read it with the Read tool."
-            stdout = self._run(self._argv(text, d), d)
-        return VisionReply(
-            text=self._result_text(stdout), tokens_in=0, tokens_out=0, model=self.model
-        )
+            stdout = _run(self._argv(text, d), d, self.timeout)
+        return VisionReply(text=_result_text(stdout), tokens_in=0, tokens_out=0, model=self.model)
 
     def _argv(self, text: str, folder: str) -> list[str]:
         return [
@@ -319,59 +410,6 @@ class ClaudeCliVision:
             "--",  # the prompt is untrusted text: never read it as a flag
             text,
         ]  # fmt: skip
-
-    def _run(self, argv: list[str], folder: str) -> str:
-        try:
-            proc = _start(
-                argv,
-                cwd=folder,
-                env=child_environment(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-        except OSError as exc:
-            raise VisionError(f"claude command could not start: {type(exc).__name__}") from exc
-        try:
-            out, err = proc.communicate(timeout=self.timeout)
-        except subprocess.TimeoutExpired as exc:
-            _kill_tree(proc)
-            try:
-                proc.communicate(timeout=KILL_GRACE_S)
-            except (subprocess.TimeoutExpired, OSError, ValueError):
-                pass
-            raise VisionError(f"claude command timed out after {self.timeout:g} s") from exc
-        finally:
-            _end_job(proc)
-        if proc.returncode != 0:
-            logger.debug("claude command output: %s", _scrub((err or out or "")[-300:]))
-            raise VisionError(
-                f"claude command failed (exit {proc.returncode}); is it signed in, "
-                "and is the account out of room? Run it by hand to see why"
-            )
-        return out
-
-    @staticmethod
-    def _result_text(output: str) -> str:
-        """The ``result`` text of the command's JSON output (which may sit in a code fence)."""
-        data = extract_json(output)
-        if isinstance(data, list):  # a verbose run prints a list of events; the result is last
-            data = next(
-                (x for x in reversed(data) if isinstance(x, dict) and x.get("type") == "result"),
-                None,
-            )
-        if not isinstance(data, dict):
-            raise VisionError("Unreadable output from the claude command")
-        result = data.get("result")
-        if data.get("is_error"):
-            logger.debug("claude command error result: %s", _scrub(str(result)[:300]))
-            raise VisionError("The claude command reported an error; run it by hand to see why")
-        if not isinstance(result, str) or not result.strip():
-            raise VisionError("The claude command returned no text")
-        return result
 
 
 # ---- the pool -------------------------------------------------------------------------------

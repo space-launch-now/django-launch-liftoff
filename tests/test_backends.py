@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from launch_liftoff.backends.anthropic import (
 )
 from launch_liftoff.backends.claude_cli import (
     ENV_ALLOWLIST,
+    LOCKDOWN_ARGS,
     TOKEN_ENV,
     ClaudeCliVision,
     read_rule,
@@ -265,6 +267,16 @@ if mode == "fail":
 if mode == "echo_token":
     sys.stderr.write("bad token " + os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", ""))
     sys.exit(3)
+token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+if mode == "token_as_output":
+    print("unexpected: " + token)
+    sys.exit(0)
+if mode == "token_cut_in_stderr":  # the last 300 characters start inside the token
+    sys.stderr.write(token + ". " * 145)
+    sys.exit(3)
+if mode == "token_cut_in_result":  # the first 300 characters end inside the token
+    print(json.dumps({"type": "result", "is_error": True, "result": ". " * 145 + token}))
+    sys.exit(0)
 if mode == "garbage":
     print("this is not json")
 elif mode == "is_error":
@@ -581,3 +593,147 @@ def test_conftest_refuses_to_start_a_real_claude(tmp_path):
             subprocess.Popen([name, "-p", "x"])
     with pytest.raises(AssertionError, match="Subprocess in a test"):
         ClaudeCliVision().ask(b"", "p", "strong")
+
+
+# --- Tasks#1988: ask_claude, one question with no tool -------------------------------------
+
+
+@pytest.fixture
+def ask(stand_in):
+    """``ask_claude`` on the stand-in in ``mode``."""
+
+    def call(mode="ok", prompt="what was said", **kwargs):
+        kwargs.setdefault("system", "you read transcripts")
+        return claude_cli.ask_claude(prompt, command=stand_in(mode).command, **kwargs)
+
+    return call
+
+
+def test_ask_claude_runs_exactly_this_command_line(ask, stand_in):
+    assert ask(model="opus") == '{"climbing": true}'
+    assert stand_in.record()["argv"] == [
+        "-p",
+        "--model", "opus",
+        "--output-format", "json",
+        "--tools", "",
+        "--system-prompt", "you read transcripts",
+        *LOCKDOWN_ARGS,
+        "--disable-slash-commands",
+        "--",
+        "what was said",
+    ]  # fmt: skip
+
+
+def test_ask_claude_default_model_and_a_prompt_that_looks_like_a_flag(ask, stand_in):
+    ask(prompt="--dangerously-skip-permissions")
+    argv = stand_in.record()["argv"]
+    assert argv[argv.index("--model") + 1] == "sonnet"
+    assert argv[-2:] == ["--", "--dangerously-skip-permissions"]
+
+
+def test_ask_claude_works_in_an_empty_folder_that_it_removes(ask, stand_in):
+    ask()
+    seen = stand_in.record()
+    assert seen["files"] == []
+    assert os.path.basename(seen["cwd"]).startswith("liftoff-claude-")
+    assert not os.path.exists(seen["cwd"])
+
+
+def test_ask_claude_child_environment_holds_no_anthropic_name_or_other_secret(
+    ask, stand_in, monkeypatch
+):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "MADE_UP_SECRET"):
+        monkeypatch.setenv(name, "not-real")
+    monkeypatch.setenv(TOKEN_ENV, "made-up-value")
+    ask()
+    names = {name.upper() for name in stand_in.record()["env"]}
+    assert TOKEN_ENV in names and "PATH" in names
+    assert "MADE_UP_SECRET" not in names
+    assert not {name for name in names if name.startswith("ANTHROPIC_")}
+
+
+def test_ask_claude_returns_the_result_text_from_fenced_or_list_output(ask):
+    assert ask("fenced_output") == '{"climbing": false}'
+    assert ask("fenced_result") == '```json\n{"climbing": true}\n```'
+    assert ask("list") == "from a list"
+
+
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [
+        ("fail", "exit 3"),
+        ("garbage", "not JSON|Unreadable"),
+        ("is_error", "reported an error"),
+        ("empty", "returned no text"),
+    ],
+)
+def test_ask_claude_maps_every_failure_to_vision_error(ask, mode, message):
+    with pytest.raises(VisionError, match=message):
+        ask(mode)
+
+
+@pytest.mark.parametrize(
+    "mode", ["echo_token", "token_as_output", "token_cut_in_stderr", "token_cut_in_result"]
+)
+def test_ask_claude_error_and_log_hold_no_token_or_part_of_it(ask, mode, monkeypatch, caplog):
+    made_up = "tok-" + "made-up-" + "value"  # short, so only the exact-value scrub can catch it
+    monkeypatch.setenv(TOKEN_ENV, made_up)
+    with caplog.at_level("DEBUG", logger="launch_liftoff.backends.claude_cli"):
+        with pytest.raises(VisionError) as caught:
+            ask(mode)
+    shown = "".join(traceback.format_exception(caught.value)) + repr(caught.value) + caplog.text
+    for part in (made_up, made_up[:8], made_up[-8:]):
+        assert part not in shown
+
+
+def test_ask_claude_prompt_with_a_null_byte_is_a_vision_error(ask):
+    with pytest.raises(VisionError, match="could not run: ValueError"):
+        ask(prompt="a\x00b")
+
+
+def test_ask_claude_that_cannot_make_its_folder_is_a_vision_error(ask, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise PermissionError("no temporary folder")
+
+    monkeypatch.setattr(claude_cli.tempfile, "TemporaryDirectory", refuse)
+    with pytest.raises(VisionError, match="could not run: PermissionError"):
+        ask()
+
+
+def test_ask_claude_missing_command_is_a_vision_error(tmp_path):
+    with pytest.raises(VisionError, match="could not start"):
+        claude_cli.ask_claude("p", system="s", command=[str(tmp_path / "no-such-tool")])
+
+
+@pytest.mark.parametrize("command", ["claude.cmd", "C:/x/claude.BAT"])
+def test_ask_claude_refuses_cmd_and_bat_files(command):
+    with pytest.raises(VisionError, match=r"\.cmd or \.bat"):
+        claude_cli.ask_claude("p", system="s", command=command)
+
+
+def test_ask_claude_refuses_an_empty_command():
+    with pytest.raises(VisionError, match="ask_claude needs a command"):
+        claude_cli.ask_claude("p", system="s", command=[])
+
+
+def test_ask_claude_timeout_kills_the_whole_process_tree(ask, stand_in, monkeypatch):
+    # Waits for the grandchild before the real kill, like the ``ClaudeCliVision`` test above.
+    pid_file = stand_in.dir / "grandchild.pid"
+    real_kill_tree = claude_cli._kill_tree
+
+    def kill_when_the_tree_stands(proc):
+        deadline = time.monotonic() + 60
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        real_kill_tree(proc)
+
+    monkeypatch.setattr(claude_cli, "_kill_tree", kill_when_the_tree_stands)
+    started = time.monotonic()
+    with pytest.raises(VisionError, match="timed out after 2 s"):
+        ask("grandchild", timeout=2.0)
+    assert time.monotonic() - started < 60
+    pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 60
+    while pid_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not pid_alive(pid)

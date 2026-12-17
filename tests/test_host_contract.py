@@ -80,6 +80,21 @@ HOST_ATTRIBUTES = [
     ("launch_liftoff.engine.statuses", "launch_status_name"),
 ]
 
+# What the released host's ``claude`` reader (``sln_launch_watch/claude_cli.py``) imports from the
+# home modules, private names included. They need not be in ``api``: the next host release asks
+# ``api.ask_claude`` instead (Tasks#1988). Until then, a rename here breaks the host.
+HOST_READER_IMPORTS = [
+    ("launch_liftoff.backends.claude_cli", "DEFAULT_COMMAND"),
+    ("launch_liftoff.backends.claude_cli", "KILL_GRACE_S"),
+    ("launch_liftoff.backends.claude_cli", "LOCKDOWN_ARGS"),
+    ("launch_liftoff.backends.claude_cli", "_kill_tree"),
+    ("launch_liftoff.backends.claude_cli", "_own_group"),
+    ("launch_liftoff.backends.claude_cli", "_scrub"),
+    ("launch_liftoff.backends.claude_cli", "child_environment"),
+    ("launch_liftoff.errors", "VisionError"),
+    ("launch_liftoff.parse", "extract_json"),
+]
+
 # The admin class is not in ``api``: ``launch_liftoff.admin`` needs ``django.contrib.admin``.
 HOST_ADMIN_MODULE = "launch_liftoff.admin"
 
@@ -109,6 +124,24 @@ def test_every_host_attribute_resolves(module, name):
     ("module", "name"), [pair for pair in HOST_IMPORTS if pair[0] != HOST_ADMIN_MODULE]
 )
 def test_the_public_api_exports_each_host_import_as_the_same_object(module, name):
+    assert name in api.__all__
+    assert getattr(api, name) is resolve(module, name)
+
+
+@pytest.mark.parametrize(("module", "name"), HOST_READER_IMPORTS)
+def test_every_import_of_the_released_host_reader_resolves(module, name):
+    assert hasattr(importlib.import_module(module), name)
+
+
+@pytest.mark.parametrize(
+    ("module", "name"),
+    [
+        ("launch_liftoff.backends.claude_cli", "DEFAULT_COMMAND"),
+        ("launch_liftoff.backends.claude_cli", "ask_claude"),
+        ("launch_liftoff.errors", "VisionError"),
+    ],
+)
+def test_the_public_api_gives_a_host_all_it_needs_to_ask_claude(module, name):
     assert name in api.__all__
     assert getattr(api, name) is resolve(module, name)
 
