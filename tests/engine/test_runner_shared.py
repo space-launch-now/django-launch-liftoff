@@ -230,6 +230,43 @@ def test_a_link_added_after_the_net_is_found_by_the_same_watch(live):
     assert link_a.live_check_calls >= 2  # A was asked again after the NET: no dead list
 
 
+def test_a_link_list_that_becomes_empty_is_a_wait_and_a_new_link_is_found(live):
+    # Link A is upcoming after the NET. At NET + 60 s Launch Library empties the link list; at
+    # NET + 150 s it adds link B, which is live. The empty list is a wait, not ``not_live``, and
+    # the same watch opens B.
+    link_a = FakeStream(live_checks=[LiveCheck(live=False, status="upcoming")])
+    link_b = FakeStream(live_checks=[good(started_at=NET + timedelta(seconds=120))])
+    source = ByUrl({LINK_A.url: link_a, LINK_B.url: link_b})
+    harness = with_sources(Harness(30), source, streams=(LINK_A,))
+    base = harness.spec_over
+
+    def links(spec, now):
+        spec = base(spec, now)
+        if now >= sec(150):
+            return replace(spec, streams=(LINK_B,))
+        return replace(spec, streams=()) if now >= sec(60) else spec
+
+    harness.spec_over = links
+    harness.on_sleep = lambda h: h.stop.set() if h.now >= sec(300) else None
+
+    result = harness.run()
+
+    row = harness.row()
+    assert result.outcome != "not_live"
+    assert (row.state, row.stream_url) == ("watching", LINK_B.url)
+    assert row.progress["extra"]["svc"].get("dead", []) == []
+
+
+def test_links_that_are_all_dead_still_end_the_watch_not_live(live):
+    replay = FakeStream(live_checks=[good(started_at=NET - timedelta(days=3))])
+    harness = with_sources(Harness(30), ByUrl({LINK_A.url: replay}), streams=(LINK_A,))
+
+    result = harness.run()
+
+    assert result.outcome == "not_live"
+    assert harness.row().progress["extra"]["svc"]["dead"] == [LINK_A.url]
+
+
 @pytest.mark.parametrize(
     ("moved", "started"),
     [

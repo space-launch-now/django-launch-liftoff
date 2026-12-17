@@ -276,7 +276,13 @@ def acquire(ctx: StepContext) -> Acquisition:
             stream.close()
             fail(ref, exc)
 
-    for ref in candidates(spec):
+    refs = candidates(spec)
+    if not refs:
+        # The record held a usable link at the start (``due_watches`` starts no watch without
+        # one), so Launch Library took it away during the wait: wait for a new one, with the
+        # existing ends (Tasks#2022). Links that are all on the dead list still end the watch.
+        return Acquisition(wait_s=UPCOMING_RECHECK_S, detail="no link to try; waiting for one")
+    for ref in refs:
         if ref.url in dead:
             continue
         breaker = breaker_active(ref.kind, now)
