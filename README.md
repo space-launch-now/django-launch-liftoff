@@ -371,6 +371,26 @@ then goes to that notifier with `replay=True`, and `NOTIFY` acts as `live` for t
 replay; with `--keep` the row holds it in `notify_error`. A class or factory result with a
 `close()` is closed at the end.
 
+### One summary of a replay (`--post`)
+
+```
+python manage.py liftoff_replay_events run1.jsonl --post --detection 123 --name "Test Rocket"
+```
+
+Both replay commands take `--post`. The command then prints one message (the run, a summary of the
+replay, and an analysis against the live run) and hands it to the host's poster. `--detection ID`
+names the live run that was replayed; `liftoff_replay_events` without it looks for the row that the
+file name `<key>-a<attempt>.jsonl` names. `--live FILE` takes the live calls from an event file of
+the live run instead of the stored `LiftoffCall` rows. With no row and no `--live`, the message says that the live
+calls are not known. Without `--post` nothing changes.
+
+The poster is host code. Name it in `LAUNCH_LIFTOFF["REPLAY_POSTER"]` (`package.module.function`
+or `package.module:function`; a host setting only, not in the admin). It is called once with the
+`launch_liftoff.replay_report.ReplayReport` and raises when it cannot post.
+`report.message(link_base, clean)` gives the text: `link_base` goes before `/d/sln-liftoff-run`, and
+`clean` escapes the launch name, the signals and the end reason for your channel. The command
+prints the error of a poster and goes on, so keep secrets (a webhook address) out of that text.
+
 ## What a notice carries
 
 `Notification` has these fields at the end, both optional, so a host written for the older shape

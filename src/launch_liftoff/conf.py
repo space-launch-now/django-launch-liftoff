@@ -112,6 +112,9 @@ HOST_ONLY_DEFAULTS: dict[str, Any] = {
     "STREAM_LOST_RETRY_AFTER": timedelta(minutes=2),
     # At most this many such new attempts for one NET (the run of ``stream_ended`` rows). 0 = off.
     "STREAM_LOST_MAX_ATTEMPTS": 3,
+    # The host's function for ``--post`` of the replay commands, as ``package.module.function``
+    # or ``package.module:function``. It takes one ``replay_report.ReplayReport``. Empty = none.
+    "REPLAY_POSTER": "",
 }
 
 
@@ -159,6 +162,8 @@ def _host_only_ok(name: str, value: Any) -> bool:
     """True when a host-only value has the right type and is not negative."""
     if name == "STREAM_LOST_RETRY_AFTER":
         return isinstance(value, timedelta) and value >= timedelta(0)
+    if name == "REPLAY_POSTER":
+        return isinstance(value, str)
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 

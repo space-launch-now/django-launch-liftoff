@@ -903,3 +903,84 @@ def test_two_witnesses_due_at_the_same_simulated_time_wake_in_name_order(monkeyp
             thread.join(5)
     kinds = ["text" if c["prompt"] == text_frame_prompt() else "clock" for c in backend.calls]
     assert kinds[2:] == ["clock", "text"]
+
+
+# --- ``--post``: one summary of the replay to the host poster -----------------------------------
+
+posts: list[object] = []  # what the named poster got
+POSTER = "tests.test_replay_modes.fake_poster"
+
+
+def fake_poster(report):
+    posts.append(report)
+
+
+@pytest.fixture
+def poster(settings):
+    posts.clear()
+    settings.LAUNCH_LIFTOFF = {"REPLAY_POSTER": POSTER}
+
+
+def live_row(calls=(("liftoff", 5),)):
+    row = LiftoffDetection.objects.create(
+        launch_key="test-rocket", attempt=1, state="done", started_at=at(-60)
+    )
+    for seq, (kind, second) in enumerate(calls, start=1):
+        LiftoffCall.objects.create(
+            detection=row,
+            decider="modes",
+            kind=kind,
+            called_at=at(second),
+            decided_at=at(second),
+            decided_seq=seq,
+            live=True,
+        )
+    return row
+
+
+def test_post_posts_one_message_after_the_rows_are_rolled_back(recording, poster):
+    row = live_row()
+
+    text = run(recording, "--post", "--detection", str(row.pk), "--name", "Test Rocket")
+
+    (report,) = posts
+    assert (report.launch, report.attempt, report.detection_id) == ("Test Rocket", 1, row.pk)
+    assert [(c.kind, c.at, c.signals) for c in report.calls] == [("liftoff", LIFTOFF_AT, ("look",))]
+    assert (report.final_mode, report.end_reason) == ("LIFTOFF_CONFIRMED", "liftoff")
+    assert report.events_read > 32 and report.events_dropped == 0
+    message = report.message()
+    assert f"link: /d/sln-liftoff-run?var-run={row.pk}" in message
+    assert "- same: liftoff at 14:00:02 (replay minus live: -3.0 s)" in message
+    assert "stub" not in message  # no word of a model reply
+    assert message in text
+    assert text.splitlines()[-1] == "posted"
+    assert "rows rolled back" in text
+    assert LiftoffDetection.objects.count() == 1  # the live row alone
+
+
+def test_post_takes_the_live_calls_from_a_file_and_no_row_by_the_replay_key(
+    recording, poster, tmp_path
+):
+    live_row()  # the replay below has the same key: it must not be taken
+    events = tmp_path / "live.jsonl"
+    run(recording, "--events-out", str(events))
+
+    run(recording, "--post", "--key", "test-rocket", "--live", str(events))
+
+    (report,) = posts
+    assert (report.detection_id, report.attempt, report.launch) == (None, None, "Replay")
+    assert report.live_calls == report.calls
+
+
+def test_a_bad_live_file_stops_post_before_the_replay_runs(recording, poster, tmp_path):
+    with pytest.raises(CommandError, match="--live: cannot read"):
+        run(recording, "--post", "--live", str(tmp_path / "none.jsonl"))
+    assert made == [] and posts == []
+
+
+def test_without_post_the_replay_prints_no_summary_and_posts_nothing(recording, poster, slow_looks):
+    plain = run(recording)
+
+    assert run(recording, "--detection", "1", "--live", "none.jsonl") == plain
+    assert "Replay summary" not in plain
+    assert posts == []
