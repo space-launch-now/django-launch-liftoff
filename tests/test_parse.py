@@ -74,6 +74,10 @@ def test_scrub_card_must_be_true():
         ("-00:00:10", -10, "T-00:00:10"),
         (-90, -90, "T-00:01:30"),
         (7, 7, "T+00:00:07"),
+        ("T-MINUS 00:01:03", -63, "T-00:01:03"),
+        ("t minus 1:03", -63, "T-00:01:03"),
+        ("T-PLUS 00:00:05", 5, "T+00:00:05"),
+        ("T-MINUS -00:00:10", -10, "T-00:00:10"),
     ],
 )
 def test_the_clock_of_a_frame_is_read(value, seconds, text):

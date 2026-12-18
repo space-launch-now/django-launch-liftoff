@@ -18,7 +18,14 @@ from launch_liftoff.errors import VisionError
 from launch_liftoff.types import TILE_STATES, ClockReading, SpeechCall, TileReading, TileState
 
 _FENCE = re.compile(r"```(?:json|JSON)?\s*(.*?)```", re.DOTALL)
-_CLOCK = re.compile(r"^\s*(?:T\s*)?([+\-\u2212\u2013])\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$", re.I)
+_CLOCK = re.compile(
+    r"^\s*(?:T\s*)?"
+    # The sign: the word MINUS or PLUS, which wins over a dash beside it, or a sign alone.
+    r"(?:(?:[+\-\u2212\u2013]\s*)?(MINUS|PLUS)(?:\s*[+\-\u2212\u2013])?"
+    r"|([+\-\u2212\u2013]))"
+    r"\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$",
+    re.I,
+)
 
 
 def extract_json(text: str) -> Any:
@@ -42,7 +49,8 @@ def extract_json(text: str) -> Any:
 
 
 def _read_clock(value: Any) -> ClockReading | None:
-    """Read ``T-00:03:12``, ``T+00:00:05``, ``-3:12`` or a signed integer of seconds."""
+    """Read ``T-00:03:12``, ``T-MINUS 00:03:12``, ``T+00:00:05``, ``-3:12`` or a signed integer
+    of seconds."""
     if value is None or value is False or value == "":
         return None
     if isinstance(value, bool):
@@ -57,13 +65,13 @@ def _read_clock(value: Any) -> ClockReading | None:
     match = _CLOCK.match(value)
     if not match:
         return None
-    sign, first, second, third = match.groups()
+    word, symbol, first, second, third = match.groups()
     if third is None:  # MM:SS
         hours, minutes, secs = 0, int(first), int(second)
     else:
         hours, minutes, secs = int(first), int(second), int(third)
     total = hours * 3600 + minutes * 60 + secs
-    minus = sign != "+"
+    minus = word.upper() == "MINUS" if word else symbol != "+"
     text = f"T{'-' if minus else '+'}{hours:02d}:{minutes:02d}:{secs:02d}"
     return ClockReading(-total if minus else total, text)
 

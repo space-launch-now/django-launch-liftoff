@@ -23,15 +23,20 @@ STATE_VOCABULARY = """Tile states (use exactly one word per tile):
 - flying: the rocket is well above the pad, in flight.
 When you are unsure whether the rocket has moved, call it "ignition", not "rising"."""
 
-_CLOCK_RULES = """Clocks: list every clock on the tile, each with its text copied as shown and its kind:
-- "countdown": the clock that counts down to liftoff and up after it. It shows T- or a minus sign
-  before liftoff and T+ or a plus sign after, whatever its label (for example -00:00:10 or
-  T+00:00:05). One clock with such a sign is the countdown.
+_CLOCK_RULES = """\
+Clocks: list every clock on the tile, each with its text and its kind:
+- "countdown": the webcast's clock that counts to liftoff and up after it, often on the launch
+  timeline near the bottom. It shows T- or a minus sign before liftoff and T+ or a plus sign after,
+  whatever its label. One clock with such a sign is the countdown. A pause or hold mark beside a
+  clock means the count is held: that clock is the countdown, and a different clock that still runs
+  is "planned_t0". Write the countdown with its sign, T- before liftoff and T+ after, also when the
+  screen shows the sign only as a label or not at all (for example T-00:00:10).
 - "wall": a time-of-day clock (UTC or local).
-- "planned_t0": the planned time of T-0 or liftoff.
+- "planned_t0": the planned T-0 time, or a second timer to the planned liftoff, often in a corner
+  or a banner.
 - "other": any other clock.
-Never add a sign or a T that the screen does not show. When two clocks could be the countdown and
-you cannot tell which, call neither "countdown". If no clock shows, use []. Never guess a clock.
+Copy the text of these other clocks as shown. When you cannot tell which clock is the countdown,
+call none "countdown". If no clock shows, use []. Never guess a clock.
 The clocks are only a note: decide the state from the picture, never from the clock."""
 
 

@@ -22,11 +22,18 @@ def test_the_frame_prompt_asks_for_every_clock_and_its_kind():
     for kind in ('"countdown"', '"wall"', '"planned_t0"', '"other"'):
         assert kind in flat
     assert '"clocks": [' in flat
-    assert 'call neither "countdown"' in flat
-    # A lone clock with a sign is the countdown, whatever its label; a sign is never added,
-    # so a time of day stays without one and the parser drops it.
-    assert 'One clock with such a sign is the countdown' in flat
-    assert "Never add a sign or a T that the screen does not show" in flat
+    assert 'call none "countdown"' in flat
+
+
+def test_the_frame_prompt_keeps_a_held_countdown_apart_from_a_timer_that_runs_on():
+    flat = " ".join(prompts.fast_frame_prompt().split())
+    # A held countdown can show a pause mark and drop its sign; it is still the countdown.
+    assert "A pause or hold mark beside a clock means the count is held" in flat
+    assert "Write the countdown with its sign, T- before liftoff and T+ after" in flat
+    assert "One clock with such a sign is the countdown" in flat
+    assert "a second timer to the planned liftoff" in flat
+    assert 'a different clock that still runs is "planned_t0"' in flat
+    assert "Copy the text of these other clocks as shown" in flat
 
 
 def test_the_frame_prompt_asks_for_no_card_answer_because_the_clock_witness_drops_it():
