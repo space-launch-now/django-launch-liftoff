@@ -277,12 +277,33 @@ def read_live_calls(
 
 @dataclass(frozen=True)
 class LiveRun:
-    """What is known of the live run. ``calls`` is None when its row was not read."""
+    """What is known of the live run. ``calls`` is None when they are not known: its row was not
+    read, or the row does not hold the calls of the whole run (see ``_stored_calls``)."""
 
     detection_id: int | None = None
     launch_key: str | None = None
     attempt: int | None = None
     calls: tuple[ReplayCall, ...] | None = None
+
+
+def _stored_calls(
+    row: LiftoffDetection, note: Callable[[str], None]
+) -> tuple[ReplayCall, ...] | None:
+    """The live calls that ``row`` holds. None, with a note, when they are not the calls of the
+    whole run: the run has not ended, or it ended with a call that was not stored."""
+    unknown = f"the stored calls are not known: detection {row.pk}"
+    if row.state == LiftoffDetection.State.WATCHING:
+        note(f"{unknown} is still watching")
+        return None
+    calls = tuple(
+        ReplayCall(c.kind, c.called_at, tuple(c.signals), c.level)
+        for c in row.calls_made.filter(live=True).order_by("called_at", "decided_seq")
+    )
+    with_a_call = (LiftoffDetection.Outcome.LIFTOFF, LiftoffDetection.Outcome.SCRUB)
+    if not calls and row.outcome in with_a_call:
+        note(f"{unknown} ended with {row.outcome} but has no call row")
+        return None
+    return calls
 
 
 def find_live_run(
@@ -300,13 +321,10 @@ def find_live_run(
     else:
         return LiveRun()
     try:
-        row = LiftoffDetection.objects.filter(**wanted).only("launch_key", "attempt").first()
+        columns = ("launch_key", "attempt", "state", "outcome")
+        row = LiftoffDetection.objects.filter(**wanted).only(*columns).first()
         if row is not None:
-            calls = tuple(
-                ReplayCall(c.kind, c.called_at, tuple(c.signals), c.level)
-                for c in row.calls_made.filter(live=True).order_by("called_at", "decided_seq")
-            )
-            return LiveRun(row.pk, row.launch_key, row.attempt, calls)
+            return LiveRun(row.pk, row.launch_key, row.attempt, _stored_calls(row, note))
         if detection_id is not None:
             note(f"no detection {detection_id} in the database")
     except Exception as exc:  # the error text could hold a host name or a password

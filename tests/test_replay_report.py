@@ -153,6 +153,44 @@ def test_a_detection_that_is_not_in_the_database_is_noted(tmp_path, poster):
     assert (posted[0].detection_id, posted[0].live_calls) == (99, None)
 
 
+NOT_KNOWN = "The live calls are not known, so nothing is compared."
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("columns", "calls", "why"),
+    [
+        ({"state": "watching"}, [], "is still watching"),
+        ({"state": "watching"}, [("hold", 10)], "is still watching"),
+        ({"outcome": "liftoff"}, [], "ended with liftoff but has no call row"),
+        ({"outcome": "scrub"}, [], "ended with scrub but has no call row"),
+    ],
+)
+def test_a_row_without_the_whole_live_run_has_no_known_calls(tmp_path, poster, columns, calls, why):
+    row = detection(calls=calls, **columns)
+
+    _, err = run(events_file(tmp_path, said(20, "liftoff")), "--post", "--detection", str(row.pk))
+
+    (report,) = posted
+    assert (report.detection_id, report.live_calls) == (row.pk, None)
+    assert f"note: the stored calls are not known: detection {row.pk} {why}" in err
+    assert analysis(report) == [NOT_KNOWN]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("outcome", ["window_closed", "stream_ended", "net_moved"])
+def test_a_finished_row_with_another_outcome_and_no_calls_made_no_call(tmp_path, poster, outcome):
+    row = detection(outcome=outcome)
+
+    _, err = run(events_file(tmp_path, said(1)), "--post", "--detection", str(row.pk))
+
+    assert posted[0].live_calls == ()
+    assert "not known" not in err
+    assert analysis(posted[0])[0] == (
+        "The replay did not change the result (no liftoff and no scrub)."
+    )
+
+
 def test_a_database_error_does_not_fail_the_replay(tmp_path, poster, monkeypatch):
     def fail(*args, **kwargs):
         raise OperationalError("host=db.invalid password=hidden")

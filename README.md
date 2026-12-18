@@ -381,8 +381,9 @@ Both replay commands take `--post`. The command then prints one message (the run
 replay, and an analysis against the live run) and hands it to the host's poster. `--detection ID`
 names the live run that was replayed; `liftoff_replay_events` without it looks for the row that the
 file name `<key>-a<attempt>.jsonl` names. `--live FILE` takes the live calls from an event file of
-the live run instead of the stored `LiftoffCall` rows. With no row and no `--live`, the message says that the live
-calls are not known. Without `--post` nothing changes.
+the live run instead of the stored `LiftoffCall` rows. Without `--live`, the message says that the live
+calls are not known when there is no row, when the row is still `watching`, or when its outcome is
+`liftoff` or `scrub` and it has no `LiftoffCall` row. Without `--post` nothing changes.
 
 The poster is host code. Name it in `LAUNCH_LIFTOFF["REPLAY_POSTER"]` (`package.module.function`
 or `package.module:function`; a host setting only, not in the admin). It is called once with the
