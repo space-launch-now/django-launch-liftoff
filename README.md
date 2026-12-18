@@ -384,7 +384,7 @@ names the live run that was replayed; `liftoff_replay_events` without it looks f
 file name `<key>-a<attempt>.jsonl` names. `--live FILE` takes the live calls from an event file of
 the live run instead of the stored `LiftoffCall` rows. Without `--live`, the message says that the live
 calls are not known when there is no row, when the row is still `watching`, or when its outcome is
-`liftoff` or `scrub` and it has no `LiftoffCall` row. Without `--post` nothing changes.
+`liftoff` or `scrub` and it has no `LiftoffCall` row of that kind. Without `--post` nothing changes.
 
 The poster is host code. Name it in `LAUNCH_LIFTOFF["REPLAY_POSTER"]` (`package.module.function`
 or `package.module:function`; a host setting only, not in the admin). It is called once with the

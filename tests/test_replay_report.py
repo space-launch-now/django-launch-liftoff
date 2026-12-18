@@ -162,8 +162,10 @@ NOT_KNOWN = "The live calls are not known, so nothing is compared."
     [
         ({"state": "watching"}, [], "is still watching"),
         ({"state": "watching"}, [("hold", 10)], "is still watching"),
-        ({"outcome": "liftoff"}, [], "ended with liftoff but has no call row"),
-        ({"outcome": "scrub"}, [], "ended with scrub but has no call row"),
+        ({"outcome": "liftoff"}, [], "ended with liftoff but has no liftoff call row"),
+        ({"outcome": "scrub"}, [], "ended with scrub but has no scrub call row"),
+        ({"outcome": "liftoff"}, [("hold", 10)], "ended with liftoff but has no liftoff call row"),
+        ({"outcome": "scrub"}, [("hold", 10)], "ended with scrub but has no scrub call row"),
     ],
 )
 def test_a_row_without_the_whole_live_run_has_no_known_calls(tmp_path, poster, columns, calls, why):

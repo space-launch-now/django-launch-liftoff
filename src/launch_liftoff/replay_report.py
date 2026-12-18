@@ -316,8 +316,8 @@ def _stored_calls(
         for c in row.calls_made.filter(live=True).order_by("called_at", "decided_seq")
     )
     with_a_call = (LiftoffDetection.Outcome.LIFTOFF, LiftoffDetection.Outcome.SCRUB)
-    if not calls and row.outcome in with_a_call:
-        note(f"{unknown} ended with {row.outcome} but has no call row")
+    if row.outcome in with_a_call and row.outcome not in {call.kind for call in calls}:
+        note(f"{unknown} ended with {row.outcome} but has no {row.outcome} call row")
         return None
     return calls
 
