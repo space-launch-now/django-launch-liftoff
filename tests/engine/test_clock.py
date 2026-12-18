@@ -119,7 +119,7 @@ def test_a_clock_that_counts_down_gives_moving_each_read():
     assert all(p.witness == NAME == "clock" for p in out)
 
 
-def test_the_same_text_for_three_seconds_gives_one_stopped_then_moving_when_it_changes():
+def test_the_same_text_for_three_seconds_gives_one_stopped_then_moving_when_it_runs_again():
     rig = Rig()
     out = [rig.read(sec, text) for sec, text in [(0, "T-00:00:28"), (2, "T-00:00:28")]]
     assert states(out) == [MOVING, MOVING]  # 2 s of the same text is not enough
@@ -129,8 +129,9 @@ def test_the_same_text_for_three_seconds_gives_one_stopped_then_moving_when_it_c
     # The text goes on standing: one stopped pulse, then nothing.
     assert rig.read(6, "T-00:00:28") is None
     assert rig.read(8, "T-00:00:28") is None
-    # It changes: moving again, at once.
-    assert rig.read(10, "T-00:00:27").kind == MOVING
+    # One new text is not yet a running clock; the second change is.
+    assert rig.read(10, "T-00:00:27") is None
+    assert rig.read(12, "T-00:00:25").kind == MOVING
 
 
 def test_stopped_comes_at_exactly_three_seconds_not_before():
@@ -192,8 +193,34 @@ def test_a_new_text_after_a_gap_is_a_restart():
     rig.read(0, "T-00:00:28")
     assert rig.read(4, "T-00:00:28").kind == STOPPED
     rig.read(6, None)
-    moved = rig.read(8, "T-00:00:27")
+    assert rig.read(8, "T-00:00:27") is None
+    rig.read(10, None)
+    moved = rig.read(12, "T-00:00:23")
     assert (moved.kind, moved.value) == (MOVING, {"restarted_at": iso(at(8))})
+
+
+def test_a_countdown_that_is_set_back_and_stands_is_no_restart():
+    # A recycle: a new text that stands still. "moving" here would end the hold, and the next
+    # "stopped" would send a second hold notice for the same hold.
+    rig = Rig()
+    rig.read(0, "T-00:00:28")
+    assert rig.read(4, "T-00:00:28").kind == STOPPED
+    assert [rig.read(sec, "T-00:15:00") for sec in (6, 8, 10, 12, 20)] == [None] * 5
+    # It starts later: the restart is the first change from the text that stood.
+    assert rig.read(22, "T-00:14:58") is None
+    moved = rig.read(24, "T-00:14:56")
+    assert (moved.kind, moved.value) == (MOVING, {"restarted_at": iso(at(22))})
+
+
+def test_one_wrong_read_of_a_stopped_countdown_is_no_restart():
+    rig = Rig()
+    rig.read(0, "T-00:00:28")
+    assert rig.read(4, "T-00:00:28").kind == STOPPED
+    assert rig.read(6, "T-00:00:23") is None
+    assert rig.read(8, "T-00:00:28") is None
+    # The wrong read is forgotten: a later new text is again a first change.
+    assert rig.read(10, "T-00:00:27") is None
+    assert rig.read(12, "T-00:00:28") is None
 
 
 def test_the_clock_counting_up_after_liftoff_is_moving():
@@ -208,7 +235,7 @@ def test_moving_after_a_stop_gives_the_time_of_the_restart_on_each_later_read():
     assert rig.read(0, "T-00:00:28").value == {}
     assert rig.read(4, "T-00:00:28").kind == STOPPED
     restart = {"restarted_at": iso(at(6))}
-    assert rig.read(6, "T-00:00:27").value == restart
+    assert rig.read(6, "T-00:00:27") is None
     assert rig.read(8, "T-00:00:25").value == restart
     assert rig.read(10, None).value == {}  # no clock: nothing to say about it
     assert rig.read(12, "T-00:00:21").value == restart
@@ -219,7 +246,7 @@ def test_moving_after_a_stop_gives_the_time_of_the_restart_on_each_later_read():
 
 def test_no_pulse_holds_a_clock_value():
     rig = Rig(replies=())
-    texts = ["T-00:00:28", "T-00:00:28", "T-00:00:28", "T-00:00:27", None, "bad"]
+    texts = ["T-00:00:28", "T-00:00:28", "T-00:00:28", "T-00:00:27", "T-00:00:25", None, "bad"]
     out = [rig.read(2 * i, text) for i, text in enumerate(texts)]
     pulses = [p for p in out if p is not None]
     assert STOPPED in states(pulses) and NO_CLOCK in states(pulses)
@@ -336,7 +363,8 @@ def test_the_tracker_returns_the_state_for_each_read():
     assert tracker.observe("T-00:00:10", at(4)) is None
     assert tracker.observe(None, at(5)) == NO_CLOCK
     assert tracker.observe("T-00:00:10", at(6)) is None
-    assert tracker.observe("T-00:00:09", at(7)) == MOVING
+    assert tracker.observe("T-00:00:09", at(7)) is None
+    assert tracker.observe("T-00:00:07", at(9)) == MOVING
     assert tracker.restarted_at == at(7)
 
 
