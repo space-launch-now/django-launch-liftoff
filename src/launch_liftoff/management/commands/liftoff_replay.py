@@ -85,12 +85,7 @@ from launch_liftoff.types import (
     VisionReply,
 )
 
-# The witnesses a replay runs. ``stream_live`` is not here: a recording has no live stream. The
-# speech witness is not here: a recording has no audio (and the witness is not changed without
-# an audio replay). The clock, text and wire witnesses poll on a timer
-# (``stop.wait(every_s)``); ``_drive`` gives them the simulated clock for it.
 LOOK_WITNESSES = ("look", "look_slow")
-REPLAYED_WITNESSES = (*LOOK_WITNESSES, "clock", "text", "light", "motion")
 # Every witness a live watch can run (``default_witnesses``): the replay summary names each one
 # that did not run.
 LIVE_WITNESSES = (
@@ -103,6 +98,15 @@ LIVE_WITNESSES = (
     MOTION,
     SPEECH,
 )
+# The witnesses a replay never runs, each with its reason. (The speech witness is not changed
+# without an audio replay.)
+NEVER_REPLAYED = {
+    stream_live_witness.NAME: "a recording has no live stream",
+    SPEECH: "a recording has no audio",
+}
+# The witnesses a replay runs. The clock, text and wire witnesses poll on a timer
+# (``stop.wait(every_s)``); ``_drive`` gives them the simulated clock for it.
+REPLAYED_WITNESSES = tuple(name for name in LIVE_WITNESSES if name not in NEVER_REPLAYED)
 STOP_POLL_S = 0.05  # real seconds between two looks of a sleeping witness at its stop flag
 _wall = time.perf_counter  # the real-time clock that times a look; a test replaces it
 SETTLE_TIMEOUT_S = 600.0  # real seconds to wait for one look; longer than the claude command's own
@@ -623,10 +627,8 @@ def _witnesses_run(choice: str) -> tuple[tuple[str, ...], str]:
     for name in LIVE_WITNESSES:
         if name in run:
             continue
-        if name == stream_live_witness.NAME:
-            reason = "a recording has no live stream"
-        elif name == SPEECH:
-            reason = "a recording has no audio"
+        if name in NEVER_REPLAYED:
+            reason = NEVER_REPLAYED[name]
         elif name in chosen:
             reason = "the wires extra is not installed"
         else:
