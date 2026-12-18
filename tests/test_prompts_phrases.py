@@ -13,6 +13,16 @@ def test_the_frame_prompt_carries_the_vocabulary_and_the_unsure_rule():
     flat = " ".join(text.split())
     assert "never from the clock" in flat  # the clock is a note, not a deciding input
     assert "replay, a render or an animation" in flat
+    assert "Never guess a clock" in flat
+
+
+def test_the_frame_prompt_asks_for_every_clock_and_its_kind():
+    flat = " ".join(prompts.fast_frame_prompt().split())
+    assert "list every clock" in flat
+    for kind in ('"countdown"', '"wall"', '"planned_t0"', '"other"'):
+        assert kind in flat
+    assert '"clocks": [' in flat
+    assert 'call none of them "countdown"' in flat
 
 
 def test_the_frame_prompt_asks_for_no_card_answer_because_the_clock_witness_drops_it():

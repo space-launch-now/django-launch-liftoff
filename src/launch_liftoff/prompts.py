@@ -23,9 +23,15 @@ STATE_VOCABULARY = """Tile states (use exactly one word per tile):
 - flying: the rocket is well above the pad, in flight.
 When you are unsure whether the rocket has moved, call it "ignition", not "rising"."""
 
-_CLOCK_RULES = """Clock: if the webcast shows a launch clock on the tile (for example T-00:00:10 or
-T+00:00:05), read it as text with its sign. If no clock shows, use null. Never guess a clock.
-The clock is only a note: decide the state from the picture, never from the clock."""
+_CLOCK_RULES = """Clocks: list every clock on the tile, each with its text as shown and its kind:
+- "countdown": the launch countdown, T- before liftoff and T+ after. Keep its sign, for example
+  T-00:00:10 or T+00:00:05.
+- "wall": a time-of-day clock (UTC or local).
+- "planned_t0": the planned T-0 or launch time.
+- "other": any other clock, or you cannot tell.
+When you cannot tell which clock is the countdown, call none of them "countdown". If no clock
+shows, use []. Never guess a clock.
+The clocks are only a note: decide the state from the picture, never from the clock."""
 
 
 def fast_frame_prompt() -> str:
@@ -34,7 +40,7 @@ def fast_frame_prompt() -> str:
         "You read one frame of a rocket launch webcast.\n"
         f"{STATE_VOCABULARY}\n{_CLOCK_RULES}\n"
         'Answer with JSON only, no other text: {"tiles": [{"tile": 1, "state": "<state>", '
-        '"clock": "T-00:00:10" or null}]}'
+        '"clocks": [{"text": "T-00:00:10", "kind": "countdown"}]}]}'
     )
 
 

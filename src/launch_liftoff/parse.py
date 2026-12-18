@@ -2,7 +2,8 @@
 
 ``parse_frame`` reads the one-frame reply of ``prompts.fast_frame_prompt`` (the clock witness) and
 of ``engine.prompts_text.text_frame_prompt`` (the text witness); the card fields (``overlay_text``,
-``scrub_card``, ``hold_card``) are optional and read as empty or false when missing.
+``scrub_card``, ``hold_card``) are optional and read as empty or false when missing. Its ``clock``
+is the launch countdown only (``_countdown_clock``).
 ``parse_speech_call`` reads the reply of ``prompts.transcript_prompt``.
 """
 
@@ -67,6 +68,26 @@ def _read_clock(value: Any) -> ClockReading | None:
     return ClockReading(-total if minus else total, text)
 
 
+def _countdown_clock(entry: dict[str, Any]) -> ClockReading | None:
+    """The launch countdown of one entry, or None when there is no clear one.
+
+    A ``clocks`` list counts only the clocks of kind ``countdown``; none of them, or two with
+    different texts, is no clock. An entry with no list has one ``clock``: the countdown.
+    """
+    if "clocks" not in entry:
+        return _read_clock(entry.get("clock"))
+    listed = entry["clocks"]
+    if not isinstance(listed, list):
+        return None
+    found: dict[str, ClockReading] = {}
+    for item in listed:
+        if isinstance(item, dict) and str(item.get("kind")).strip().lower() == "countdown":
+            reading = _read_clock(item.get("text"))
+            if reading is not None:
+                found[reading.text] = reading
+    return next(iter(found.values())) if len(found) == 1 else None
+
+
 def _state(value: Any) -> TileState:
     word = str(value or "").strip().lower()
     if word in TILE_STATES:
@@ -115,7 +136,7 @@ def parse_frame(text: str, taken_at: datetime) -> TileReading:
     return TileReading(
         taken_at=taken_at,
         state=_state(chosen.get("state")),
-        clock=_read_clock(chosen.get("clock")),
+        clock=_countdown_clock(chosen),
         overlay_text=_strings(chosen.get("overlay_text")),
         scrub_card=chosen.get("scrub_card") is True,
         hold_card=chosen.get("hold_card") is True,
