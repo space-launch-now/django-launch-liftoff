@@ -383,6 +383,53 @@ def test_clean_is_applied_to_outside_text_only():
     assert message.count("<") == 3
 
 
+# --- The cap on the lines: a host channel cuts a long message from the end -----------------------
+
+
+def call_part(report: ReplayReport) -> list[str]:
+    lines = report.message().splitlines()
+    start = next(i for i, x in enumerate(lines) if x.startswith("Summary")) + 1
+    return lines[start : next(i for i, x in enumerate(lines) if x.startswith("final mode:"))]
+
+
+def test_a_watch_with_many_calls_keeps_the_message_short_and_keeps_the_verdict():
+    replayed = [("hold", 200 * n) for n in range(59)] + [("liftoff", 12000)]
+    live = [("hold", 200 * n + 1) for n in range(59)] + [("liftoff", 12001)]
+    report = report_of(replayed, live)
+
+    message = report.message("https://grafana.invalid")
+
+    assert len(message) < 2000
+    assert "The replay did not change the result (liftoff at 17:20:00)." in message.splitlines()
+    assert len(call_part(report)) == 13
+    assert call_part(report)[-1] == "- and 48 more"
+    assert len(analysis(report)) == 14  # the verdict, 12 compared calls and the count
+    assert analysis(report)[-1] == "- and 48 more"
+
+
+def test_twelve_lines_are_all_shown():
+    calls = [("hold", 200 * n) for n in range(12)]
+    report = report_of(calls, calls)
+
+    assert len(call_part(report)) == 12
+    assert len(analysis(report)) == 13
+    assert "more" not in report.message()
+
+
+def test_the_cap_keeps_new_and_missing_calls_before_same_ones_in_time_order():
+    same = [("hold", 200 * n) for n in range(20)]
+    report = report_of([*same, ("hold", 9000)], [*same, ("hold", 8000)])
+
+    lines = analysis(report)[1:]
+
+    assert [x.split(":")[0] for x in lines[:-1]] == ["- same"] * 10 + ["- missing", "- new"]
+    assert lines[0] == "- same: hold at 14:00:00 (replay minus live: +0.0 s)"
+    assert lines[9] == "- same: hold at 14:30:00 (replay minus live: +0.0 s)"
+    assert lines[10] == "- missing: hold at 16:13:20 (live only)"
+    assert lines[11] == "- new: hold at 16:30:00 (in the replay only)"
+    assert lines[12] == "- and 10 more"
+
+
 # --- The end of the watch -----------------------------------------------------------------------
 
 

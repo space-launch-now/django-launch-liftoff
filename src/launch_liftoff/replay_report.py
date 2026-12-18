@@ -34,6 +34,7 @@ from launch_liftoff.models import CallKind, LiftoffCall, LiftoffDetection
 DISTRIBUTION = "django-launch-liftoff"
 RUN_PATH = "/d/sln-liftoff-run?var-run="  # the host's dashboard of one run, after ``link_base``
 MATCH_WINDOW_S = 120.0  # a replay call and a live call of one kind further apart are two calls
+MAX_LINES = 12  # call lines per part: a host channel cuts a long message from the end
 _RESULT_KINDS = (CallKind.LIFTOFF, CallKind.SCRUB)  # the calls that end a watch
 _OPEN_END = "none: the events end with the watch open"
 
@@ -67,7 +68,8 @@ class ReplayReport:
     live_calls: tuple[ReplayCall, ...] | None = None
 
     def message(self, link_base: str = "", clean: Callable[[str], str] = str) -> str:
-        """The plain text of the report. ``link_base`` goes before the path of the run link.
+        """The plain text of the report. The summary and the analysis each show at most
+        ``MAX_LINES`` calls. ``link_base`` goes before the path of the run link.
         ``clean`` is applied to the text from outside the module (the launch name, the signals
         and the end reason), so a host can escape it for its channel."""
         times = [call.at for call in self.calls] or [c.at for c in self.live_calls or ()]
@@ -81,7 +83,7 @@ class ReplayReport:
                 f"module: {self.module_version}",
                 f"link: {link_base.rstrip('/')}{RUN_PATH}{self.detection_id}",
             ]
-        calls = [_summary_line(call, day, clean) for call in self.calls] or ["- no calls"]
+        calls = _capped([_summary_line(call, day, clean) for call in self.calls]) or ["- no calls"]
         return "\n".join(
             [
                 f"TEST (replay) Replay summary: {clean(self.launch)}{attempt}",
@@ -106,6 +108,16 @@ def _time(value: datetime, day: date | None) -> str:
     """``HH:MM:SS`` in UTC, with the date only when it is not the date of the message."""
     utc = value.astimezone(UTC)
     return utc.strftime("%H:%M:%S" if utc.date() == day else "%Y-%m-%d %H:%M:%S")
+
+
+def _capped(lines: list[str], leave_first: list[bool] | None = None) -> list[str]:
+    """At most ``MAX_LINES`` of ``lines``, in their order, then one line that counts the others.
+    The lines that ``leave_first`` marks are the first to be left out."""
+    marked = leave_first or [False] * len(lines)
+    ranked = sorted(range(len(lines)), key=marked.__getitem__)
+    shown = [lines[i] for i in sorted(ranked[:MAX_LINES])]
+    left = len(lines) - len(shown)
+    return [*shown, f"- and {left} more"] if left else shown
 
 
 def _summary_line(call: ReplayCall, day: date | None, clean: Callable[[str], str]) -> str:
@@ -202,8 +214,12 @@ def _analysis(
         return ["The live calls are not known, so nothing is compared."]
     replayed, live = _compared(calls), _compared(live_calls)
     pairs = _pairs(replayed, live)
-    lines = [_compared_line(r, x, day) for r, x in pairs] or ["- no calls to compare"]
-    return [_verdict(replayed, live, pairs, day), *lines]
+    lines = [_compared_line(r, x, day) for r, x in pairs]
+    same = [r is not None and x is not None for r, x in pairs]
+    return [
+        _verdict(replayed, live, pairs, day),
+        *(_capped(lines, same) or ["- no calls to compare"]),
+    ]
 
 
 # --- The replay of the events --------------------------------------------------------------------

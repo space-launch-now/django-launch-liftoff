@@ -389,8 +389,10 @@ The poster is host code. Name it in `LAUNCH_LIFTOFF["REPLAY_POSTER"]` (`package.
 or `package.module:function`; a host setting only, not in the admin). It is called once with the
 `launch_liftoff.replay_report.ReplayReport` and raises when it cannot post.
 `report.message(link_base, clean)` gives the text: `link_base` goes before `/d/sln-liftoff-run`, and
-`clean` escapes the launch name, the signals and the end reason for your channel. The command
-prints the error of a poster and goes on, so keep secrets (a webhook address) out of that text.
+`clean` escapes the launch name, the signals and the end reason for your channel. The message
+shows at most 12 calls of the replay and 12 compared calls (new and missing ones first), each part
+with a count of the rest. The command prints the error of a poster and goes on, so keep secrets
+(a webhook address) out of that text.
 
 ## What a notice carries
 
