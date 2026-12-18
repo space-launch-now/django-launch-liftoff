@@ -215,6 +215,7 @@ def test_in_hold_the_timed_reads_start_at_the_hold_rate(hold, starts):
 HOLD_WORDS = "we are on hold"
 CALL_OFF = "that is it for tonight"
 REPLY_S = 4
+LIMIT_S = 10 + REPLY_S  # one HOLD read period and the reply
 
 
 class Listener:
@@ -274,13 +275,11 @@ def seconds_to_the_call(params):
 
 
 def test_called_off_words_in_hold_are_called_within_one_hold_read_and_the_reply():
-    params = EngineParams()
-
-    assert seconds_to_the_call(params) <= params.speech_hold_read_s + REPLY_S
+    assert seconds_to_the_call(EngineParams()) <= LIMIT_S
 
 
 def test_the_same_words_at_the_timed_rate_come_too_late():
     # The control of the test above: with a read each 30 s in HOLD the call misses its limit.
     slow = EngineParams(speech_hold_read_s=30)
 
-    assert seconds_to_the_call(slow) > EngineParams().speech_hold_read_s + REPLY_S
+    assert seconds_to_the_call(slow) > LIMIT_S

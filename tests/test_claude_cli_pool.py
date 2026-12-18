@@ -500,14 +500,18 @@ class Queued:
         self.errors: dict[str, str] = {}
         self.threads: list[threading.Thread] = []
 
-    def start(self, name, *, first=False):
-        """Start a look and return once it waits for a process."""
+    def start(self, name, *, first=False, keep=False):
+        """Start a look and return once it waits for a process. ``keep``: the caller takes a
+        process and does not give it back, as a look that is still in flight."""
         waiting = len(self.backend._cond._waiters)
 
         def run():
             try:
                 with first_in_line() if first else nullcontext():
-                    self.served[name] = look(self.backend, name)[1]["clears"]
+                    if keep:
+                        self.served[name] = self.backend._acquire().looks
+                    else:
+                        self.served[name] = look(self.backend, name)[1]["clears"]
             except VisionError as exc:
                 self.errors[name] = str(exc)
 
@@ -539,6 +543,33 @@ def test_a_caller_that_is_first_in_line_gets_the_next_process(pool, healthy):
     assert queued.served["speech"] == 0
     assert sorted(queued.served[n] for n in ("look-1", "look-2")) == [1, 2]
     assert look(backend)[1]["clears"] == 3  # ordinary calls go on as before
+
+
+def test_a_process_left_over_by_a_first_in_line_caller_is_taken(pool):
+    # Two processes free up and the first-in-line caller wakes last, so the other one goes
+    # back to sleep beside an idle process: the first must wake it when it leaves.
+    backend = pool(size=2, wait_s=120)
+    busy = [backend._acquire(), backend._acquire()]
+    wait = backend._cond.wait
+
+    def wake_last(timeout=None):
+        woken = wait(timeout)
+        if threading.current_thread().name == "speech":
+            wait(0.5)  # gives up the lock: the others run first
+        return woken
+
+    backend._cond.wait = wake_last
+    queued = Queued(backend)
+    queued.start("look-1")
+    queued.start("speech", first=True, keep=True)  # its look does not end
+
+    with backend._cond:
+        for child in busy:
+            backend._release(child, True)
+    queued.join()
+
+    assert queued.errors == {}
+    assert sorted(queued.served) == ["look-1", "speech"]
 
 
 def test_two_callers_that_are_first_in_line_both_go_before_the_others(pool):
