@@ -222,20 +222,17 @@ class WatchedDecider:
     def __init__(self, decider: Decider):
         self._decider = decider
         self._end: str | None = None
-        self._calls: list[ReplayCall] = []
 
     def feed(self, event: Event) -> list[Action]:
         actions = self._decider.feed(event)
         for action in actions:
-            if isinstance(action, Call):
-                self._calls.append(_replay_call(action))
-            elif isinstance(action, EndWatch) and self._end is None:
+            if isinstance(action, EndWatch) and self._end is None:
                 self._end = action.reason
         return actions
 
     @property
     def calls(self) -> tuple[ReplayCall, ...]:
-        return tuple(self._calls)
+        return tuple(_replay_call(call) for call in self._decider.calls)
 
     @property
     def mode(self) -> str:
@@ -252,7 +249,7 @@ class WatchedDecider:
             return self._end
         if not self._decider.done:
             return _OPEN_END
-        final = [call.kind for call in self._calls if call.kind in _RESULT_KINDS]
+        final = [call.kind for call in self._decider.calls if call.kind in _RESULT_KINDS]
         return final[-1] if final else f"the watch reached {self.mode}"
 
 
