@@ -5,12 +5,14 @@ import os
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 
 import pytest
 
 from launch_liftoff.backends.claude_cli import TOKEN_ENV, ClaudeCliPool
 from launch_liftoff.errors import LimitReached, NotLoggedIn, VisionError
+from launch_liftoff.priority import first_in_line
 from launch_liftoff.testing import stub_jpeg
 from launch_liftoff.types import ModelTokens, VisionBackend, VisionReply
 
@@ -483,3 +485,103 @@ def test_a_result_with_no_usage_still_returns_its_text(pool):
     reply, body = look(pool())
 
     assert body["climbing"] is True and reply.usage == ()
+
+
+# --- a call that is first in line (Tasks#2070) ---------------------------------------------------
+
+
+class Queued:
+    """Looks on threads against a busy pool. ``served`` holds, for each name, the number of looks
+    its process had answered before (the child counts its ``/clear``), so it gives the order."""
+
+    def __init__(self, backend):
+        self.backend = backend
+        self.served: dict[str, int] = {}
+        self.errors: dict[str, str] = {}
+        self.threads: list[threading.Thread] = []
+
+    def start(self, name, *, first=False):
+        """Start a look and return once it waits for a process."""
+        waiting = len(self.backend._cond._waiters)
+
+        def run():
+            try:
+                with first_in_line() if first else nullcontext():
+                    self.served[name] = look(self.backend, name)[1]["clears"]
+            except VisionError as exc:
+                self.errors[name] = str(exc)
+
+        thread = threading.Thread(target=run, name=name, daemon=True)
+        self.threads.append(thread)
+        thread.start()
+        assert wait_until(lambda: len(self.backend._cond._waiters) > waiting, 20)
+
+    def join(self):
+        for thread in self.threads:
+            thread.join(30)
+        assert [t.name for t in self.threads if t.is_alive()] == []
+
+
+@pytest.mark.parametrize("healthy", [True, False], ids=["a freed one", "a new one"])
+def test_a_caller_that_is_first_in_line_gets_the_next_process(pool, healthy):
+    # ``wait_s`` is far above the joins: a lost wakeup shows as a thread that is still alive.
+    backend = pool(size=1, wait_s=120)
+    busy = backend._acquire()
+    queued = Queued(backend)
+    queued.start("look-1")
+    queued.start("look-2")
+    queued.start("speech", first=True)  # it comes last
+
+    backend._release(busy, healthy)
+    queued.join()
+
+    assert queued.errors == {}
+    assert queued.served["speech"] == 0
+    assert sorted(queued.served[n] for n in ("look-1", "look-2")) == [1, 2]
+    assert look(backend)[1]["clears"] == 3  # ordinary calls go on as before
+
+
+def test_two_callers_that_are_first_in_line_both_go_before_the_others(pool):
+    backend = pool(size=1, wait_s=120)
+    busy = backend._acquire()
+    queued = Queued(backend)
+    queued.start("look-1")
+    queued.start("speech-1", first=True)
+    queued.start("speech-2", first=True)
+
+    backend._release(busy, True)
+    queued.join()
+
+    assert queued.errors == {}
+    assert sorted(queued.served[n] for n in ("speech-1", "speech-2")) == [0, 1]
+    assert queued.served["look-1"] == 2
+
+
+def test_a_first_in_line_caller_that_gives_up_lets_the_others_go_on(pool):
+    backend = pool(size=1, wait_s=120)
+    busy = backend._acquire()
+    queued = Queued(backend)
+    queued.start("look-1")
+    backend.wait_s = 0.3  # for the next caller only
+    queued.start("speech", first=True)
+    queued.threads[-1].join(30)
+    backend.wait_s = 120
+    assert queued.errors == {"speech": "No claude process was free within 0.3 s"}
+
+    backend._release(busy, True)
+    queued.join()
+
+    assert queued.served == {"look-1": 0}
+
+
+def test_close_wakes_the_callers_behind_a_first_in_line_one(pool):
+    backend = pool(size=1, wait_s=120)
+    backend._acquire()
+    queued = Queued(backend)
+    queued.start("look-1")
+    queued.start("speech", first=True)
+
+    backend.close()
+    queued.join()
+
+    assert queued.errors == dict.fromkeys(("look-1", "speech"), "The claude pool is closed")
