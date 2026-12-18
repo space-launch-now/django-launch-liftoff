@@ -45,6 +45,24 @@ class LiftoffDetection(models.Model):
     evidence_sheet = models.BinaryField(null=True, blank=True)
     calls = models.IntegerField(default=0)
     cost_usd = models.DecimalField(max_digits=10, decimal_places=6, default=0)
+    # The model tokens of the watch and their cost at API list prices (Tasks#2040). Each column is
+    # nullable with no default: the database migrates before the running watcher has this code,
+    # so the old code must insert rows without them. NULL means "not recorded".
+    input_tokens = models.BigIntegerField(null=True, blank=True)
+    cache_write_tokens = models.BigIntegerField(null=True, blank=True)  # 5 minute and 1 hour
+    cache_read_tokens = models.BigIntegerField(null=True, blank=True)
+    output_tokens = models.BigIntegerField(null=True, blank=True)
+    # model -> calls, the five token counts and cost_usd (text, or null with no price)
+    model_usage = models.JSONField(null=True, blank=True)
+    api_cost_usd = models.DecimalField(
+        max_digits=12,
+        decimal_places=6,
+        null=True,
+        blank=True,
+        help_text="The tokens at API list prices (PRICES). Not a bill; never counts to the cap.",
+    )
+    # The model calls whose cost api_cost_usd does not fully hold.
+    unpriced_calls = models.IntegerField(null=True, blank=True)
     notify_claimed_at = models.DateTimeField(null=True, blank=True)
     notified_at = models.DateTimeField(null=True, blank=True)
     notify_kind = models.CharField(max_length=16, blank=True, default="")

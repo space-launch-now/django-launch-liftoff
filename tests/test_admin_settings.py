@@ -96,6 +96,9 @@ GOOD_PRICES = {"m": {"input": "0.10", "output": "0.50"}}
         ("prices", {"m": {"input": "NaN", "output": "1"}}),
         ("prices", {"m": {"input": None, "output": "1"}}),
         ("prices", {"m": {"input": "1", "output": "1", "extra": "1"}}),
+        ("prices", {"m": {"output": "1", "cache_read": "1"}}),
+        ("prices", {"m": {"input": "1", "output": "1", "cache_read": "-1"}}),
+        ("prices", {"m": {"input": "1", "output": "1", "cache_write_1h": "abc"}}),
     ],
 )
 def test_full_clean_refuses_a_value_out_of_range(field, value):
@@ -115,6 +118,11 @@ def test_full_clean_accepts_the_defaults_and_the_edge_values():
         prices=GOOD_PRICES,
         transcriber="a.b.C",
     ).full_clean()
+
+
+@pytest.mark.parametrize("key", ["cache_write_5m", "cache_write_1h", "cache_read"])
+def test_full_clean_accepts_each_cache_price_beside_input_and_output(key):
+    LiftoffAdminSettings(prices={"m": {"input": "1", "output": "1", key: "0.1"}}).full_clean()
 
 
 def test_every_field_names_its_default_and_unit_in_the_help_text():

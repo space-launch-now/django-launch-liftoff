@@ -24,13 +24,23 @@ def known_sites(value) -> None:
         raise ValidationError(f"Must be a list of sites from {list(SITES)}.")
 
 
+_PRICE_KEYS = {"input", "output"}
+_CACHE_PRICE_KEYS = {"cache_write_5m", "cache_write_1h", "cache_read"}
+
+
 def valid_prices(value) -> None:
-    """Reject a PRICES value that is not {model: {"input": n, "output": n}} with n >= 0."""
-    message = 'Must be {model: {"input": "0.10", "output": "0.50"}}, with prices of zero or more.'
+    """Reject a PRICES value that is not {model: {"input": n, "output": n}} with n >= 0. An entry
+    may also price the three kinds of cache token."""
+    message = (
+        'Must be {model: {"input": "0.10", "output": "0.50"}}, with prices of zero or more. '
+        'Optional keys: "cache_write_5m", "cache_write_1h", "cache_read".'
+    )
     if not isinstance(value, dict):
         raise ValidationError(message)
     for entry in value.values():
-        if not isinstance(entry, dict) or set(entry) != {"input", "output"}:
+        if not isinstance(entry, dict) or not (
+            _PRICE_KEYS <= set(entry) <= _PRICE_KEYS | _CACHE_PRICE_KEYS
+        ):
             raise ValidationError(message)
         for price in entry.values():
             if isinstance(price, bool) or not isinstance(price, (str, int, float)):

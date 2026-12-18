@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 import traceback
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +22,7 @@ from launch_liftoff.backends.claude_cli import (
     LOCKDOWN_ARGS,
     TOKEN_ENV,
     ClaudeCliVision,
+    _model_usage_tokens,
     read_rule,
 )
 from launch_liftoff.errors import VisionError
@@ -41,6 +43,7 @@ from launch_liftoff.types import (
     FrameSource,
     LiveCheck,
     LiveStream,
+    ModelTokens,
     Segment,
     StreamRef,
     TileReading,
@@ -50,6 +53,7 @@ from launch_liftoff.types import (
 
 from ._procs import pid_alive
 from .helpers import NET
+from .test_model_tokens import MODEL_USAGE, REAL, USAGE
 
 
 class FakeMessages:
@@ -82,7 +86,11 @@ def test_anthropic_vision_returns_text_tokens_and_model():
     assert isinstance(vision, VisionBackend)
     reply = vision.ask(stub_jpeg(), "what is it", "fast")
     assert reply == VisionReply(
-        text="hello", tokens_in=1200, tokens_out=90, model="claude-haiku-5-5"
+        text="hello",
+        tokens_in=1200,
+        tokens_out=90,
+        model="claude-haiku-5-5",
+        usage=(ModelTokens("claude-haiku-5-5", 1200, 0, 0, 0, 90),),
     )
     sent = client.messages.calls[0]
     assert sent["model"] == "claude-haiku-5-5"
@@ -90,6 +98,29 @@ def test_anthropic_vision_returns_text_tokens_and_model():
     assert blocks[0]["type"] == "image"
     assert blocks[0]["source"]["media_type"] == "image/jpeg"
     assert blocks[1] == {"type": "text", "text": "what is it"}
+
+
+def test_anthropic_vision_gives_the_cache_tokens_and_leaves_the_cap_tokens_alone():
+    cached = response("hello", 2, 4, "claude-sonnet-5-5")
+    cached.usage.cache_creation_input_tokens = 1395
+    cached.usage.cache_read_input_tokens = 649
+    cached.usage.cache_creation = SimpleNamespace(
+        ephemeral_5m_input_tokens=0, ephemeral_1h_input_tokens=1395
+    )
+
+    reply = AnthropicVision(client=client_for(cached)).ask(b"x", "p", "strong")
+
+    assert reply.usage == (ModelTokens("claude-sonnet-5-5", 2, 0, 1395, 649, 4),)
+    assert (reply.tokens_in, reply.tokens_out) == (2, 4)
+
+
+def test_anthropic_vision_with_an_odd_cache_count_still_answers():
+    odd = response("hello", 2, 4)
+    odd.usage.cache_read_input_tokens = "many"
+
+    reply = AnthropicVision(client=client_for(odd)).ask(b"x", "p", "fast")
+
+    assert (reply.text, reply.tokens_in, reply.tokens_out, reply.usage) == ("hello", 2, 4, ())
 
 
 def test_anthropic_vision_strong_tier_uses_the_strong_model():
@@ -294,6 +325,10 @@ elif mode == "is_error":
     print(json.dumps({"type": "result", "is_error": True, "result": "Not logged in"}))
 elif mode == "empty":
     print(json.dumps({"type": "result", "is_error": False, "result": "  "}))
+elif mode in ("usage", "usage_list"):
+    with open(os.path.join(here, "extra.json")) as fh:
+        body = {"type": "result", "is_error": False, "result": "ok", **json.load(fh)}
+    print(json.dumps([{"type": "system"}, body] if mode == "usage_list" else body))
 elif mode == "fenced_result":
     print(json.dumps({"type": "result", "is_error": False,
                       "result": "```json\\n{\\"climbing\\": true}\\n```"}))
@@ -375,6 +410,62 @@ def test_claude_cli_vision_prompt_that_starts_with_a_dash_stays_after_the_guard(
     argv = stand_in.record()["argv"]
     assert argv[-2:] == ["--", "--dangerously-skip-permissions"]
     assert argv.count("--dangerously-skip-permissions") == 1
+
+
+@pytest.mark.parametrize("mode", ["usage", "usage_list"])
+def test_claude_cli_vision_gives_the_tokens_of_the_result_and_none_for_the_cap(stand_in, mode):
+    vision = stand_in(mode)
+    extra = {"usage": USAGE, "modelUsage": MODEL_USAGE, "total_cost_usd": 0.0056889}
+    (stand_in.dir / "extra.json").write_text(json.dumps(extra))
+
+    reply = vision.ask(b"", "p", "strong")
+
+    assert reply == VisionReply("ok", 0, 0, "sonnet", usage=(REAL,))
+
+
+def test_claude_cli_vision_without_a_model_usage_counts_under_its_own_model(stand_in):
+    vision = stand_in("usage", model="claude-test-1")
+    (stand_in.dir / "extra.json").write_text(json.dumps({"usage": USAGE}))
+
+    assert vision.ask(b"", "p", "strong").usage == (replace(REAL, model="claude-test-1"),)
+
+
+def test_the_real_model_usage_gives_the_same_entry_as_the_real_usage():
+    assert _model_usage_tokens(MODEL_USAGE) == (REAL,)
+
+
+@pytest.mark.parametrize(
+    "model_usage",
+    [
+        None,
+        {},
+        [],
+        "x",
+        7,
+        {"m": None},
+        {"m": []},
+        {"m": {"inputTokens": 1}},
+        {"bad\x00name": MODEL_USAGE["claude-sonnet-5-5"]},
+        {5: MODEL_USAGE["claude-sonnet-5-5"]},
+        {**MODEL_USAGE, "other": {"inputTokens": -1, "outputTokens": 1}},  # one bad: none
+    ],
+)
+def test_model_usage_gives_nothing_unless_every_entry_parses(model_usage):
+    assert _model_usage_tokens(model_usage) == ()
+
+
+def test_model_usage_keeps_each_model():
+    haiku = {"inputTokens": 10, "outputTokens": 3}
+    found = _model_usage_tokens({**MODEL_USAGE, "claude-haiku-5-5": haiku})
+    assert found == (REAL, ModelTokens("claude-haiku-5-5", 10, 0, 0, 0, 3))
+
+
+def test_the_model_usage_parser_never_raises():
+    class Broken:
+        def get(self, name):
+            raise RuntimeError("boom")
+
+    assert _model_usage_tokens({"m": Broken()}) == ()
 
 
 @pytest.mark.parametrize("name", ["claude.cmd", "C:/x/claude.BAT"])

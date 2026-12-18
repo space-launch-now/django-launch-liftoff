@@ -76,9 +76,11 @@ the next look starts a new one; each process is also replaced after `recycle_aft
 The model is the `model` argument; `tier`, `max_tokens` and `thinking` are ignored. The child has
 no tool and no MCP server, saves no session, runs in an empty folder and gets the same allowlisted
 environment as `ClaudeCliVision` (never an `ANTHROPIC_*` name) plus `DISABLE_AUTOUPDATER=1` and
-`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. The backend reports 0 tokens. The `claude` command
-must be signed in on the host, or the host must give it a subscription token (below). No
-`ANTHROPIC_API_KEY` in the parent reaches the child.
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. The backend reports 0 `tokens_in` and `tokens_out`,
+so it never counts to `MAX_COST_USD`; the tokens of each model go in `VisionReply.usage`, for the
+API-price figure of the detection row (below). The `claude` command must be signed in on the
+host, or the host must give it a subscription token (below). No `ANTHROPIC_API_KEY` in the parent
+reaches the child.
 
 **The subscription token.** One secret name may reach the child: `CLAUDE_CODE_OAUTH_TOKEN`. When
 the parent process has it set (and not empty), `ClaudeCliPool` and `ClaudeCliVision` pass it to
@@ -164,7 +166,10 @@ The module reads the row on every call, with one query by primary key and no cac
 change applies to the next watch step and needs no restart. Each field refuses a value out of
 range: counts and durations from 1 (above zero), `MAX_COST_USD` from 0, and no value above ten
 times its default. `SITES` is a multiple choice of `youtube` and `x`. `PRICES` must be a dict
-of model names, each with an `input` and an `output` price of zero or more.
+of model names, each with an `input` and an `output` price of zero or more, and optionally
+`cache_write_5m`, `cache_write_1h` and `cache_read`. Only `api_cost_usd` reads the three cache
+prices. A model whose entry has none takes them from the defaults for the same model; with no
+default either, a call of it that used those cache tokens counts in `unpriced_calls`.
 
 | Setting | Default | Admin | Meaning |
 |---|---|---|---|
@@ -188,7 +193,7 @@ of model names, each with an `input` and an `output` price of zero or more.
 | `EVIDENCE_DAYS` | 30 days | yes | Days to keep a confirming sheet. |
 | `MAX_COST_USD` | `1.00` | yes | Model cost cap for one watch, in US dollars. |
 | `TRANSCRIBER` | `"faster_whisper"` | yes | Name of the transcriber. |
-| `PRICES` | Haiku and Sonnet | yes | USD per million tokens, by model name. Stored as JSON with each price as a string, for example `{"model": {"input": "0.10", "output": "0.50"}}`. |
+| `PRICES` | Haiku and Sonnet | yes | USD per million tokens, by model name. Stored as JSON with each price as a string, for example `{"model": {"input": "0.10", "output": "0.50", "cache_write_5m": "0.125", "cache_write_1h": "0.20", "cache_read": "0.01"}}` (the cache keys are optional). |
 | `ENGINE` | `modes` | yes | The engine that decides a watch. `modes` is the only engine; a watch needs its runner registered (`register_modes_engine`). `"rules"` (the first engine) was removed: see below. |
 | `COUNTDOWN_OPENS_S` | 30 seconds | yes | `PRE_LAUNCH` turns to `COUNTDOWN` when NET is this near. |
 | `NET_MOVE_EXIT_S` | 30 seconds | yes | `COUNTDOWN` turns to `PRE_LAUNCH` when NET moves more than this. |
@@ -586,8 +591,8 @@ thread (a later unit).
 
 The limits are `MAX_WATCH_H`, `MAX_COST_USD` (the cost of the look calls, from the
 reply tokens and `PRICES`), `VISION_ERRORS_MAX` (look errors in a row) and the stream failures
-and the breaker. The `claude` command backend reports 0 tokens, so `MAX_COST_USD` never stops
-a watch that uses it; `MAX_WATCH_H` is then the only limit. A decision tree that breaks its
+and the breaker. The `claude` command backend reports 0 `tokens_in` and `tokens_out`, so
+`MAX_COST_USD` never stops a watch that uses it; `MAX_WATCH_H` is then the only limit. A decision tree that breaks its
 contract is logged once for each message; after 100 events in a row the watch ends as
 `vision_failed`. The engine saves `progress["extra"]["engine"]` (name, mode, event number)
 every 15 s; after a restart the watch enters the saved mode with an empty window.
@@ -602,6 +607,15 @@ model calls so far); **`calls`, the count of model calls of the watch** (look, s
 text and speech reads, a failed call too), written at each checkpoint and at the end, live or
 kept replay, and carried over a restart of the same attempt (a restart counts on from the larger of this column and `model_calls`, so the column never goes down); the same number is in
 `progress["extra"]["engine"]["model_calls"]`; and `notify_*` (the one notice and its claim).
+
+The row also holds the model tokens of the watch and what they would cost at API list prices,
+written with `calls`: `input_tokens`, `cache_write_tokens` (5 minute and 1 hour writes),
+`cache_read_tokens`, `output_tokens`, `model_usage` (for each model its calls, its five token
+counts and `cost_usd` as text, or null with no price), `api_cost_usd` and `unpriced_calls`.
+`api_cost_usd` is no bill (a subscription pays for the `claude` command), it never counts to
+`MAX_COST_USD`, and it is a floor: `unpriced_calls` counts the model calls whose cost it does not
+fully hold (a failed or unanswered call, a reply with no readable tokens or with tokens by model
+that cannot all be read, a model with no price, a call made before these columns). All seven are null on a row that did not record them.
 `progress` has two keys: `signals` (the signals of the call, for the notice) and `extra`
 (`svc`, `engine`, `replay`, `reasons`, `heard`, `speech` and the hold keys). The keys of the
 removed rules engine (`mode`, `tiles`, `hold`, `candidate` and the like) are not written to a

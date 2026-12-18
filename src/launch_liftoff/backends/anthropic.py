@@ -9,7 +9,7 @@ import base64
 from typing import Any
 
 from launch_liftoff.errors import VisionError
-from launch_liftoff.types import Tier, VisionReply
+from launch_liftoff.types import ModelTokens, Tier, VisionReply
 
 DEFAULT_FAST_MODEL = "claude-haiku-5-5"
 DEFAULT_STRONG_MODEL = "claude-sonnet-5-5"
@@ -101,9 +101,12 @@ class AnthropicVision:
             raise VisionError("Unreadable response from the Anthropic API") from exc
         if not text.strip():
             raise VisionError("The Anthropic API returned no text")
+        model = getattr(response, "model", None) or model
+        spent = ModelTokens.from_usage(model, usage)  # None when unreadable; never raises
         return VisionReply(
             text=text,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
-            model=getattr(response, "model", None) or model,
+            model=model,
+            usage=(spent,) if spent else (),
         )
