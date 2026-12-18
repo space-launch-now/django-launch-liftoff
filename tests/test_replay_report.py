@@ -168,15 +168,23 @@ def test_a_database_error_does_not_fail_the_replay(tmp_path, poster, monkeypatch
     assert out.splitlines()[-1] == "posted"
 
 
-def test_without_post_nothing_changes_and_no_database_is_read(tmp_path, poster):
-    # no django_db mark: a query would fail the test
+@pytest.mark.django_db
+def test_without_post_nothing_changes_and_no_database_is_read(
+    tmp_path, poster, monkeypatch, django_assert_num_queries
+):
+    # ``find_live_run`` swallows a database error, so a refused database would hide a read:
+    # the database is open here, the queries are counted and the lookup is watched.
+    looked: list[tuple] = []
+    monkeypatch.setattr(replay_report, "find_live_run", lambda *args: looked.append(args))
     path = events_file(tmp_path, said(20, "liftoff"), name="test-rocket-a1.jsonl")
-    plain = run(path)
 
-    with_options = run(
-        path, "--detection", "1", "--live", str(tmp_path / "none.jsonl"), "--name", "Test Rocket"
-    )
+    with django_assert_num_queries(0):
+        plain = run(path)
+        with_options = run(
+            path, "--detection", "1", "--live", str(tmp_path / "none.jsonl"), "--name", "Rocket"
+        )
 
+    assert looked == []
     assert with_options == plain
     assert "Replay summary" not in plain[0]
     assert posted == []
