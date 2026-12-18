@@ -53,16 +53,23 @@ from launch_liftoff.engine.eventlog import EventLogError, read_events, replay_ca
 from launch_liftoff.engine.feeds import FrameFeedLike
 from launch_liftoff.engine.registry import WitnessFactory
 from launch_liftoff.engine.runner import (
+    LIGHT,
+    MOTION,
     WitnessContext,
     Witnesses,
     default_witnesses,
     engine_parts,
     run_modes_watch,
 )
+from launch_liftoff.engine.witnesses import clock as clock_witness
+from launch_liftoff.engine.witnesses import stream_live as stream_live_witness
+from launch_liftoff.engine.witnesses import text as text_witness
 from launch_liftoff.engine.witnesses.clock import ClockWitness
+from launch_liftoff.engine.witnesses.look import WITNESS as LOOK_NAME
 from launch_liftoff.engine.witnesses.look import LookWitness
+from launch_liftoff.engine.witnesses.speech import SPEECH
 from launch_liftoff.engine.witnesses.text import TextWitness
-from launch_liftoff.engine.witnesses.wires import WireWitness
+from launch_liftoff.engine.witnesses.wires import WireWitness, wires_installed
 from launch_liftoff.models import LiftoffDetection
 from launch_liftoff.replay_report import ReplayCall, ReplayReport
 from launch_liftoff.services import model_price
@@ -78,11 +85,24 @@ from launch_liftoff.types import (
     VisionReply,
 )
 
-# The witnesses a replay runs. The speech witness is not here: a recording has no audio (and the
-# witness is not changed without an audio replay). The clock, text and wire witnesses poll on a
-# timer (``stop.wait(every_s)``); ``_drive`` gives them the simulated clock for it.
+# The witnesses a replay runs. ``stream_live`` is not here: a recording has no live stream. The
+# speech witness is not here: a recording has no audio (and the witness is not changed without
+# an audio replay). The clock, text and wire witnesses poll on a timer
+# (``stop.wait(every_s)``); ``_drive`` gives them the simulated clock for it.
 LOOK_WITNESSES = ("look", "look_slow")
 REPLAYED_WITNESSES = (*LOOK_WITNESSES, "clock", "text", "light", "motion")
+# Every witness a live watch can run (``default_witnesses``): the replay summary names each one
+# that did not run.
+LIVE_WITNESSES = (
+    stream_live_witness.NAME,
+    LOOK_NAME,
+    "look_slow",
+    clock_witness.NAME,
+    text_witness.NAME,
+    LIGHT,
+    MOTION,
+    SPEECH,
+)
 STOP_POLL_S = 0.05  # real seconds between two looks of a sleeping witness at its stop flag
 _wall = time.perf_counter  # the real-time clock that times a look; a test replaces it
 SETTLE_TIMEOUT_S = 600.0  # real seconds to wait for one look; longer than the claude command's own
@@ -593,6 +613,28 @@ def _named_notifier(path: str) -> Iterator[Callable[[Notification], None]]:
             close()
 
 
+def _witnesses_run(choice: str) -> tuple[tuple[str, ...], str]:
+    """The witnesses that ``--witnesses choice`` runs here, and the words for those it does
+    not run, each group with its reason."""
+    chosen = REPLAYED_WITNESSES if choice == "all" else LOOK_WITNESSES
+    wires = wires_installed()
+    run = tuple(name for name in chosen if wires or name not in (LIGHT, MOTION))
+    skipped: dict[str, list[str]] = {}
+    for name in LIVE_WITNESSES:
+        if name in run:
+            continue
+        if name == stream_live_witness.NAME:
+            reason = "a recording has no live stream"
+        elif name == SPEECH:
+            reason = "a recording has no audio"
+        elif name in chosen:
+            reason = "the wires extra is not installed"
+        else:
+            reason = f"--witnesses {choice}"
+        skipped.setdefault(reason, []).append(name)
+    return run, ", ".join(f"{', '.join(names)} ({why})" for why, names in skipped.items())
+
+
 class Command(replay_command.ReplayCommand):
     help = "Replay a recording through the liftoff watch with a named backend and print the delay."
 
@@ -637,10 +679,11 @@ class Command(replay_command.ReplayCommand):
             default="look",
             help="look (default): the look witnesses alone, as before. A recording whose "
             "replies are in call order (replies.json) needs this. all: also the clock, text, "
-            "light and motion witnesses on the simulated clock. It costs one clock read each "
+            "light and motion witnesses on the simulated clock (light and motion need the wires "
+            "extra). It costs one clock read each "
             "2 s and one text read each 5 s of simulated time, and those reads use the "
-            "backend's replies too (a real backend is paid for them). The speech witness "
-            "never runs: a recording has no audio.",
+            "backend's replies too (a real backend is paid for them). The stream_live and "
+            "speech witnesses never run: a recording has no live stream and no audio.",
         )
         parser.add_argument("--key", default="replay")
         parser.add_argument("--name", default="Replay")
@@ -771,10 +814,7 @@ class Command(replay_command.ReplayCommand):
         else:
             shown = f"stub, nothing is sent; NOTIFY={options['notify']}"
         self.stdout.write(f"engine: modes (notifier: {shown})")
-        names = REPLAYED_WITNESSES if options["witnesses"] == "all" else LOOK_WITNESSES
-        skipped = "speech (a recording has no audio)"
-        if options["witnesses"] == "look":
-            skipped = "clock, text, light, motion, speech"
+        names, skipped = _witnesses_run(options["witnesses"])
         self.stdout.write(f"witnesses replayed: {', '.join(names)} (not {skipped})")
         with tempfile.TemporaryDirectory(prefix="liftoff-replay-") as scratch:
             events_path = out or Path(scratch) / "events.jsonl"

@@ -510,7 +510,7 @@ signals=look seq=N`; hold, scrub and `climb_out_of_span` calls too) and then the
 fresh decider, so they are the live calls. `--events-out FILE` keeps that log (a new file or an
 empty one) for `liftoff_replay_events`. `--status` sets the Launch Library status of the record
 (default `Go for Launch`).
-By default only the look witnesses run in a replay (`--witnesses look`: `look`, and the slow `look_slow` of `HOLD`); a recording whose replies are in call order (`replies.json`) needs this default. `--witnesses all` also runs the clock, text, light and motion witnesses on the simulated clock, and their reads use the backend too (a real backend is paid for them). The speech witness never runs: a recording has no audio. The command prints the list it replays.
+By default only the look witnesses run in a replay (`--witnesses look`: `look`, and the slow `look_slow` of `HOLD`); a recording whose replies are in call order (`replies.json`) needs this default. `--witnesses all` also runs the clock, text, light and motion witnesses (light and motion need the `wires` extra) on the simulated clock, and their reads use the backend too (a real backend is paid for them). The `stream_live` and speech witnesses never run: a recording has no live stream and no audio. The command prints the witnesses it replays and those it does not.
 
 ## The engine
 
