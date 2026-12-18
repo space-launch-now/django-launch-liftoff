@@ -5,12 +5,16 @@
 ``<file>`` is a file of event JSON lines (one event per line) that the host wrote. The path is
 always an argument: the repository holds no event file except hand-written test ones. The events
 go to the decider in ``seq`` order, as in the live run, and the decider reads no clock, so the
-calls are the live calls. Nothing here reads or writes the database.
+calls are the live calls. Without ``--post`` nothing here reads or writes the database.
 
 The mode table and the decision trees come from one function, ``default_engine`` below. It
 returns ``EngineParts``: the real mode table and trees of the modes runner, so the calls are the
 live calls. ``--engine`` names another function that returns ``EngineParts``. A pulse value is
 never printed; ``--detail`` also prints the ``detail`` of each call, which a tree writes.
+
+``--post`` also makes one summary of the replay against the live run and hands it to the host's
+poster (``launch_liftoff.replay_report``). It reads the live run's row and calls: the row of
+``--detection``, or else the row that the file name ``<key>-a<attempt>.jsonl`` names.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import json
 
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 
+from launch_liftoff import replay_report
 from launch_liftoff.engine.eventlog import (
     EngineParts,
     EventLogError,
@@ -63,6 +68,8 @@ class Command(BaseCommand):
         parser.add_argument(
             "--lenient", action="store_true", help="skip every bad line, not only a cut last line"
         )
+        replay_report.add_post_arguments(parser)
+        parser.add_argument("--name", help="with --post: the launch name in the summary")
 
     def handle(self, *args, **options) -> None:
         try:
@@ -70,13 +77,18 @@ class Command(BaseCommand):
         except EventLogError as exc:
             raise CommandError(str(exc)) from exc
         for note in result.notes:
-            self.stderr.write(f"note: {note}")
+            self._note(note)
         engine_fn = _resolve(options["engine"]) if options["engine"] else default_engine
         try:
             parts = engine_fn()
-            decider = parts.decider()
+            decider = replay_report.WatchedDecider(parts.decider())
         except ModeError as exc:
             raise CommandError(f"The engine is not usable: {exc}") from exc
+        live_file_calls = None
+        if options["post"] and options["live"]:  # read first: a bad file fails before any output
+            live_file_calls = replay_report.read_live_calls(
+                options["live"], parts, self._note, lenient=options["lenient"]
+            )
 
         count = 0
         try:
@@ -92,6 +104,23 @@ class Command(BaseCommand):
             f"{len(result.events)} events, {count} calls, mode {decider.mode}, "
             f"{decider.dropped_count} late events dropped"
         )
+        if options["post"]:
+            self._post(options, decider, len(result.events), live_file_calls)
+
+    def _post(self, options, decider, events_read: int, live_file_calls) -> None:
+        run = replay_report.find_live_run(options["detection"], self._note, options["file"])
+        report = replay_report.build_report(
+            launch=options["name"] or run.launch_key or "unknown launch",
+            run=run,
+            watched=decider,
+            end_reason=decider.end_reason,
+            events_read=events_read,
+            live_file_calls=live_file_calls,
+        )
+        replay_report.finish(report, self.stdout.write)
+
+    def _note(self, text: str) -> None:
+        self.stderr.write(f"note: {text}")
 
     @staticmethod
     def _line(seq: int, call, detail: bool) -> str:
