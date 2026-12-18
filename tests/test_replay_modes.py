@@ -28,7 +28,7 @@ from launch_liftoff.models import LiftoffCall, LiftoffDetection, LiftoffWitnessE
 from launch_liftoff.sources.file import FileFrameSource, frame_filename
 from launch_liftoff.testing import RecordedVision, stub_frame
 from launch_liftoff.types import Notification, StreamRef
-from tests.helpers import NET, at
+from tests.helpers import NET, at, detection, posted
 
 pytestmark = pytest.mark.django_db
 
@@ -907,35 +907,10 @@ def test_two_witnesses_due_at_the_same_simulated_time_wake_in_name_order(monkeyp
 
 # --- ``--post``: one summary of the replay to the host poster -----------------------------------
 
-posts: list[object] = []  # what the named poster got
-POSTER = "tests.test_replay_modes.fake_poster"
 
-
-def fake_poster(report):
-    posts.append(report)
-
-
-@pytest.fixture
-def poster(settings):
-    posts.clear()
-    settings.LAUNCH_LIFTOFF = {"REPLAY_POSTER": POSTER}
-
-
-def live_row(calls=(("liftoff", 5),)):
-    row = LiftoffDetection.objects.create(
-        launch_key="test-rocket", attempt=1, state="done", started_at=at(-60)
-    )
-    for seq, (kind, second) in enumerate(calls, start=1):
-        LiftoffCall.objects.create(
-            detection=row,
-            decider="modes",
-            kind=kind,
-            called_at=at(second),
-            decided_at=at(second),
-            decided_seq=seq,
-            live=True,
-        )
-    return row
+def live_row():
+    """The row of a live run with one liftoff call, at another time than the replay's."""
+    return detection(calls=[("liftoff", 5)])
 
 
 def test_post_posts_one_message_after_the_rows_are_rolled_back(recording, poster):
@@ -943,7 +918,7 @@ def test_post_posts_one_message_after_the_rows_are_rolled_back(recording, poster
 
     text = run(recording, "--post", "--detection", str(row.pk), "--name", "Test Rocket")
 
-    (report,) = posts
+    (report,) = posted
     assert (report.launch, report.attempt, report.detection_id) == ("Test Rocket", 1, row.pk)
     assert [(c.kind, c.at, c.signals) for c in report.calls] == [("liftoff", LIFTOFF_AT, ("look",))]
     assert (report.final_mode, report.end_reason) == ("LIFTOFF_CONFIRMED", "liftoff")
@@ -967,7 +942,7 @@ def test_post_takes_the_live_calls_from_a_file_and_no_row_by_the_replay_key(
 
     run(recording, "--post", "--key", "test-rocket", "--live", str(events))
 
-    (report,) = posts
+    (report,) = posted
     assert (report.detection_id, report.attempt, report.launch) == (None, None, "Replay")
     assert report.live_calls == report.calls
 
@@ -975,7 +950,7 @@ def test_post_takes_the_live_calls_from_a_file_and_no_row_by_the_replay_key(
 def test_a_bad_live_file_stops_post_before_the_replay_runs(recording, poster, tmp_path):
     with pytest.raises(CommandError, match="--live: cannot read"):
         run(recording, "--post", "--live", str(tmp_path / "none.jsonl"))
-    assert made == [] and posts == []
+    assert made == [] and posted == []
 
 
 def test_without_post_the_replay_prints_no_summary_and_posts_nothing(recording, poster, slow_looks):
@@ -983,4 +958,4 @@ def test_without_post_the_replay_prints_no_summary_and_posts_nothing(recording, 
 
     assert run(recording, "--detection", "1", "--live", "none.jsonl") == plain
     assert "Replay summary" not in plain
-    assert posts == []
+    assert posted == []

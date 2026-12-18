@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import pytest
 
 from launch_liftoff.types import LaunchSpec, StreamRef
+from tests.helpers import POSTER, posted
 
 NET = datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
 
@@ -60,6 +61,13 @@ def make_spec():
         return LaunchSpec(**fields)
 
     return build
+
+
+@pytest.fixture
+def poster(settings):
+    """Name the fake replay poster of ``tests.helpers``, with no report posted yet."""
+    posted.clear()
+    settings.LAUNCH_LIFTOFF = {"REPLAY_POSTER": POSTER}
 
 
 @pytest.fixture

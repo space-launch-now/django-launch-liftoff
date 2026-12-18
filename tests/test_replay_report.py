@@ -18,21 +18,14 @@ from launch_liftoff import conf, replay_report
 from launch_liftoff.engine.actions import Call, EndWatch
 from launch_liftoff.engine.eventlog import EngineParts
 from launch_liftoff.engine.pulses import to_json
-from launch_liftoff.models import LiftoffCall, LiftoffDetection
+from launch_liftoff.models import LiftoffDetection
 from launch_liftoff.replay_report import ReplayCall, ReplayReport
 from tests.engine.builders import pulse, script
 from tests.engine.test_eventlog import _engine_with
-from tests.helpers import at
+from tests.helpers import POSTER, at, detection, fake_poster, posted
 
 ENGINE = "tests.test_replay_report:say_engine"
-POSTER = "tests.test_replay_report.fake_poster"
 SENTINEL = "SENTINEL-PULSE-VALUE"
-
-posted: list[ReplayReport] = []
-
-
-def fake_poster(report: ReplayReport) -> None:
-    posted.append(report)
 
 
 def broken_poster(report: ReplayReport) -> None:
@@ -78,35 +71,9 @@ def run(path, *args, engine=ENGINE):
     return out.getvalue(), err.getvalue()
 
 
-def detection(key="test-rocket", attempt=1, calls=()):
-    """A live watch row with its ``LiftoffCall`` rows: ``(kind, second[, level])``."""
-    row = LiftoffDetection.objects.create(
-        launch_key=key, attempt=attempt, state="done", started_at=at(-60)
-    )
-    for seq, (kind, second, *level) in enumerate(calls, start=1):
-        LiftoffCall.objects.create(
-            detection=row,
-            decider="modes",
-            kind=kind,
-            called_at=at(second),
-            decided_at=at(second),
-            decided_seq=seq,
-            live=True,
-            level=level[0] if level else "",
-            signals=["speech"],
-        )
-    return row
-
-
 @pytest.fixture(autouse=True)
 def forget_posts():
     posted.clear()
-
-
-@pytest.fixture
-def poster(settings):
-    settings.LAUNCH_LIFTOFF = {"REPLAY_POSTER": POSTER}
-    return settings
 
 
 # --- a) one post, with the three parts, the link and no pulse value ------------------------------
