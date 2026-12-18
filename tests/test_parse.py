@@ -74,6 +74,10 @@ def test_scrub_card_must_be_true():
         ("-00:00:10", -10, "T-00:00:10"),
         (-90, -90, "T-00:01:30"),
         (7, 7, "T+00:00:07"),
+        ("T-MINUS 00:01:03", -63, "T-00:01:03"),
+        ("t minus 1:03", -63, "T-00:01:03"),
+        ("T-PLUS 00:00:05", 5, "T+00:00:05"),
+        ("T-MINUS -00:00:10", -10, "T-00:00:10"),
     ],
 )
 def test_the_clock_of_a_frame_is_read(value, seconds, text):
@@ -88,6 +92,52 @@ def test_a_clock_that_is_no_clock_is_none(value):
 
 def test_t_minus_zero_is_still_minus():
     assert frame({"tile": 1, "state": "pad", "clock": "T-00:00:00"}).clock.is_minus
+
+
+def clocks(*entries, **extra):
+    return frame({"tile": 1, "state": "pad", "clocks": list(entries), **extra}).clock
+
+
+def clock(text, kind="countdown"):
+    return {"text": text, "kind": kind}
+
+
+def test_the_countdown_is_the_clock_labelled_countdown():
+    reading = clocks(
+        clock("+12:00:05", "wall"), clock("T-00:00:10", " Countdown "), clock("-1:00", "planned_t0")
+    )
+    assert (reading.seconds, reading.text) == (-10, "T-00:00:10")
+
+
+def test_one_countdown_text_shown_twice_is_one_countdown():
+    assert clocks(clock("T-00:00:10"), clock("-00:00:10")).seconds == -10
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [],
+        [clock("T-00:00:10", "other")],
+        [clock("T-00:00:10", "wall"), clock("T-00:10:00", "planned_t0")],
+        [clock("T-00:00:10"), clock("T-00:10:00")],
+        [{"text": "T-00:00:10"}],
+        [clock("T-00:00:10", 5)],
+        [clock("12:30 PM")],
+        [clock({})],
+        ["T-00:00:10", None, 7],
+    ],
+)
+def test_no_single_countdown_is_no_clock(entries):
+    assert clocks(*entries) is None
+
+
+@pytest.mark.parametrize("value", [None, "T-00:00:10", 5, {"text": "T-00:00:10"}])
+def test_clocks_that_are_not_a_list_are_no_clock(value):
+    assert frame({"tile": 1, "state": "pad", "clocks": value}).clock is None
+
+
+def test_the_list_of_clocks_wins_over_the_single_clock():
+    assert clocks(clock("+12:00:05", "wall"), clock="T-00:00:10") is None
 
 
 @pytest.mark.parametrize(

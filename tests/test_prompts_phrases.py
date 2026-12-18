@@ -13,6 +13,27 @@ def test_the_frame_prompt_carries_the_vocabulary_and_the_unsure_rule():
     flat = " ".join(text.split())
     assert "never from the clock" in flat  # the clock is a note, not a deciding input
     assert "replay, a render or an animation" in flat
+    assert "Never guess a clock" in flat
+
+
+def test_the_frame_prompt_asks_for_every_clock_and_its_kind():
+    flat = " ".join(prompts.fast_frame_prompt().split())
+    assert "list every clock" in flat
+    for kind in ('"countdown"', '"wall"', '"planned_t0"', '"other"'):
+        assert kind in flat
+    assert '"clocks": [' in flat
+    assert 'call none "countdown"' in flat
+
+
+def test_the_frame_prompt_keeps_a_held_countdown_apart_from_a_timer_that_runs_on():
+    flat = " ".join(prompts.fast_frame_prompt().split())
+    # A held countdown can show a pause mark and drop its sign; it is still the countdown.
+    assert "A pause or hold mark beside a clock means the count is held" in flat
+    assert "Write the countdown with its sign, T- before liftoff and T+ after" in flat
+    assert "One clock with such a sign is the countdown" in flat
+    assert "a second timer to the planned liftoff" in flat
+    assert 'a different clock that still runs is "planned_t0"' in flat
+    assert "Copy the text of these other clocks as shown" in flat
 
 
 def test_the_frame_prompt_asks_for_no_card_answer_because_the_clock_witness_drops_it():

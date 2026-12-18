@@ -6,13 +6,20 @@ no decision relies on the clock; only whether it moves). The text stays inside t
 After a stop, each ``moving`` pulse also holds ``restarted_at``, the frame time at which the
 clock started to move again (Tasks#1862).
 
-* ``moving``: a clock shows and its text changed within ``clock_still_s`` of frame time. Pulsed
-  at each read.
-* ``stopped``: the same text for at least ``clock_still_s`` (P18). Pulsed once; the next change
-  of text gives ``moving`` again (D21).
-* ``no_clock``: the frame shows no clock text (P21). Pulsed at each read.
+* ``moving``: the countdown shows and its text changed within ``clock_still_s`` of frame time.
+  Pulsed at each read.
+* ``stopped``: the same text for at least ``clock_still_s`` (P18). Pulsed once. ``moving`` comes
+  again (D21) only when the countdown changes a second time: one new text can be a misread, or a
+  countdown that was set back and still stands (a recycle). Neither is a restart, so neither is
+  pulsed, and ``restarted_at`` is the frame time of the first of the two changes.
+* ``no_clock``: the frame shows no clear countdown (P21). Pulsed at each read. The witness keeps
+  the last text over such reads: the same text after them counts from when it first showed, so a
+  stopped clock that comes back unchanged gives no pulse.
 
-Reading a clock with the fast model is a guess (G10) that no test has measured.
+Only the countdown counts. A screen can also show a wall clock or a planned T-0, which move while
+the countdown stands. The model lists each clock with its kind (``parse.parse_frame``); with no
+clock labelled countdown, or two different countdown texts, the read is ``no_clock``. The text and
+the label are the fast model's guess (G10).
 The witness thread never touches the Django database and waits with ``stop.wait``.
 """
 
@@ -54,10 +61,11 @@ ERROR_KIND = "clock_error"  # a failed read; the state is kept (not the group's 
 class ClockTracker:
     """The state machine. Not thread-safe: one witness thread is the only caller.
 
-    ``observe(text, at)`` takes the clock text of one read (None for no clock) and the frame
-    time, and returns the state to pulse, or None when there is nothing new to say (a clock that
-    goes on standing still after its one ``stopped``). ``restarted_at`` is the frame time of the
-    newest change of text that ended a stop, or None.
+    ``observe(text, at)`` takes the countdown text of one read (None for no countdown) and the
+    frame time, and returns the state to pulse, or None when there is nothing new to say (a clock
+    that goes on standing still after its one ``stopped``, or one new text after a stop, which
+    does not yet show that it runs). A read with no countdown changes nothing that is kept.
+    ``restarted_at`` is the frame time of the newest change of text that ended a stop, or None.
     """
 
     def __init__(self, still_s: float) -> None:
@@ -67,24 +75,37 @@ class ClockTracker:
         self._text: str | None = None
         self._since: datetime | None = None
         self._stopped = False
+        self._changed: tuple[str, datetime] | None = None  # one new text after a stop
         self.restarted_at: datetime | None = None
 
     def observe(self, text: str | None, at: datetime) -> str | None:
         if not text:
-            self._text = self._since = None
-            self._stopped = False
             return NO_CLOCK
-        if text != self._text:
-            if self._stopped:
-                self.restarted_at = at
-            self._text, self._since, self._stopped = text, at, False
-            return MOVING
         if self._stopped:
-            return None
+            return self._observe_stopped(text, at)
+        if text != self._text:
+            self._text, self._since = text, at
+            return MOVING
         if (at - self._since).total_seconds() >= self._still_s:
             self._stopped = True
             return STOPPED
         return MOVING
+
+    def _observe_stopped(self, text: str, at: datetime) -> str | None:
+        if text == self._text:
+            self._changed = None  # the new text was a misread
+            return None
+        if self._changed is None:
+            self._changed = (text, at)
+            return None
+        changed_text, changed_at = self._changed
+        if text != changed_text:  # it changed again: it runs
+            self.restarted_at = changed_at
+            self._text, self._since, self._stopped, self._changed = text, at, False, None
+            return MOVING
+        if (at - changed_at).total_seconds() >= self._still_s:  # set back, and it stands
+            self._text, self._since, self._changed = text, changed_at, None
+        return None
 
 
 class ClockWitness(Witness):

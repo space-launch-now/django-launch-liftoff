@@ -2,7 +2,8 @@
 
 ``parse_frame`` reads the one-frame reply of ``prompts.fast_frame_prompt`` (the clock witness) and
 of ``engine.prompts_text.text_frame_prompt`` (the text witness); the card fields (``overlay_text``,
-``scrub_card``, ``hold_card``) are optional and read as empty or false when missing.
+``scrub_card``, ``hold_card``) are optional and read as empty or false when missing. Its ``clock``
+is the launch countdown only (``_countdown_clock``).
 ``parse_speech_call`` reads the reply of ``prompts.transcript_prompt``.
 """
 
@@ -17,7 +18,14 @@ from launch_liftoff.errors import VisionError
 from launch_liftoff.types import TILE_STATES, ClockReading, SpeechCall, TileReading, TileState
 
 _FENCE = re.compile(r"```(?:json|JSON)?\s*(.*?)```", re.DOTALL)
-_CLOCK = re.compile(r"^\s*(?:T\s*)?([+\-\u2212\u2013])\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$", re.I)
+_CLOCK = re.compile(
+    r"^\s*(?:T\s*)?"
+    # The sign: the word MINUS or PLUS, which wins over a dash beside it, or a sign alone.
+    r"(?:(?:[+\-\u2212\u2013]\s*)?(MINUS|PLUS)(?:\s*[+\-\u2212\u2013])?"
+    r"|([+\-\u2212\u2013]))"
+    r"\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$",
+    re.I,
+)
 
 
 def extract_json(text: str) -> Any:
@@ -41,7 +49,8 @@ def extract_json(text: str) -> Any:
 
 
 def _read_clock(value: Any) -> ClockReading | None:
-    """Read ``T-00:03:12``, ``T+00:00:05``, ``-3:12`` or a signed integer of seconds."""
+    """Read ``T-00:03:12``, ``T-MINUS 00:03:12``, ``T+00:00:05``, ``-3:12`` or a signed integer
+    of seconds."""
     if value is None or value is False or value == "":
         return None
     if isinstance(value, bool):
@@ -56,15 +65,35 @@ def _read_clock(value: Any) -> ClockReading | None:
     match = _CLOCK.match(value)
     if not match:
         return None
-    sign, first, second, third = match.groups()
+    word, symbol, first, second, third = match.groups()
     if third is None:  # MM:SS
         hours, minutes, secs = 0, int(first), int(second)
     else:
         hours, minutes, secs = int(first), int(second), int(third)
     total = hours * 3600 + minutes * 60 + secs
-    minus = sign != "+"
+    minus = word.upper() == "MINUS" if word else symbol != "+"
     text = f"T{'-' if minus else '+'}{hours:02d}:{minutes:02d}:{secs:02d}"
     return ClockReading(-total if minus else total, text)
+
+
+def _countdown_clock(entry: dict[str, Any]) -> ClockReading | None:
+    """The launch countdown of one entry, or None when there is no clear one.
+
+    A ``clocks`` list counts only the clocks of kind ``countdown``; none of them, or two with
+    different texts, is no clock. An entry with no list has one ``clock``: the countdown.
+    """
+    if "clocks" not in entry:
+        return _read_clock(entry.get("clock"))
+    listed = entry["clocks"]
+    if not isinstance(listed, list):
+        return None
+    found: dict[str, ClockReading] = {}
+    for item in listed:
+        if isinstance(item, dict) and str(item.get("kind")).strip().lower() == "countdown":
+            reading = _read_clock(item.get("text"))
+            if reading is not None:
+                found[reading.text] = reading
+    return next(iter(found.values())) if len(found) == 1 else None
 
 
 def _state(value: Any) -> TileState:
@@ -115,7 +144,7 @@ def parse_frame(text: str, taken_at: datetime) -> TileReading:
     return TileReading(
         taken_at=taken_at,
         state=_state(chosen.get("state")),
-        clock=_read_clock(chosen.get("clock")),
+        clock=_countdown_clock(chosen),
         overlay_text=_strings(chosen.get("overlay_text")),
         scrub_card=chosen.get("scrub_card") is True,
         hold_card=chosen.get("hold_card") is True,

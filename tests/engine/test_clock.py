@@ -4,6 +4,7 @@ Every reply is hand-written and every picture is made in code. No model call, no
 sleep: the witness reads the frame time, never the wall clock, and the tests pass a fake ``now``.
 """
 
+import json
 import threading
 
 import pytest
@@ -63,6 +64,50 @@ def states(pulses):
     return [p.kind for p in pulses if p is not None]
 
 
+def read_clocks(rig, sec, *clocks):
+    """Like ``Rig.read`` for a frame with several clocks, each a ``(text, kind)`` pair."""
+    entries = [{"text": text, "kind": kind} for text, kind in clocks]
+    rig.queue(json.dumps({"tiles": [{"tile": 1, "state": "pad", "clocks": entries}]}))
+    rig.feed.push(stub_frame(at(sec)))
+    return rig.witness.step()
+
+
+# --- several clocks on one screen --------------------------------------------------------
+
+
+def test_a_stopped_countdown_stays_stopped_beside_moving_clocks():
+    rig = Rig()
+    rig.read(0, "T-00:00:28")
+    assert rig.read(4, "T-00:00:28").kind == STOPPED
+    out = [
+        read_clocks(
+            rig,
+            sec,
+            (f"T-00:{sec:02d}:00", "planned_t0"),
+            (f"+12:00:{sec:02d}", "wall"),
+            ("T-00:00:28", "countdown"),
+        )
+        for sec in (6, 8, 10, 12, 14)
+    ]
+    assert out == [None] * 5
+
+
+@pytest.mark.parametrize(
+    "clocks",
+    [
+        [("+12:00:05", "wall")],
+        [("T-00:10:00", "planned_t0")],
+        [("T-00:00:28", "other"), ("+12:00:05", "wall")],
+        [("T-00:00:28", "countdown"), ("T-00:10:00", "countdown")],
+    ],
+    ids=["wall only", "planned T-0 only", "none is a countdown", "two countdowns"],
+)
+def test_no_clear_countdown_gives_no_clock(clocks):
+    rig = Rig()
+    assert read_clocks(rig, 0, *clocks).kind == NO_CLOCK
+    assert read_clocks(rig, 2, *clocks).kind == NO_CLOCK
+
+
 # --- the states --------------------------------------------------------------------------
 
 
@@ -74,7 +119,7 @@ def test_a_clock_that_counts_down_gives_moving_each_read():
     assert all(p.witness == NAME == "clock" for p in out)
 
 
-def test_the_same_text_for_three_seconds_gives_one_stopped_then_moving_when_it_changes():
+def test_the_same_text_for_three_seconds_gives_one_stopped_then_moving_when_it_runs_again():
     rig = Rig()
     out = [rig.read(sec, text) for sec, text in [(0, "T-00:00:28"), (2, "T-00:00:28")]]
     assert states(out) == [MOVING, MOVING]  # 2 s of the same text is not enough
@@ -84,8 +129,9 @@ def test_the_same_text_for_three_seconds_gives_one_stopped_then_moving_when_it_c
     # The text goes on standing: one stopped pulse, then nothing.
     assert rig.read(6, "T-00:00:28") is None
     assert rig.read(8, "T-00:00:28") is None
-    # It changes: moving again, at once.
-    assert rig.read(10, "T-00:00:27").kind == MOVING
+    # One new text is not yet a running clock; the second change is.
+    assert rig.read(10, "T-00:00:27") is None
+    assert rig.read(12, "T-00:00:25").kind == MOVING
 
 
 def test_stopped_comes_at_exactly_three_seconds_not_before():
@@ -116,22 +162,65 @@ def test_text_that_is_not_a_clock_gives_no_clock():
     assert rig.read(0, "LAUNCH SOON").kind == NO_CLOCK
 
 
-def test_the_clock_coming_back_after_no_clock_is_moving_and_starts_a_new_count():
+def test_the_same_text_after_a_short_gap_goes_on_counting_the_still_time():
+    rig = Rig()
+    assert rig.read(0, "T-00:00:28").kind == MOVING
+    assert rig.read(1, None).kind == NO_CLOCK
+    assert rig.read(2, "T-00:00:28").kind == MOVING
+    assert rig.read(3, "T-00:00:28").kind == STOPPED
+
+
+def test_a_moving_clock_that_shows_the_same_text_after_a_long_gap_is_stopped():
     rig = Rig()
     assert rig.read(0, "T-00:00:28").kind == MOVING
     assert rig.read(2, None).kind == NO_CLOCK
-    assert rig.read(4, "T-00:00:28").kind == MOVING  # the same text, but the gap broke the run
-    assert rig.read(6, "T-00:00:28").kind == MOVING
-    assert rig.read(7, "T-00:00:28").kind == STOPPED
+    assert rig.read(4, "T-00:00:28").kind == STOPPED
 
 
-def test_a_stopped_clock_that_goes_blank_gives_no_clock_then_can_stop_again():
+def test_a_stopped_clock_with_the_same_text_after_a_gap_says_nothing():
+    # No "moving" (the hold tree reads it as a resume) and no second "stopped" (a newer hold).
     rig = Rig()
     rig.read(0, "T-00:00:28")
     assert rig.read(4, "T-00:00:28").kind == STOPPED
     assert rig.read(6, None).kind == NO_CLOCK
-    assert rig.read(8, "T-00:00:28").kind == MOVING
-    assert rig.read(11, "T-00:00:28").kind == STOPPED
+    assert rig.read(8, None).kind == NO_CLOCK
+    assert rig.read(10, "T-00:00:28") is None
+    assert rig.read(20, "T-00:00:28") is None
+
+
+def test_a_new_text_after_a_gap_is_a_restart():
+    rig = Rig()
+    rig.read(0, "T-00:00:28")
+    assert rig.read(4, "T-00:00:28").kind == STOPPED
+    rig.read(6, None)
+    assert rig.read(8, "T-00:00:27") is None
+    rig.read(10, None)
+    moved = rig.read(12, "T-00:00:23")
+    assert (moved.kind, moved.value) == (MOVING, {"restarted_at": iso(at(8))})
+
+
+def test_a_countdown_that_is_set_back_and_stands_is_no_restart():
+    # A recycle: a new text that stands still. "moving" here would end the hold, and the next
+    # "stopped" would send a second hold notice for the same hold.
+    rig = Rig()
+    rig.read(0, "T-00:00:28")
+    assert rig.read(4, "T-00:00:28").kind == STOPPED
+    assert [rig.read(sec, "T-00:15:00") for sec in (6, 8, 10, 12, 20)] == [None] * 5
+    # It starts later: the restart is the first change from the text that stood.
+    assert rig.read(22, "T-00:14:58") is None
+    moved = rig.read(24, "T-00:14:56")
+    assert (moved.kind, moved.value) == (MOVING, {"restarted_at": iso(at(22))})
+
+
+def test_one_wrong_read_of_a_stopped_countdown_is_no_restart():
+    rig = Rig()
+    rig.read(0, "T-00:00:28")
+    assert rig.read(4, "T-00:00:28").kind == STOPPED
+    assert rig.read(6, "T-00:00:23") is None
+    assert rig.read(8, "T-00:00:28") is None
+    # The wrong read is forgotten: a later new text is again a first change.
+    assert rig.read(10, "T-00:00:27") is None
+    assert rig.read(12, "T-00:00:28") is None
 
 
 def test_the_clock_counting_up_after_liftoff_is_moving():
@@ -146,18 +235,10 @@ def test_moving_after_a_stop_gives_the_time_of_the_restart_on_each_later_read():
     assert rig.read(0, "T-00:00:28").value == {}
     assert rig.read(4, "T-00:00:28").kind == STOPPED
     restart = {"restarted_at": iso(at(6))}
-    assert rig.read(6, "T-00:00:27").value == restart
+    assert rig.read(6, "T-00:00:27") is None
     assert rig.read(8, "T-00:00:25").value == restart
     assert rig.read(10, None).value == {}  # no clock: nothing to say about it
     assert rig.read(12, "T-00:00:21").value == restart
-
-
-def test_a_stopped_clock_that_goes_blank_and_comes_back_is_no_restart():
-    rig = Rig()
-    rig.read(0, "T-00:00:28")
-    assert rig.read(4, "T-00:00:28").kind == STOPPED
-    rig.read(6, None)
-    assert rig.read(8, "T-00:00:28").value == {}
 
 
 # --- no clock value in any pulse ---------------------------------------------------------
@@ -165,7 +246,7 @@ def test_a_stopped_clock_that_goes_blank_and_comes_back_is_no_restart():
 
 def test_no_pulse_holds_a_clock_value():
     rig = Rig(replies=())
-    texts = ["T-00:00:28", "T-00:00:28", "T-00:00:28", "T-00:00:27", None, "bad"]
+    texts = ["T-00:00:28", "T-00:00:28", "T-00:00:28", "T-00:00:27", "T-00:00:25", None, "bad"]
     out = [rig.read(2 * i, text) for i, text in enumerate(texts)]
     pulses = [p for p in out if p is not None]
     assert STOPPED in states(pulses) and NO_CLOCK in states(pulses)
@@ -281,6 +362,10 @@ def test_the_tracker_returns_the_state_for_each_read():
     assert tracker.observe("T-00:00:10", at(3)) == STOPPED
     assert tracker.observe("T-00:00:10", at(4)) is None
     assert tracker.observe(None, at(5)) == NO_CLOCK
+    assert tracker.observe("T-00:00:10", at(6)) is None
+    assert tracker.observe("T-00:00:09", at(7)) is None
+    assert tracker.observe("T-00:00:07", at(9)) == MOVING
+    assert tracker.restarted_at == at(7)
 
 
 def test_the_tracker_refuses_a_zero_still_time():
