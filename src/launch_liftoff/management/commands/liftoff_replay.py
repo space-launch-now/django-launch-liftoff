@@ -24,7 +24,7 @@ clock, text and wire witnesses poll on a timer; the replay gives each one the si
 that timer and waits for it, as it waits for a look (see ``_drive``).
 
 ``--post`` makes one summary of the replay against the live run and hands it to the host's
-poster (``launch_liftoff.replay_report``), after the replay's transaction has ended. The live run
+poster (``launch_liftoff.replay_command``), after the replay's transaction has ended. The live run
 is the row of ``--detection``, never a row found by ``--key``: the replay makes its own row.
 """
 
@@ -44,11 +44,11 @@ from pathlib import Path
 from typing import Any
 
 from django.conf import settings
-from django.core.management.base import BaseCommand, CommandError
+from django.core.management.base import CommandError
 from django.db import transaction
 from django.test.utils import override_settings
 
-from launch_liftoff import conf, replay_report
+from launch_liftoff import conf, replay_command, replay_runs
 from launch_liftoff.engine.eventlog import EventLogError, read_events, replay_calls
 from launch_liftoff.engine.feeds import FrameFeedLike
 from launch_liftoff.engine.registry import WitnessFactory
@@ -64,6 +64,7 @@ from launch_liftoff.engine.witnesses.look import LookWitness
 from launch_liftoff.engine.witnesses.text import TextWitness
 from launch_liftoff.engine.witnesses.wires import WireWitness
 from launch_liftoff.models import LiftoffDetection
+from launch_liftoff.replay_report import ReplayCall, ReplayReport
 from launch_liftoff.services import model_price
 from launch_liftoff.sources.file import FileFrameSource, load_frames
 from launch_liftoff.timeutil import iso
@@ -592,7 +593,7 @@ def _named_notifier(path: str) -> Iterator[Callable[[Notification], None]]:
             close()
 
 
-class Command(BaseCommand):
+class Command(replay_command.ReplayCommand):
     help = "Replay a recording through the liftoff watch with a named backend and print the delay."
 
     def add_arguments(self, parser):
@@ -657,14 +658,14 @@ class Command(BaseCommand):
             default="Go for Launch",
             help="The Launch Library status the record holds.",
         )
-        replay_report.add_post_arguments(parser)
+        replay_command.add_post_arguments(parser)
 
     def handle(self, *args, **options):
         # The override below must win over the admin row, so the row is ignored here.
         with conf.ignore_admin():
             report = self._replay(options)
         if report is not None:  # outside the blocks above: a rolled-back replay still posts
-            replay_report.finish(report, self.stdout.write)
+            replay_command.finish(report, self.stdout.write)
 
     def _recording(self, options) -> _Recording:
         directory = Path(options["recording"])
@@ -715,18 +716,15 @@ class Command(BaseCommand):
 
     # --- The replay -----------------------------------------------------------------------
 
-    def _replay(self, options) -> replay_report.ReplayReport | None:
+    def _replay(self, options) -> ReplayReport | None:
         """Run the replay. With ``--post``, return its report."""
         rec = self._recording(options)
         _refuse_near_now(rec.net, options)
         out = Path(options["events_out"]) if options["events_out"] else None
         if out is not None and out.exists() and out.stat().st_size > 0:
             raise CommandError(f"--events-out file already holds events: {out}")
-        live_file_calls = None
-        if options["post"] and options["live"]:  # before the run: a bad file costs no model call
-            live_file_calls = replay_report.read_live_calls(
-                options["live"], engine_parts(), self._note
-            )
+        # Before the run: a bad file costs no model call.
+        live_file_calls = self._live_file_calls(options, engine_parts())
         with _modes_backend(options["backend"], rec.directory) as named:
             if options["notifier"] is None:
                 return self._run_modes(
@@ -736,9 +734,6 @@ class Command(BaseCommand):
                 notifier = self._replay_notifier(host_notifier)
                 return self._run_modes(options, rec, out, _Tally(named), notifier, live_file_calls)
 
-    def _note(self, text: str) -> None:
-        self.stderr.write(f"note: {text}")
-
     def _run_modes(
         self,
         options,
@@ -746,8 +741,8 @@ class Command(BaseCommand):
         out: Path | None,
         backend: _Tally,
         notifier: Callable[[Notification], None],
-        live_file_calls: tuple[replay_report.ReplayCall, ...] | None,
-    ) -> replay_report.ReplayReport | None:
+        live_file_calls: tuple[ReplayCall, ...] | None,
+    ) -> ReplayReport | None:
         start = _when(options["start"]) if options["start"] else rec.frames[0].taken_at
         settle = _Settle()
         clock = _SimClock(start, settle)
@@ -817,8 +812,8 @@ class Command(BaseCommand):
         self._report(result, row, backend, clock(), options, waited_s=waits.get(seen, 0.0))
         if not options["post"]:
             return None
-        live = replay_report.find_live_run(options["detection"], self._note)
-        return replay_report.build_report(
+        live = replay_runs.find_live_run(options["detection"], self._note)
+        return replay_command.build_report(
             launch=options["name"],
             run=live,
             watched=replayed,
@@ -861,7 +856,7 @@ class Command(BaseCommand):
 
     def _print_calls(
         self, path: Path, first_frame: datetime, kept: bool
-    ) -> tuple[dict[datetime, float], replay_report.WatchedDecider, int]:
+    ) -> tuple[dict[datetime, float], replay_runs.WatchedDecider, int]:
         """Replay the event file through a fresh decider and print each call with its frame time
         and its seconds from the first frame of the recording. The decider reads no clock, so
         these are the calls of the run. Returns, for each call time, the real seconds the look
@@ -869,7 +864,7 @@ class Command(BaseCommand):
         after the replay; and the number of events read."""
         try:
             events = read_events(path).events
-            replayed = replay_report.WatchedDecider(engine_parts().decider())
+            replayed = replay_runs.WatchedDecider(engine_parts().decider())
             calls = list(replay_calls(events, replayed))
         except EventLogError as exc:
             raise CommandError(f"Cannot read the event log: {exc}") from exc
