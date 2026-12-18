@@ -23,14 +23,15 @@ STATE_VOCABULARY = """Tile states (use exactly one word per tile):
 - flying: the rocket is well above the pad, in flight.
 When you are unsure whether the rocket has moved, call it "ignition", not "rising"."""
 
-_CLOCK_RULES = """Clocks: list every clock on the tile, each with its text as shown and its kind:
-- "countdown": the launch countdown, T- before liftoff and T+ after. Keep its sign, for example
-  T-00:00:10 or T+00:00:05.
+_CLOCK_RULES = """Clocks: list every clock on the tile, each with its text copied as shown and its kind:
+- "countdown": the clock that counts down to liftoff and up after it. It shows T- or a minus sign
+  before liftoff and T+ or a plus sign after, whatever its label (for example -00:00:10 or
+  T+00:00:05). One clock with such a sign is the countdown.
 - "wall": a time-of-day clock (UTC or local).
-- "planned_t0": the planned T-0 or launch time.
-- "other": any other clock, or you cannot tell.
-When you cannot tell which clock is the countdown, call none of them "countdown". If no clock
-shows, use []. Never guess a clock.
+- "planned_t0": the planned time of T-0 or liftoff.
+- "other": any other clock.
+Never add a sign or a T that the screen does not show. When two clocks could be the countdown and
+you cannot tell which, call neither "countdown". If no clock shows, use []. Never guess a clock.
 The clocks are only a note: decide the state from the picture, never from the clock."""
 
 

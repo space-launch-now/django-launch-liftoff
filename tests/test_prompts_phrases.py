@@ -22,7 +22,11 @@ def test_the_frame_prompt_asks_for_every_clock_and_its_kind():
     for kind in ('"countdown"', '"wall"', '"planned_t0"', '"other"'):
         assert kind in flat
     assert '"clocks": [' in flat
-    assert 'call none of them "countdown"' in flat
+    assert 'call neither "countdown"' in flat
+    # A lone clock with a sign is the countdown, whatever its label; a sign is never added,
+    # so a time of day stays without one and the parser drops it.
+    assert 'One clock with such a sign is the countdown' in flat
+    assert "Never add a sign or a T that the screen does not show" in flat
 
 
 def test_the_frame_prompt_asks_for_no_card_answer_because_the_clock_witness_drops_it():
