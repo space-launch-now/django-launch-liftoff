@@ -8,15 +8,18 @@ It listens to the audio of the stream and puts out two kinds of pulse (witness `
   ``resumed`` or a ``called_off`` (P31, see ``speech_read``). Speech never calls a liftoff (P5).
 
 A read starts for one of three reasons (Tasks#1862: a scrub can be said in any words, so the phrase
-list is a fast path and no gate): a listed phrase in new words; the timer (``timed_read_s``, 30 s
-after the last read, whatever the words say); or a request from the watch loop through
-``ReadTrigger`` when another witness sees something strange (the clock stops or goes away, a card
-shows, the record changes, T-0 passes with no liftoff). Every reason waits for new words: the
-same transcript gets the same answer, so a read of words that an earlier read held is skipped.
+list is a fast path and no gate): a listed phrase in new words; the timer (whatever the words say:
+``timed_read_s``, 30 s after the last read, or ``speech_hold_read_s``, 10 s, while the watch is in
+``HOLD``, Tasks#2070); or a request from the watch loop through ``ReadTrigger`` when another
+witness sees something strange (the clock stops or goes away, a card shows, the record changes,
+T-0 passes with no liftoff). Every reason waits for new words: the same transcript gets the same
+answer, so a read of words that an earlier read held is skipped. A read is first in line for a
+model process (``priority``): it does not wait behind the looks. Each read logs one line with three
+times and no words: the end of the newest word it read, its start and the handling of its reply.
 When the audio ends, or the watch ends because the stream is gone, no later read will come: the
 words that no read has held are read once more (``last_read``).
-Each read covers the last ``speech_window_s`` (60 s) and reads start at most 30 s apart while
-words come, so the reads leave no gap in the audio.
+Each read covers the last ``speech_window_s`` (60 s) and reads start at most 30 s apart (10 s in
+``HOLD``) while words come, so the reads leave no gap in the audio.
 
 Each listen asks for the audio since the last listen and an overlap (see ``CLIP_S``). Most of it
 is audio that the last listen saw, and the witness stores each stretch of speech once.
@@ -40,6 +43,8 @@ from launch_liftoff.engine.speech_read import HeardWord, SpeechReader, token
 from launch_liftoff.engine.witness import Emit, Witness
 from launch_liftoff.errors import StreamEnded
 from launch_liftoff.phrases import speech_triggers
+from launch_liftoff.priority import first_in_line
+from launch_liftoff.timeutil import iso
 from launch_liftoff.types import (
     AudioClip,
     LanguageDetecting,
@@ -223,12 +228,25 @@ class ReadTrigger:
     ``last_read`` is the other way: at the end of a watch whose stream is gone the loop asks for
     one last read on its own thread, and waits for it. The witness stays attached for it after it
     stops, so the words it keeps can still be read.
+
+    It also carries whether the watch is in ``HOLD`` (``set_hold``, ``hold``), which sets the rate
+    of the timed reads. It keeps that with or without a witness, so a new witness has it at once.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._target: Callable[[str], None] | None = None
         self._last: Callable[[Emit, Callable[[], bool]], bool] | None = None
+        self._hold = False
+
+    def set_hold(self, hold: bool) -> None:
+        with self._lock:
+            self._hold = hold
+
+    @property
+    def hold(self) -> bool:
+        with self._lock:
+            return self._hold
 
     def attach_last_read(self, target: Callable[[Emit, Callable[[], bool]], bool]) -> None:
         with self._lock:
@@ -281,7 +299,8 @@ class SpeechWitness(Witness):
     clock (inject it in tests). ``spawn`` runs a model read: the default starts a daemon thread
     so a slow model does not stop the listening; a test passes ``lambda task: task()``.
     ``read_gap_s`` is the least time between the starts of two reads. ``timed_read_s`` is the
-    longest time between two reads while words come (``EngineParams.speech_timed_read_s``).
+    longest time between two reads while words come (``EngineParams.speech_timed_read_s``);
+    while ``trigger.hold`` is true it is ``EngineParams.speech_hold_read_s`` instead.
     ``trigger`` is the ``ReadTrigger`` that the loop uses to ask for a read at once. ``on_heard``
     is called after each listen that got a clip (also one that heard nothing) with the words the
     witness keeps (a copy, oldest first); the runner keeps them for the commentary of a notice.
@@ -290,7 +309,7 @@ class SpeechWitness(Witness):
     (``StreamEnded``); the witness then stops, and logs one INFO line.
 
     A read starts when new words hold a hold, scrub or resume phrase (``speech_triggers``; a
-    liftoff phrase does not start one), when ``timed_read_s`` have passed since the last read, or
+    liftoff phrase does not start one), when the timer's time has passed since the last read, or
     when the loop asks for one. A reason that comes while a read is in flight, or inside the gap,
     waits and starts the next read when both allow it. No read starts with no word that an
     earlier read has not held.
@@ -333,6 +352,7 @@ class SpeechWitness(Witness):
         self._timed = timedelta(
             seconds=params.speech_timed_read_s if timed_read_s is None else timed_read_s
         )
+        self._hold_timed = timedelta(seconds=params.speech_hold_read_s)
         self._trigger = trigger
         self._emit: Emit | None = None
         self._started_at: datetime | None = None  # the first listen: the first timed read waits
@@ -544,9 +564,12 @@ class SpeechWitness(Witness):
             )
 
     def _timer_due(self, now: datetime) -> bool:
-        """True when ``timed_read_s`` have passed since the last read (or the first listen)."""
+        """True when the time of the timer has passed since the last read (or the first listen):
+        ``timed_read_s``, or ``speech_hold_read_s`` in ``HOLD``."""
         since = self._last_read_at or self._started_at
-        return since is not None and now - since >= self._timed
+        hold = self._trigger is not None and self._trigger.hold
+        timed = self._hold_timed if hold else self._timed
+        return since is not None and now - since >= timed
 
     def _start_read_if_due(self, emit: Emit, now: datetime, *, triggered: bool) -> None:
         with self._lock:
@@ -599,10 +622,24 @@ class SpeechWitness(Witness):
 
     def _read(self, emit: Emit, words: list[HeardWord], now: datetime) -> None:
         try:
-            for pulse in self._reader.read(words, now):
+            try:
+                with first_in_line():
+                    pulses = self._reader.read(words, now)
+            finally:  # a read that fails is logged too
+                self._log_read(words, now)
+            for pulse in pulses:
                 emit(pulse)
         finally:
             self._read_ended()
+
+    def _log_read(self, words: list[HeardWord], started: datetime) -> None:
+        """One line for each read: times only, no word and no model text."""
+        logger.info(
+            "speech read: newest word %s, started %s, reply handled %s",
+            iso(max(w.end for w in words)),
+            iso(started),
+            iso(self._now()),
+        )
 
     def _read_ended(self) -> None:
         with self._read_done:

@@ -1114,7 +1114,9 @@ class _Watch:
         """Stop the running witnesses that the mode does not name and start the ones it names.
         In the late ``PRE_LAUNCH`` the slow look runs and the clock does not; in a ``COUNTDOWN``
         entered late with status Go the clock does not run (``_wanted``). Nothing starts once the
-        watch is ending."""
+        watch is ending. The speech witness reads more often in ``HOLD``, so its trigger is told
+        first (Tasks#2070)."""
+        self._read_trigger.set_hold(self._decider.mode == HOLD)
         if self._stream is None or self._witnesses_stopped:
             return
         wanted = self._applied = self._wanted()
