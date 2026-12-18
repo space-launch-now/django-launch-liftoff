@@ -1002,3 +1002,57 @@ def test_a_watch_that_is_told_to_stop_starts_no_last_read(live):
 
     assert result.outcome == "stream_ended"
     assert launch.kinds() == ["no_result"]
+
+
+# --- Tasks#2070: the speech witness knows when the watch is in HOLD -----------------------------
+
+
+class Told(Launch):
+    """A ``Launch`` that keeps what the read trigger says: at each sleep of the loop, and when
+    each witness is made."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.trigger = None
+        self.hold_at: dict[float, bool] = {}
+        self.hold_at_start: list[tuple[str, bool]] = []
+
+    def witnesses(self, ctx):
+        self.trigger = ctx.read_trigger
+        built = super().witnesses(ctx)
+
+        def told(name, factory):
+            def make():
+                self.hold_at_start.append((name, ctx.read_trigger.hold))
+                return factory()
+
+            return make
+
+        factories = {name: told(name, f) for name, f in built.factories.items()}
+        return Witnesses(factories, built.feed)
+
+    def sleep(self, seconds):
+        if self.trigger is not None:
+            self.hold_at[(self.now - NET).total_seconds()] = self.trigger.hold
+        super().sleep(seconds)
+
+
+def test_the_trigger_says_hold_while_the_watch_is_in_hold(live):
+    launch = Told(-60, {"clock": [stopped(-40), moving(-35)]}, stop_after=40)
+
+    launch.run()
+
+    # The clock stops at -40 and moves at -35: each is taken in that same second.
+    assert [s for s, hold in launch.hold_at.items() if hold] == [-40, -39, -38, -37, -36]
+    assert launch.hold_at[-35] is False
+
+
+def test_a_restart_in_hold_tells_the_trigger_before_the_witnesses_start(live):
+    Told(-60, {"clock": [stopped(-40)]}, stop_after=30).run()
+    LiftoffDetection.objects.update(lease_until=None)  # the first process died
+    again = Told(-20, {}, stop_after=3)
+
+    again.run()
+
+    assert ("speech", True) in again.hold_at_start
+    assert all(hold for _, hold in again.hold_at_start)

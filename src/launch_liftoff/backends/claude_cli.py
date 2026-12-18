@@ -47,6 +47,7 @@ from typing import Any
 from launch_liftoff.backends.anthropic import DEFAULT_STRONG_MODEL
 from launch_liftoff.errors import LimitReached, NotLoggedIn, VisionError
 from launch_liftoff.parse import extract_json
+from launch_liftoff.priority import is_first_in_line
 from launch_liftoff.types import ModelTokens, Tier, VisionReply
 
 logger = logging.getLogger(__name__)
@@ -563,8 +564,10 @@ class ClaudeCliPool:
     ``POOL_FIXED_ENV``. A process that fails, times out or ends is
     killed and not given back; the next look starts a fresh one. A process is also dropped after
     ``recycle_after`` looks. If no process is free, a call waits up to ``wait_s`` and then raises
-    ``VisionError``. A plan limit raises ``LimitReached`` and a missing sign-in ``NotLoggedIn``;
-    neither is retried here. Safe to call from several threads. Call ``close()`` when done.
+    ``VisionError``. While a call that is first in line waits (``priority.first_in_line``, the
+    speech read), no other call takes a freed or a new process. A plan limit raises
+    ``LimitReached`` and a missing sign-in ``NotLoggedIn``; neither is retried here. Safe to call
+    from several threads. Call ``close()`` when done.
     """
 
     def __init__(
@@ -588,6 +591,9 @@ class ClaudeCliPool:
         self._idle: list[_PoolChild] = []
         self._all: set[_PoolChild] = set()  # every live child, idle or busy
         self._starting = 0  # children being started: they count against ``size``
+        # Calls in ``_acquire`` that are first in line. While there is one, the others sleep on, so
+        # each wake is ``notify_all``: one ``notify`` could reach only a call that sleeps again.
+        self._first_waiting = 0
         self._closed = False
         self._cwd = tempfile.mkdtemp(prefix="liftoff-claude-pool-")  # empty: no project settings
 
@@ -617,26 +623,36 @@ class ClaudeCliPool:
             raise VisionError(f"claude command could not start: {type(exc).__name__}") from exc
 
     def _acquire(self) -> _PoolChild:
+        first = is_first_in_line()
         deadline = time.monotonic() + self.wait_s
         dead: list[_PoolChild] = []
         try:
             with self._cond:
-                while True:
-                    if self._closed:
-                        raise VisionError("The claude pool is closed")
-                    while self._idle:
-                        child = self._idle.pop()
-                        if child.alive():
-                            return child
-                        self._all.discard(child)  # it died while idle: a fresh one replaces it
-                        dead.append(child)
-                    if len(self._all) + self._starting < self.size:
-                        self._starting += 1
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise VisionError(f"No claude process was free within {self.wait_s:g} s")
-                    self._cond.wait(remaining)
+                self._first_waiting += first
+                try:
+                    while True:
+                        if self._closed:
+                            raise VisionError("The claude pool is closed")
+                        if first or not self._first_waiting:  # else: leave it to the first
+                            while self._idle:
+                                child = self._idle.pop()
+                                if child.alive():
+                                    return child
+                                self._all.discard(child)  # died while idle: a fresh one replaces it
+                                dead.append(child)
+                            if len(self._all) + self._starting < self.size:
+                                self._starting += 1
+                                break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise VisionError(
+                                f"No claude process was free within {self.wait_s:g} s"
+                            )
+                        self._cond.wait(remaining)
+                finally:
+                    if first:
+                        self._first_waiting -= 1
+                        self._cond.notify_all()  # the others may take what is left
         finally:
             for child in dead:
                 child.kill()
@@ -652,7 +668,7 @@ class ClaudeCliPool:
                 self._starting -= 1
                 if child is not None and not self._closed:
                     self._all.add(child)
-                self._cond.notify()
+                self._cond.notify_all()
         if self._closed:  # close() ran while the process started
             child.kill()
             raise VisionError("The claude pool is closed")
@@ -666,7 +682,7 @@ class ClaudeCliPool:
                 self._idle.append(child)
             else:
                 self._all.discard(child)
-            self._cond.notify()
+            self._cond.notify_all()
         if not keep:
             child.kill()
 

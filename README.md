@@ -69,7 +69,8 @@ recycle_after=200)` has the same `ask(image, prompt, tier, max_tokens, thinking)
 backends. It keeps `size` long-lived `claude` processes that speak stream-JSON. A look takes a free
 process, clears its context with `/clear` (not on its first use), sends the prompt and the picture
 inline, and reads events until the result. If no process is free after `wait_s`, the call fails
-with `VisionError`. A process that fails, times out or ends is killed (its own process tree) and
+with `VisionError`. A speech read of the `modes` engine goes first: while it waits, no other call
+takes a process. A process that fails, times out or ends is killed (its own process tree) and
 the next look starts a new one; each process is also replaced after `recycle_after` looks. Call
 `close()` (or use `with`) to end every process. It is safe to call from several threads.
 

@@ -14,7 +14,14 @@ from typing import Any
 __all__ = ["EngineParams"]
 
 # Numbers that have no settings column: ``from_settings`` leaves them at their code default.
-_CODE_ONLY = frozenset({"max_model_calls", "speech_timed_read_s", "no_liftoff_read_after_s"})
+_CODE_ONLY = frozenset(
+    {
+        "max_model_calls",
+        "speech_timed_read_s",
+        "speech_hold_read_s",
+        "no_liftoff_read_after_s",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -58,13 +65,20 @@ class EngineParams:
     in_flight_limit_s: float = 60.0
     # Tasks#1919: a cap on the model calls of one watch, whatever they cost. The `claude`
     # command backend reports no tokens, so ``MAX_COST_USD`` never ends a watch that uses it.
-    # The default is a guess: about 40 minutes of HOLD at its rates, or ten normal countdowns.
+    # The default is a guess: ten normal countdowns, or about 37 minutes of HOLD. HOLD makes at
+    # most 54 calls a minute: clock 30, text 12, slow look 6, speech 6. With a scrub open the
+    # look runs each second too (60 more), and the cap then holds about 17 minutes. The cap
+    # counts the whole watch.
     # It has no settings column (no migration); a host passes its own ``EngineParams``.
     max_model_calls: int = 2000
     # Tasks#1862 (guesses of the design write-up; no settings column): the speech witness reads
     # the transcript each 30 s whatever the words say, so a scrub in words that no phrase list
     # holds is still heard; and when T-0 passes with no liftoff a read starts 20 s after T-0.
     speech_timed_read_s: float = 30.0
+    # Tasks#2070 (no settings column): in HOLD the liftoff detector waits for words that change
+    # the mode, so the speech witness reads each 10 s while new words come. Its ``READ_GAP_S``
+    # (10 s) is the floor: a smaller number here reads no faster.
+    speech_hold_read_s: float = 10.0
     no_liftoff_read_after_s: float = 20.0
 
     @classmethod

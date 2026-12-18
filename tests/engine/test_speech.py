@@ -28,6 +28,7 @@ from launch_liftoff.engine.witnesses.speech import (
     COUNTDOWN_KIND,
     LAST_READ_WAIT_S,
     SPEECH,
+    ReadTrigger,
     SpeechWitness,
     find_countdowns,
     speech_factory,
@@ -35,6 +36,7 @@ from launch_liftoff.engine.witnesses.speech import (
 )
 from launch_liftoff.errors import StreamEnded, VisionError
 from launch_liftoff.phrases import speech_triggers
+from launch_liftoff.priority import is_first_in_line
 from launch_liftoff.prompts import transcript_prompt
 from launch_liftoff.store import LEASE_MIN_S
 from launch_liftoff.testing import RecordedVision
@@ -619,8 +621,6 @@ def test_the_timed_reads_leave_no_gap_in_the_audio():
 
 
 def test_a_request_from_the_watch_loop_starts_a_read_with_no_phrase_and_no_timer():
-    from launch_liftoff.engine.witnesses.speech import ReadTrigger
-
     trigger = ReadTrigger()
     vision = RecordedVision([json_reply(called_off=True, quote="that is it for tonight")])
     witness, out, clock = make(Script(say(OUTSIDE_THE_LIST, 95, 0.5)), vision, trigger=trigger)
@@ -633,8 +633,6 @@ def test_a_request_from_the_watch_loop_starts_a_read_with_no_phrase_and_no_timer
 
 
 def test_a_request_with_no_witness_attached_does_nothing():
-    from launch_liftoff.engine.witnesses.speech import ReadTrigger
-
     ReadTrigger().request("clock_stopped")  # no target: no error
 
 
@@ -726,3 +724,86 @@ def test_the_last_read_starts_no_read_when_the_stop_comes_while_it_waits():
 def test_the_wait_for_a_read_in_flight_leaves_half_of_the_lease():
     # The loop saves a fresh lease just before the last read; the new read needs the rest of it.
     assert LAST_READ_WAIT_S <= LEASE_MIN_S / 2
+
+
+# --- Tasks#2070: the HOLD state, one log line for each read, a read goes first -------------------
+
+
+def test_the_trigger_keeps_the_hold_state_with_no_witness_attached():
+    trigger = ReadTrigger()
+    assert trigger.hold is False
+    trigger.set_hold(True)
+    assert trigger.hold is True
+    trigger.set_hold(False)
+    assert trigger.hold is False
+
+
+INVENTED = "zorblat quimby vexel"  # in no log message of the module
+
+
+class SlowVision:
+    """A hand-written model that takes three seconds of the clock for its reply."""
+
+    def __init__(self, clock, reply):
+        self.clock = clock
+        self.reply = reply
+        self.first_in_line: list[bool] = []
+
+    def ask(self, image, prompt, tier, max_tokens=None, thinking=None):
+        self.first_in_line.append(is_first_in_line())
+        self.clock.seconds += 3
+        return RecordedVision([self.reply]).ask(image, prompt, tier)
+
+
+def read_lines(caplog):
+    return [r for r in caplog.records if r.getMessage().startswith("speech read: ")]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        json_reply(called_off=True, quote=INVENTED),
+        VisionError(f"the model said {INVENTED}"),
+    ],
+    ids=["a reply", "a failure"],
+)
+def test_each_read_logs_one_line_with_its_three_times_and_no_words(caplog, reply):
+    caplog.set_level(logging.DEBUG)
+    clock = Clock()
+    trigger = ReadTrigger()
+    words = say(INVENTED, 95, 0.5)
+    witness, out, _ = make(Script(words), SlowVision(clock, reply), clock=clock, trigger=trigger)
+    witness._emit = out.append
+    trigger.attach(witness.request_read)
+    step(witness, out)
+    trigger.request("clock_stopped")
+
+    assert len(out) == 1
+    (line,) = read_lines(caplog)
+    assert line.levelno == logging.INFO
+    assert line.getMessage() == (
+        f"speech read: newest word {words[-1].end.isoformat()}, "
+        f"started {at(100).isoformat()}, reply handled {at(103).isoformat()}"
+    )
+    for record in caplog.records:
+        assert not any(word in record.getMessage() for word in INVENTED.split())
+
+
+def test_the_last_read_logs_the_line_too(caplog):
+    caplog.set_level(logging.INFO)
+    witness, out, _ = make(Script(say(INVENTED, 95, 0.5)), RecordedVision([json_reply()]))
+    step(witness, out)
+
+    assert witness.last_read(out.append) is True
+    assert len(read_lines(caplog)) == 1
+
+
+def test_a_speech_read_is_first_in_line_and_the_mark_ends_with_the_read():
+    clock = Clock()
+    vision = SlowVision(clock, json_reply())
+    witness, out, _ = make(Script(say(INVENTED, 95, 0.5)), vision, clock=clock)
+    step(witness, out)
+
+    assert witness.last_read(out.append) is True  # on this thread, as the loop thread calls it
+    assert vision.first_in_line == [True]
+    assert is_first_in_line() is False
