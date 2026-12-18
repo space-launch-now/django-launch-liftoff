@@ -109,17 +109,13 @@ class Command(BaseCommand):
 
     def _post(self, options, decider, events_read: int, live_file_calls) -> None:
         run = replay_report.find_live_run(options["detection"], self._note, options["file"])
-        report = replay_report.ReplayReport(
+        report = replay_report.build_report(
             launch=options["name"] or run.launch_key or "unknown launch",
-            attempt=run.attempt,
-            detection_id=run.detection_id,
-            module_version=replay_report.module_version(),
-            calls=decider.calls,
-            final_mode=decider.mode,
+            run=run,
+            watched=decider,
             end_reason=decider.end_reason,
             events_read=events_read,
-            events_dropped=decider.dropped_count,
-            live_calls=run.calls if live_file_calls is None else live_file_calls,
+            live_file_calls=live_file_calls,
         )
         replay_report.finish(report, self.stdout.write)
 

@@ -356,6 +356,31 @@ def module_version() -> str:
 # --- The commands --------------------------------------------------------------------------------
 
 
+def build_report(
+    *,
+    launch: str,
+    run: LiveRun,
+    watched: WatchedDecider,
+    end_reason: str,
+    events_read: int,
+    live_file_calls: tuple[ReplayCall, ...] | None,
+) -> ReplayReport:
+    """The report of a replay that ``watched`` saw, against the live ``run``. The calls of the
+    ``--live`` file (``live_file_calls``, None with no file) win over the stored ones."""
+    return ReplayReport(
+        launch=launch,
+        attempt=run.attempt,
+        detection_id=run.detection_id,
+        module_version=module_version(),
+        calls=watched.calls,
+        final_mode=watched.mode,
+        end_reason=end_reason,
+        events_read=events_read,
+        events_dropped=watched.dropped_count,
+        live_calls=run.calls if live_file_calls is None else live_file_calls,
+    )
+
+
 def add_post_arguments(parser: CommandParser) -> None:
     parser.add_argument(
         "--post",

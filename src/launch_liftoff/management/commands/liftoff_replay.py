@@ -729,14 +729,12 @@ class Command(BaseCommand):
             )
         with _modes_backend(options["backend"], rec.directory) as named:
             if options["notifier"] is None:
-                report = self._run_modes(options, rec, out, _Tally(named), self._stub_notifier())
-            else:
-                with _named_notifier(options["notifier"]) as host_notifier:
-                    notifier = self._replay_notifier(host_notifier)
-                    report = self._run_modes(options, rec, out, _Tally(named), notifier)
-        if report is None or live_file_calls is None:
-            return report
-        return replace(report, live_calls=live_file_calls)
+                return self._run_modes(
+                    options, rec, out, _Tally(named), self._stub_notifier(), live_file_calls
+                )
+            with _named_notifier(options["notifier"]) as host_notifier:
+                notifier = self._replay_notifier(host_notifier)
+                return self._run_modes(options, rec, out, _Tally(named), notifier, live_file_calls)
 
     def _note(self, text: str) -> None:
         self.stderr.write(f"note: {text}")
@@ -748,6 +746,7 @@ class Command(BaseCommand):
         out: Path | None,
         backend: _Tally,
         notifier: Callable[[Notification], None],
+        live_file_calls: tuple[replay_report.ReplayCall, ...] | None,
     ) -> replay_report.ReplayReport | None:
         start = _when(options["start"]) if options["start"] else rec.frames[0].taken_at
         settle = _Settle()
@@ -819,17 +818,13 @@ class Command(BaseCommand):
         if not options["post"]:
             return None
         live = replay_report.find_live_run(options["detection"], self._note)
-        return replay_report.ReplayReport(
+        return replay_report.build_report(
             launch=options["name"],
-            attempt=live.attempt,
-            detection_id=live.detection_id,
-            module_version=replay_report.module_version(),
-            calls=replayed.calls,
-            final_mode=replayed.mode,
+            run=live,
+            watched=replayed,
             end_reason=result.outcome or "none: the run gave no outcome",
             events_read=events_read,
-            events_dropped=replayed.dropped_count,
-            live_calls=live.calls,
+            live_file_calls=live_file_calls,
         )
 
     def _replay_notifier(
