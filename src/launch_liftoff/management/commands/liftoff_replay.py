@@ -825,6 +825,7 @@ class Command(BaseCommand):
             end_reason=result.outcome or "none: the run gave no outcome",
             events_read=events_read,
             live_file_calls=live_file_calls,
+            not_replayed=skipped,
         )
 
     def _replay_notifier(

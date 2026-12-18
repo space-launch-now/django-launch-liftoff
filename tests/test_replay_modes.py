@@ -933,6 +933,25 @@ def test_post_posts_one_message_after_the_rows_are_rolled_back(recording, poster
     assert LiftoffDetection.objects.count() == 1  # the live row alone
 
 
+@pytest.mark.parametrize(
+    ("witnesses", "skipped"),
+    [
+        ("look", "clock, text, light, motion, speech"),
+        ("all", "speech (a recording has no audio)"),
+    ],
+)
+def test_the_summary_names_the_witnesses_a_frame_replay_did_not_run(
+    recording, poster, witnesses, skipped
+):
+    text = run(recording, "--post", "--witnesses", witnesses)
+
+    (report,) = posted
+    lines = report.message(clean=lambda outside: f"<{outside}>").splitlines()
+    start = lines.index("Run")
+    assert f"not replayed: {skipped}" in lines[start : lines.index("", start)]  # as it is
+    assert f"(not {skipped})" in text
+
+
 def test_post_takes_the_live_calls_from_a_file_and_no_row_by_the_replay_key(
     recording, poster, tmp_path
 ):

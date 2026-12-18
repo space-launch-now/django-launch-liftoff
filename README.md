@@ -385,6 +385,8 @@ file name `<key>-a<attempt>.jsonl` names. `--live FILE` takes the live calls fro
 the live run instead of the stored `LiftoffCall` rows. Without `--live`, the message says that the live
 calls are not known when there is no row, when the row is still `watching`, or when its outcome is
 `liftoff` or `scrub` and it has no `LiftoffCall` row of that kind. Without `--post` nothing changes.
+The message of `liftoff_replay` names the witnesses that it did not run, such as speech (a recording
+has no audio). A change from the live result can come from a witness that did not run.
 
 The poster is host code. Name it in `LAUNCH_LIFTOFF["REPLAY_POSTER"]` (`package.module.function`
 or `package.module:function`; a host setting only, not in the admin). It is called once with the

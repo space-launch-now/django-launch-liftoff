@@ -104,6 +104,7 @@ def test_post_hands_one_report_to_the_host_poster(tmp_path, poster):
     assert "events read: 2" in lines
     assert "events dropped as late: 0" in lines
     assert SENTINEL not in message + out + err
+    assert "not replayed" not in message  # recorded events: every witness that ran is in them
     assert message.count("2026-12-20") == 1
     assert report.message() in out  # the printed message, with no link base
     assert out.count("Replay summary") == 1

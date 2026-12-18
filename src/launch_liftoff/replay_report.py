@@ -66,6 +66,7 @@ class ReplayReport:
     events_read: int
     events_dropped: int
     live_calls: tuple[ReplayCall, ...] | None = None
+    not_replayed: str = ""  # the witnesses the replay did not run; empty when it names none
 
     def message(self, link_base: str = "", clean: Callable[[str], str] = str) -> str:
         """The plain text of the report. The summary and the analysis each show at most
@@ -83,6 +84,8 @@ class ReplayReport:
                 f"module: {self.module_version}",
                 f"link: {link_base.rstrip('/')}{RUN_PATH}{self.detection_id}",
             ]
+        if self.not_replayed:
+            run.append(f"not replayed: {self.not_replayed}")
         calls = _capped([_summary_line(call, day, clean) for call in self.calls]) or ["- no calls"]
         return "\n".join(
             [
@@ -395,6 +398,7 @@ def build_report(
     end_reason: str,
     events_read: int,
     live_file_calls: tuple[ReplayCall, ...] | None,
+    not_replayed: str = "",
 ) -> ReplayReport:
     """The report of a replay that ``watched`` saw, against the live ``run``. The calls of the
     ``--live`` file (``live_file_calls``, None with no file) win over the stored ones."""
@@ -409,6 +413,7 @@ def build_report(
         events_read=events_read,
         events_dropped=watched.dropped_count,
         live_calls=run.calls if live_file_calls is None else live_file_calls,
+        not_replayed=not_replayed,
     )
 
 
