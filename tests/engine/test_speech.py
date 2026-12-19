@@ -807,3 +807,98 @@ def test_a_speech_read_is_first_in_line_and_the_mark_ends_with_the_read():
     assert witness.last_read(out.append) is True  # on this thread, as the loop thread calls it
     assert vision.first_in_line == [True]
     assert is_first_in_line() is False
+
+
+# --- Tasks#2029: one log line for the times of each new stretch of speech ----------------------
+
+
+def heard_lines(caplog):
+    return [r for r in caplog.records if r.getMessage().startswith("speech heard: ")]
+
+
+class TimedScript(Script):
+    """A ``Script`` whose audio takes one second of the clock and whose transcriber takes two."""
+
+    def __init__(self, clock, *chunks):
+        super().__init__(*chunks)
+        self.clock = clock
+
+    def audio(self, seconds: float):
+        self.clock.seconds += 1
+        return super().audio(seconds)
+
+    def transcribe(self, _clip: AudioClip, *, stream=None) -> list[Segment]:
+        self.clock.seconds += 2
+        return super().transcribe(_clip, stream=stream)
+
+
+def heard_line(start, end, listened=100):
+    """The line of a stretch from ``start`` to ``end`` of a ``TimedScript`` listen."""
+    return (
+        f"speech heard: audio {at(start).isoformat()} to {at(end).isoformat()}, "
+        f"listen started {at(listened).isoformat()}, clip got {at(listened + 1).isoformat()}, "
+        f"clip end {at(30).isoformat()}, "
+        f"transcriber returned {at(listened + 3).isoformat()}"
+    )
+
+
+def test_a_new_stretch_of_speech_logs_its_times_and_no_words(caplog):
+    caplog.set_level(logging.DEBUG)
+    clock = Clock()
+    words = say(INVENTED, 5, 0.5)
+    witness, out, _ = make(TimedScript(clock, words), clock=clock)
+    step(witness, out)
+
+    (line,) = heard_lines(caplog)
+    assert line.levelno == logging.INFO
+    assert line.getMessage() == heard_line(5, 6.4)
+    for record in caplog.records:
+        assert not any(word in record.getMessage() for word in INVENTED.split())
+
+
+def test_each_new_stretch_logs_its_own_line(caplog):
+    caplog.set_level(logging.INFO)
+    clock = Clock()
+    words = say("zorblat", 5) + say("quimby", 12)
+    witness, out, _ = make(TimedScript(clock, words), clock=clock)
+    step(witness, out)
+
+    assert [r.getMessage() for r in heard_lines(caplog)] == [
+        heard_line(5, 5.4),
+        heard_line(12, 12.4),
+    ]
+
+
+def test_words_heard_before_log_no_line(caplog):
+    caplog.set_level(logging.INFO)
+    clock = Clock()
+    first = [HeardWord(at(5), at(5.4), "to"), HeardWord(at(6), at(6.2), "quim")]
+    # The same words again: one corrected, one whole now. Then one new word after them.
+    again = [HeardWord(at(5), at(5.4), "two"), HeardWord(at(6), at(6.4), "quimby")]
+    later = again + [HeardWord(at(12), at(12.4), "vexel")]
+    witness, out, _ = make(TimedScript(clock, first, again, later), clock=clock)
+    step(witness, out)
+    caplog.clear()
+
+    step(witness, out)
+    assert heard_lines(caplog) == []
+    step(witness, out)
+
+    assert [r.getMessage() for r in heard_lines(caplog)] == [heard_line(12, 12.4, listened=106)]
+
+
+def test_on_heard_gets_the_end_of_the_newest_clip_heard():
+    ends = []
+    clips = [clip(10), clip(0)]  # the second one ends before the first
+    witness = SpeechWitness(
+        lambda seconds: clips.pop(0),
+        Script(),
+        RecordedVision([]),
+        now=lambda: NOW,
+        on_heard=lambda words, heard_to: ends.append(heard_to),
+    )
+
+    witness.step(lambda pulse: None)
+    witness.step(lambda pulse: None)
+
+    assert ends == [at(40), at(40)]
