@@ -439,8 +439,7 @@ class SpeechWitness(Witness):
                 else []
             )
             transcribed_at = self._now()
-            first: list[HeardWord] = []
-            new = self._remember(heard, first)
+            new, first = self._remember(heard)
         except StreamEnded:
             raise
         except Exception as exc:
@@ -532,11 +531,9 @@ class SpeechWitness(Witness):
         self._last_end = end if self._last_end is None else max(end, self._last_end)
         self._last_listen = listened_at
 
-    def _remember(
-        self, heard: list[HeardWord], first: list[HeardWord] | None = None
-    ) -> list[HeardWord]:
-        """Store the words that an earlier clip did not give. Return them, and add to ``first``
-        those heard for the first time (not a change of a stored word).
+    def _remember(self, heard: list[HeardWord]) -> tuple[list[HeardWord], list[HeardWord]]:
+        """Store the words that an earlier clip did not give. Return them, and those of them
+        heard for the first time (not a change of a stored word).
 
         The transcriber gives a word of a window that the clip cuts short with its end at the cut
         and gives it again, with its true end, when the window is whole; a model may also change
@@ -549,6 +546,7 @@ class SpeechWitness(Witness):
         with self._lock:
             latest = max((w.end for w in [*self._words, *heard]), default=None)
             new: list[HeardWord] = []
+            first: list[HeardWord] = []
             for word in heard:
                 if latest is not None and word.end < latest - self._keep:
                     continue
@@ -556,8 +554,7 @@ class SpeechWitness(Witness):
                 if at is None:
                     new.append(word)
                     self._words.append(word)
-                    if first is not None:
-                        first.append(word)
+                    first.append(word)
                     continue
                 old = self._words[at]
                 if token(old.text) != token(word.text):
@@ -569,7 +566,7 @@ class SpeechWitness(Witness):
                 cutoff = max(w.end for w in self._words) - self._keep
                 self._words = [w for w in self._words if w.end >= cutoff]
                 self._words.sort(key=lambda w: w.start)  # the readers need time order
-        return new
+        return new, first
 
     def _emit_countdowns(self, emit: Emit, now: datetime) -> None:
         with self._lock:

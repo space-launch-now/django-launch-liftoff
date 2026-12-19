@@ -266,13 +266,9 @@ def test_a_word_heard_again_with_other_text_for_the_same_time_is_one_word():
         return HeardWord(t + timedelta(seconds=start), t + timedelta(seconds=end), text)
 
     witness = SpeechWitness(lambda s: None, None, RecordedVision([]))
-    assert [
-        w.text for w in witness._remember([word("to", 10.0, 10.4), word("go", 11.0, 11.4)])
-    ] == [
-        "to",
-        "go",
-    ]
-    new = witness._remember([word("two", 10.05, 10.45), word("go", 11.0, 11.4)])
+    new, _ = witness._remember([word("to", 10.0, 10.4), word("go", 11.0, 11.4)])
+    assert [w.text for w in new] == ["to", "go"]
+    new, _ = witness._remember([word("two", 10.05, 10.45), word("go", 11.0, 11.4)])
     assert [w.text for w in new] == ["two"]  # a correction is new text; the repeat is not
     assert [w.text for w in witness._words] == ["two", "go"]
 
@@ -504,7 +500,7 @@ def test_a_word_heard_again_with_new_times_does_not_send_the_same_count_twice():
 def test_a_long_word_does_not_swallow_the_short_words_that_fall_inside_it():
     witness = _bare_witness()
     witness._remember([_heard("ten", 0, 4.0)])
-    new = witness._remember([_heard("nine", 1, 1.5), _heard("eight", 2, 2.5)])
+    new, _ = witness._remember([_heard("nine", 1, 1.5), _heard("eight", 2, 2.5)])
     assert [w.text for w in new] == ["nine", "eight"]
     assert sorted(w.text for w in witness._words) == ["eight", "nine", "ten"]
 
@@ -512,14 +508,14 @@ def test_a_long_word_does_not_swallow_the_short_words_that_fall_inside_it():
 def test_a_word_of_no_length_matches_the_same_word_heard_again():
     witness = _bare_witness()
     witness._remember([_heard("a", 5, 5)])
-    assert witness._remember([_heard("a", 5.0, 5.6)]) == []
+    assert witness._remember([_heard("a", 5.0, 5.6)]) == ([], [])
     assert [w.text for w in witness._words] == ["a"]
 
 
 def test_a_word_that_follows_a_shortened_word_is_kept():
     witness = _bare_witness()
     witness._remember([_heard("six", 9.0, 10.0)])
-    new = witness._remember([_heard("six", 9.0, 9.6), _heard("five", 9.7, 10.2)])
+    new, _ = witness._remember([_heard("six", 9.0, 9.6), _heard("five", 9.7, 10.2)])
     assert [w.text for w in new] == ["five"]
     assert [w.text for w in witness._words] == ["six", "five"]
 
@@ -527,7 +523,7 @@ def test_a_word_that_follows_a_shortened_word_is_kept():
 def test_a_word_far_before_the_newest_is_new_when_it_holds_no_stored_time():
     witness = _bare_witness()
     witness._remember([_heard("one", 10, 10.4), _heard("two", 20, 20.4)])
-    new = witness._remember([_heard("late", 15, 15.4)])
+    new, _ = witness._remember([_heard("late", 15, 15.4)])
     assert [w.text for w in new] == ["late"]
 
 
@@ -739,7 +735,7 @@ def test_each_second_is_stored_once_and_a_count_sent_once_whatever_the_phase(see
 def test_pieces_of_one_word_that_touch_at_a_window_edge_are_one_word():
     witness = _bare_witness()
     witness._remember([_heard("one", 0.0, 0.54)])
-    new = witness._remember([_heard("one", 0.54, 0.7)])
+    new, _ = witness._remember([_heard("one", 0.54, 0.7)])
     assert new == []
     assert [(w.start, w.end) for w in witness._words] == [
         (_heard("one", 0, 0).start, _heard("one", 0.7, 0.7).start)

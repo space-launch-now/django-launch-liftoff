@@ -378,9 +378,10 @@ def test_the_four_verdicts_from_a_real_speech_witness(lines, audio, verdict):
 class SpokenLaunch(FedLaunch):
     """A launch whose speech witness hands the log some made-up words."""
 
-    def __init__(self, *args, words=None, **kwargs):
+    def __init__(self, *args, words=None, heard_to=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.words = words
+        self.heard_to = heard_to  # the end of the audio the witness read
         self.on_heard = None
 
     def witnesses(self, ctx):
@@ -389,7 +390,7 @@ class SpokenLaunch(FedLaunch):
 
     def sleep(self, seconds):
         if self.words is not None and self.on_heard is not None:
-            self.on_heard(self.words)
+            self.on_heard(self.words, self.heard_to)
             self.words = None
         super().sleep(seconds)
 
@@ -458,22 +459,8 @@ def test_a_hold_notice_keeps_its_commentary_for_a_retry(liftoff_settings):
     assert launch.sent[1].speech_verdict == "agrees"
 
 
-class DeafLaunch(SpokenLaunch):
-    """A ``SpokenLaunch`` whose speech witness read its audio to ``heard_to`` and no further."""
-
-    def __init__(self, *args, heard_to, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.heard_to = heard_to
-
-    def sleep(self, seconds):
-        if self.words is not None and self.on_heard is not None:
-            self.on_heard(self.words, self.heard_to)
-            self.words = None
-        FedLaunch.sleep(self, seconds)
-
-
 def test_a_call_notice_says_that_the_audio_was_not_heard(liftoff_settings):
-    launch = DeafLaunch(-60, {"look": [look(1, True), look(2, True)]}, words=[], heard_to=at(-70))
+    launch = SpokenLaunch(-60, {"look": [look(1, True), look(2, True)]}, words=[], heard_to=at(-70))
 
     launch.run()
 
@@ -485,7 +472,7 @@ def test_a_no_result_notice_measures_the_audio_heard_from_now(liftoff_settings):
     # The newest word and the end of the audio are the same: only the clock of the end of the
     # watch shows that the audio stopped long before.
     words = say("good evening everyone", -80)
-    launch = DeafLaunch(
+    launch = SpokenLaunch(
         -60,
         {"look": [look(offset, False) for offset in range(-20, -5)]},
         words=words,

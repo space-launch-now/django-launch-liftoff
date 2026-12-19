@@ -147,18 +147,23 @@ class HeardLog:
             return list(self._words), self._listens > 0, self._heard_to
 
 
+_Line = tuple[datetime, datetime, str]  # a stretch of speech: start, end, text
+
+
 def _clock(at: datetime) -> str:
     return f"{to_utc(at):%H:%M:%S}"
 
 
-def _lines(words: Sequence[HeardWord]) -> list[tuple[datetime, str]]:
-    """The stretches of speech as ``(start, text)``, oldest first."""
-    return [(line[0].start, " ".join(w.text for w in line)) for line in group_words(words)]
+def _lines(words: Sequence[HeardWord]) -> list[_Line]:
+    """The stretches of speech as ``(start, end, text)``, oldest first."""
+    return [
+        (line[0].start, line[-1].end, " ".join(w.text for w in line)) for line in group_words(words)
+    ]
 
 
-def _heard_lines(lines: Sequence[tuple[datetime, str]]) -> tuple[str, ...]:
+def _heard_lines(lines: Sequence[_Line]) -> tuple[str, ...]:
     out = []
-    for start, text in lines[-HEARD_LINES:]:
+    for start, _, text in lines[-HEARD_LINES:]:
         text = " ".join(text.split())
         if len(text) > HEARD_CHARS - 12:
             text = text[: HEARD_CHARS - 15].rstrip() + "..."
@@ -167,7 +172,7 @@ def _heard_lines(lines: Sequence[tuple[datetime, str]]) -> tuple[str, ...]:
 
 
 def _hits(
-    lines: Sequence[tuple[datetime, str]], events: Sequence[Event], at: datetime
+    lines: Sequence[_Line], events: Sequence[Event], at: datetime
 ) -> list[tuple[datetime, str]]:
     """The kinds of speech in the window around ``at`` as ``(time, kind)``, oldest first: the
     phrases of each line, the ``read`` pulses of the speech witness and its ``countdown``
@@ -175,7 +180,7 @@ def _hits(
     lo, hi = at - timedelta(seconds=WINDOW_BEFORE_S), at + timedelta(seconds=WINDOW_AFTER_S)
     found = [
         (start, kind)
-        for start, text in lines
+        for start, _, text in lines
         if lo <= start <= hi
         for kind in sorted(speech_triggers(text))
     ]
@@ -262,10 +267,9 @@ def judge(
     forward = anchor + timedelta(seconds=WINDOW_AFTER_S if at else 0)
     nearby = [w for w in words if w.end >= back and w.start <= forward]
     lines = _lines(nearby)
-    line_ends = [line[-1].end for line in group_words(nearby)]
     heard = _heard_lines(lines)
     if call_kind is None:
-        return _judge_no_call(heard, lines, line_ends, end, unheard_s)
+        return _judge_no_call(heard, lines, end, unheard_s)
     hits = _hits(lines, heard_pulses, anchor)
     expected = _EXPECTED.get(call_kind)
     agree_from = anchor - timedelta(seconds=AGREE_BEFORE_S)
@@ -281,19 +285,19 @@ def judge(
             DISAGREES,
             f"heard {_words_of(kind)} {_offset(when, anchor)}, not {expected} words",
         )
-    return Commentary(heard, SILENT, _silent_note(line_ends, end, expected, unheard_s))
+    return Commentary(heard, SILENT, _silent_note(lines, end, expected, unheard_s))
 
 
 def _silent_note(
-    line_ends: Sequence[datetime], end: datetime | None, expected: str | None, unheard_s: float
+    lines: Sequence[_Line], end: datetime | None, expected: str | None, unheard_s: float
 ) -> str:
-    """What was heard in the last ``_SILENT_LOOKBACK_S`` before ``end`` (``line_ends``: when each
-    line of speech ends), and the ``unheard_s`` seconds before ``end`` that no clip held."""
+    """What was heard in the last ``_SILENT_LOOKBACK_S`` before ``end`` (a line counts when it
+    ends inside it), and the ``unheard_s`` seconds before ``end`` that no clip held."""
     span = f"in the last {_SILENT_LOOKBACK_S:.0f} s"
     if unheard_s >= _SILENT_LOOKBACK_S:
         return f"the audio was not heard {span}"
     since = end - timedelta(seconds=_SILENT_LOOKBACK_S) if end else None
-    recent = sum(1 for t in line_ends if t >= since)
+    recent = sum(1 for _, ended, _ in lines if ended >= since)
     lost = unheard_s >= _UNHEARD_S
     if recent:
         about = f"with {expected} words" if expected else "about an event"
@@ -306,15 +310,14 @@ def _silent_note(
 
 def _judge_no_call(
     heard: tuple[str, ...],
-    lines: Sequence[tuple[datetime, str]],
-    line_ends: Sequence[datetime],
+    lines: Sequence[_Line],
     end: datetime,
     unheard_s: float,
 ) -> Commentary:
     """A notice with no call: speech that names an event disagrees with the missing call."""
     named = [
         (start, kind)
-        for start, text in lines
+        for start, _, text in lines
         for kind in sorted(speech_triggers(text) & _NO_CALL_EVENTS)
     ]
     if named:
@@ -324,4 +327,4 @@ def _judge_no_call(
             DISAGREES,
             f"heard {kind} words at {_clock(when)} but the watch made no call",
         )
-    return Commentary(heard, SILENT, _silent_note(line_ends, end, None, unheard_s))
+    return Commentary(heard, SILENT, _silent_note(lines, end, None, unheard_s))
