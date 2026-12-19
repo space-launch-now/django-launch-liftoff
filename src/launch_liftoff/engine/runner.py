@@ -531,6 +531,13 @@ def event_file(
     return Path(event_path) if event_path is not None else None
 
 
+def parse_event_file(path: str | Path) -> tuple[str, int] | None:
+    """The safe key and the attempt in a file name that ``event_file`` made
+    (``<safe key>-a<attempt>.jsonl``); None for a name of another form."""
+    named = re.fullmatch(r"(.+)-a(\d+)\.jsonl", Path(path).name)
+    return (named[1], int(named[2])) if named else None
+
+
 # --- The restart helpers ---------------------------------------------------------------------
 
 

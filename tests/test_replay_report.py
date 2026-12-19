@@ -14,7 +14,7 @@ import pytest
 from django.core.management import CommandError, call_command
 from django.db import OperationalError
 
-from launch_liftoff import conf, replay_report
+from launch_liftoff import conf, replay_report, replay_runs, replay_version
 from launch_liftoff.engine.actions import Call, EndWatch
 from launch_liftoff.engine.eventlog import EngineParts
 from launch_liftoff.engine.pulses import to_json
@@ -96,7 +96,7 @@ def test_post_hands_one_report_to_the_host_poster(tmp_path, poster):
         "Analysis",
     ]
     assert f"detection: {row.pk}" in lines
-    assert f"module: {replay_report.module_version()}" in lines
+    assert f"module: {replay_version.module_version()}" in lines
     assert f"link: https://grafana.invalid/d/sln-liftoff-run?var-run={row.pk}" in lines
     assert "- hold at 14:00:10 (signals speech)" in lines
     assert "- liftoff at 14:00:20 (signals speech)" in lines
@@ -104,6 +104,7 @@ def test_post_hands_one_report_to_the_host_poster(tmp_path, poster):
     assert "events read: 2" in lines
     assert "events dropped as late: 0" in lines
     assert SENTINEL not in message + out + err
+    assert "not replayed" not in message  # recorded events: every witness that ran is in them
     assert message.count("2026-12-20") == 1
     assert report.message() in out  # the printed message, with no link base
     assert out.count("Replay summary") == 1
@@ -162,8 +163,10 @@ NOT_KNOWN = "The live calls are not known, so nothing is compared."
     [
         ({"state": "watching"}, [], "is still watching"),
         ({"state": "watching"}, [("hold", 10)], "is still watching"),
-        ({"outcome": "liftoff"}, [], "ended with liftoff but has no call row"),
-        ({"outcome": "scrub"}, [], "ended with scrub but has no call row"),
+        ({"outcome": "liftoff"}, [], "ended with liftoff but has no liftoff call row"),
+        ({"outcome": "scrub"}, [], "ended with scrub but has no scrub call row"),
+        ({"outcome": "liftoff"}, [("hold", 10)], "ended with liftoff but has no liftoff call row"),
+        ({"outcome": "scrub"}, [("hold", 10)], "ended with scrub but has no scrub call row"),
     ],
 )
 def test_a_row_without_the_whole_live_run_has_no_known_calls(tmp_path, poster, columns, calls, why):
@@ -213,7 +216,7 @@ def test_without_post_nothing_changes_and_no_database_is_read(
     # ``find_live_run`` swallows a database error, so a refused database would hide a read:
     # the database is open here, the queries are counted and the lookup is watched.
     looked: list[tuple] = []
-    monkeypatch.setattr(replay_report, "find_live_run", lambda *args: looked.append(args))
+    monkeypatch.setattr(replay_runs, "find_live_run", lambda *args: looked.append(args))
     path = events_file(tmp_path, said(20, "liftoff"), name="test-rocket-a1.jsonl")
 
     with django_assert_num_queries(0):
@@ -501,7 +504,7 @@ def installed(monkeypatch, direct_url=None, package_file=None):
     monkeypatch.setattr(metadata, "version", lambda name: "1.2.3")
     monkeypatch.setattr(metadata, "distribution", lambda name: _Distribution(direct_url))
     if package_file is not None:
-        monkeypatch.setattr(replay_report, "__file__", str(package_file))
+        monkeypatch.setattr(replay_version, "__file__", str(package_file))
 
 
 def no_git(monkeypatch):
@@ -515,22 +518,22 @@ def test_the_commit_of_a_git_install_comes_from_direct_url(monkeypatch):
     installed(monkeypatch, '{"vcs_info": {"vcs": "git", "commit_id": "0123456789abcdef"}}')
     no_git(monkeypatch)
 
-    assert replay_report.module_version() == "1.2.3 (commit 0123456)"
+    assert replay_version.module_version() == "1.2.3 (commit 0123456)"
 
 
 @pytest.mark.parametrize("folder", ["src", "site-packages"])
 def test_git_is_not_asked_outside_the_source_checkout(monkeypatch, tmp_path, folder):
     (tmp_path / "host" / ".git").mkdir(parents=True)  # the host's repository holds the package
-    package = tmp_path / "host" / "venv" / folder / "launch_liftoff" / "replay_report.py"
+    package = tmp_path / "host" / "venv" / folder / "launch_liftoff" / "replay_version.py"
     installed(monkeypatch, package_file=package)
     no_git(monkeypatch)
 
-    assert replay_report.module_version() == "1.2.3"
+    assert replay_version.module_version() == "1.2.3"
 
 
 def test_a_source_checkout_gives_its_commit(monkeypatch, tmp_path):
     (tmp_path / ".git").mkdir()
-    installed(monkeypatch, package_file=tmp_path / "src" / "launch_liftoff" / "replay_report.py")
+    installed(monkeypatch, package_file=tmp_path / "src" / "launch_liftoff" / "replay_version.py")
     seen = []
 
     def fake_git(args, **kwargs):
@@ -539,11 +542,11 @@ def test_a_source_checkout_gives_its_commit(monkeypatch, tmp_path):
 
     monkeypatch.setattr(subprocess, "run", fake_git)
 
-    assert replay_report.module_version() == "1.2.3 (commit abc1234)"
+    assert replay_version.module_version() == "1.2.3 (commit abc1234)"
     assert seen == [tmp_path.resolve()]
 
 
 def test_a_failure_gives_the_version_alone(monkeypatch):
     installed(monkeypatch, "not json")
 
-    assert replay_report.module_version() == "1.2.3"
+    assert replay_version.module_version() == "1.2.3"

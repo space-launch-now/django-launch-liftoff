@@ -2,44 +2,28 @@
 
 ``ReplayReport`` holds what a replay did and, when they are known, the calls of the live run.
 ``message`` writes it as plain text: the run, the summary and the analysis against the live run.
-``finish`` prints that text and hands the report to the host's poster, the function that
-``LAUNCH_LIFTOFF["REPLAY_POSTER"]`` names. It takes one ``ReplayReport`` and raises when it
-cannot post.
+The commands fill the report (``replay_command``).
 
-The message holds call kinds, times, signal names and a scrub level. It never holds another part
-of a call ``detail``, a pulse value, words from a webcast or a webcast address.
+The message holds call kinds, times, signal names, a scrub level and the names of the witnesses
+that were not replayed. It never holds another part of a call ``detail``, a pulse value, words
+from a webcast or a webcast address.
 """
 
 from __future__ import annotations
 
-import json
-import re
-import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from importlib import metadata
-from pathlib import Path
 
-from django.core.management.base import CommandError, CommandParser
-from django.utils.module_loading import import_string
+from launch_liftoff.models import CallKind
 
-from launch_liftoff import conf
-from launch_liftoff.engine.actions import Action, Call, EndWatch
-from launch_liftoff.engine.decider import Decider
-from launch_liftoff.engine.eventlog import EngineParts, EventLogError, read_events, replay_calls
-from launch_liftoff.engine.pulses import Event
-from launch_liftoff.models import CallKind, LiftoffCall, LiftoffDetection
-
-DISTRIBUTION = "django-launch-liftoff"
 RUN_PATH = "/d/sln-liftoff-run?var-run="  # the host's dashboard of one run, after ``link_base``
 MATCH_WINDOW_S = 120.0  # a replay call and a live call of one kind further apart are two calls
 MAX_LINES = 12  # call lines per part: a host channel cuts a long message from the end
-_RESULT_KINDS = (CallKind.LIFTOFF, CallKind.SCRUB)  # the calls that end a watch
-_OPEN_END = "none: the events end with the watch open"
+RESULT_KINDS = (CallKind.LIFTOFF, CallKind.SCRUB)  # the calls that end a watch
 
 
-# --- What a report holds -------------------------------------------------------------------------
+# --- What a report holds --------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -66,6 +50,7 @@ class ReplayReport:
     events_read: int
     events_dropped: int
     live_calls: tuple[ReplayCall, ...] | None = None
+    not_replayed: str = ""  # the witnesses the replay did not run; empty when it names none
 
     def message(self, link_base: str = "", clean: Callable[[str], str] = str) -> str:
         """The plain text of the report. The summary and the analysis each show at most
@@ -83,6 +68,8 @@ class ReplayReport:
                 f"module: {self.module_version}",
                 f"link: {link_base.rstrip('/')}{RUN_PATH}{self.detection_id}",
             ]
+        if self.not_replayed:
+            run.append(f"not replayed: {self.not_replayed}")
         calls = _capped([_summary_line(call, day, clean) for call in self.calls]) or ["- no calls"]
         return "\n".join(
             [
@@ -130,7 +117,7 @@ def _summary_line(call: ReplayCall, day: date | None, clean: Callable[[str], str
     return f"- {call.kind} at {_time(call.at, day)}{tail}"
 
 
-# --- The analysis against the live run -----------------------------------------------------------
+# --- The analysis against the live run ------------------------------------------------------------
 
 
 def _gap_s(replayed: ReplayCall, live: ReplayCall) -> float:
@@ -164,7 +151,7 @@ def _pairs(
 
 
 def _result(calls: list[ReplayCall]) -> ReplayCall | None:
-    return next((call for call in calls if call.kind in _RESULT_KINDS), None)
+    return next((call for call in calls if call.kind in RESULT_KINDS), None)
 
 
 def _result_text(call: ReplayCall | None, day: date | None) -> str:
@@ -220,224 +207,3 @@ def _analysis(
         _verdict(replayed, live, pairs, day),
         *(_capped(lines, same) or ["- no calls to compare"]),
     ]
-
-
-# --- The replay of the events --------------------------------------------------------------------
-
-
-def _replay_call(call: Call) -> ReplayCall:
-    level = call.detail.get("level") if call.kind == CallKind.SCRUB else None
-    level = level if level in LiftoffCall.Level.values else ""
-    return ReplayCall(call.kind, call.at, tuple(call.signals), level)
-
-
-class WatchedDecider:
-    """A decider for ``replay_calls`` that also keeps what a report needs. It passes each event on
-    and gives back the actions as they are, so it changes nothing."""
-
-    def __init__(self, decider: Decider):
-        self._decider = decider
-        self._end: str | None = None
-
-    def feed(self, event: Event) -> list[Action]:
-        actions = self._decider.feed(event)
-        for action in actions:
-            if isinstance(action, EndWatch) and self._end is None:
-                self._end = action.reason
-        return actions
-
-    @property
-    def calls(self) -> tuple[ReplayCall, ...]:
-        return tuple(_replay_call(call) for call in self._decider.calls)
-
-    @property
-    def mode(self) -> str:
-        return self._decider.mode
-
-    @property
-    def dropped_count(self) -> int:
-        return self._decider.dropped_count
-
-    @property
-    def end_reason(self) -> str:
-        """The ``EndWatch`` reason; else the call that brought a final mode; else none."""
-        if self._end is not None:
-            return self._end
-        if not self._decider.done:
-            return _OPEN_END
-        final = [call.kind for call in self._decider.calls if call.kind in _RESULT_KINDS]
-        return final[-1] if final else f"the watch reached {self.mode}"
-
-
-def read_live_calls(
-    path: str, parts: EngineParts, note: Callable[[str], None], *, lenient: bool = False
-) -> tuple[ReplayCall, ...]:
-    """The calls of ``--live``: its event file through a fresh decider of ``parts``."""
-    try:
-        result = read_events(path, lenient=lenient)
-    except EventLogError as exc:
-        raise CommandError(f"--live: {exc}") from exc
-    for line in result.notes:
-        note(f"--live: {line}")
-    watched = WatchedDecider(parts.decider())
-    try:
-        for _ in replay_calls(result.events, watched):
-            pass
-    except Exception as exc:  # a tree's own error text could hold a pulse value
-        raise CommandError(f"--live: a decision tree failed: {type(exc).__name__}") from exc
-    return watched.calls
-
-
-# --- The live run in the database ----------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class LiveRun:
-    """What is known of the live run. ``calls`` is None when they are not known: its row was not
-    read, or the row does not hold the calls of the whole run (see ``_stored_calls``)."""
-
-    detection_id: int | None = None
-    launch_key: str | None = None
-    attempt: int | None = None
-    calls: tuple[ReplayCall, ...] | None = None
-
-
-def _stored_calls(
-    row: LiftoffDetection, note: Callable[[str], None]
-) -> tuple[ReplayCall, ...] | None:
-    """The live calls that ``row`` holds. None, with a note, when they are not the calls of the
-    whole run: the run has not ended, or it ended with a call that was not stored."""
-    unknown = f"the stored calls are not known: detection {row.pk}"
-    if row.state == LiftoffDetection.State.WATCHING:
-        note(f"{unknown} is still watching")
-        return None
-    calls = tuple(
-        ReplayCall(c.kind, c.called_at, tuple(c.signals), c.level)
-        for c in row.calls_made.filter(live=True).order_by("called_at", "decided_seq")
-    )
-    with_a_call = (LiftoffDetection.Outcome.LIFTOFF, LiftoffDetection.Outcome.SCRUB)
-    if not calls and row.outcome in with_a_call:
-        note(f"{unknown} ended with {row.outcome} but has no call row")
-        return None
-    return calls
-
-
-def find_live_run(
-    detection_id: int | None, note: Callable[[str], None], event_file: str | None = None
-) -> LiveRun:
-    """The live run of ``--detection``; with none, of an event file named as the runner names it
-    (``<key>-a<attempt>.jsonl``). A database error is noted by its type and never raised."""
-    name = Path(event_file).name if event_file else ""
-    named = re.fullmatch(r"(?P<key>.+)-a(?P<attempt>\d+)\.jsonl", name)
-    key, attempt = (named["key"], int(named["attempt"])) if named else (None, None)
-    if detection_id is not None:
-        wanted = {"pk": detection_id}
-    elif named:
-        wanted = {"launch_key": key, "attempt": attempt}
-    else:
-        return LiveRun()
-    try:
-        columns = ("launch_key", "attempt", "state", "outcome")
-        row = LiftoffDetection.objects.filter(**wanted).only(*columns).first()
-        if row is not None:
-            return LiveRun(row.pk, row.launch_key, row.attempt, _stored_calls(row, note))
-        if detection_id is not None:
-            note(f"no detection {detection_id} in the database")
-    except Exception as exc:  # the error text could hold a host name or a password
-        note(f"the detection was not read from the database: {type(exc).__name__}")
-    return LiveRun(detection_id, key, attempt)
-
-
-# --- The module version --------------------------------------------------------------------------
-
-
-def _commit() -> str:
-    """The short commit of the module: of a Git install, or of its own source checkout. Never
-    asks git about a package that sits in another project's repository."""
-    direct = metadata.distribution(DISTRIBUTION).read_text("direct_url.json")
-    commit = json.loads(direct or "{}").get("vcs_info", {}).get("commit_id", "")
-    if commit:
-        return commit[:7]
-    source = Path(__file__).resolve().parents[1]
-    if source.name != "src" or not (source.parent / ".git").exists():
-        return ""
-    return subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"],
-        cwd=source.parent,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
-    ).stdout.strip()
-
-
-def module_version() -> str:
-    """The installed version, with the short commit when it can be known."""
-    try:
-        version = metadata.version(DISTRIBUTION)
-    except Exception:
-        return "unknown"
-    try:
-        commit = _commit()
-    except Exception:
-        return version
-    return f"{version} (commit {commit})" if commit else version
-
-
-# --- The commands --------------------------------------------------------------------------------
-
-
-def build_report(
-    *,
-    launch: str,
-    run: LiveRun,
-    watched: WatchedDecider,
-    end_reason: str,
-    events_read: int,
-    live_file_calls: tuple[ReplayCall, ...] | None,
-) -> ReplayReport:
-    """The report of a replay that ``watched`` saw, against the live ``run``. The calls of the
-    ``--live`` file (``live_file_calls``, None with no file) win over the stored ones."""
-    return ReplayReport(
-        launch=launch,
-        attempt=run.attempt,
-        detection_id=run.detection_id,
-        module_version=module_version(),
-        calls=watched.calls,
-        final_mode=watched.mode,
-        end_reason=end_reason,
-        events_read=events_read,
-        events_dropped=watched.dropped_count,
-        live_calls=run.calls if live_file_calls is None else live_file_calls,
-    )
-
-
-def add_post_arguments(parser: CommandParser) -> None:
-    parser.add_argument(
-        "--post",
-        action="store_true",
-        help="print one summary of the replay and hand it to the REPLAY_POSTER of the host",
-    )
-    parser.add_argument(
-        "--detection", type=int, help="with --post: the id of the live run that was replayed"
-    )
-    parser.add_argument(
-        "--live",
-        help="with --post: an event file of the live run; its calls win over the stored rows",
-    )
-
-
-def finish(report: ReplayReport, write: Callable[[str], object]) -> None:
-    """Print the message, then hand the report to the host's poster. A poster that cannot be
-    imported or that raises is printed, and never fails the command."""
-    write(report.message())
-    path = conf.host_only("REPLAY_POSTER")
-    if not path:
-        write("not posted: no REPLAY_POSTER is set")
-        return
-    try:
-        import_string(path.replace(":", "."))(report)
-    except Exception as exc:
-        write(f"not posted: {type(exc).__name__}: {exc}")
-        return
-    write("posted")

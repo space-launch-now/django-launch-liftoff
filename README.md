@@ -384,7 +384,9 @@ names the live run that was replayed; `liftoff_replay_events` without it looks f
 file name `<key>-a<attempt>.jsonl` names. `--live FILE` takes the live calls from an event file of
 the live run instead of the stored `LiftoffCall` rows. Without `--live`, the message says that the live
 calls are not known when there is no row, when the row is still `watching`, or when its outcome is
-`liftoff` or `scrub` and it has no `LiftoffCall` row. Without `--post` nothing changes.
+`liftoff` or `scrub` and it has no `LiftoffCall` row of that kind. Without `--post` nothing changes.
+The message of `liftoff_replay` names the witnesses that it did not run, such as speech (a recording
+has no audio). A change from the live result can come from a witness that did not run.
 
 The poster is host code. Name it in `LAUNCH_LIFTOFF["REPLAY_POSTER"]` (`package.module.function`
 or `package.module:function`; a host setting only, not in the admin). It is called once with the
@@ -508,7 +510,7 @@ signals=look seq=N`; hold, scrub and `climb_out_of_span` calls too) and then the
 fresh decider, so they are the live calls. `--events-out FILE` keeps that log (a new file or an
 empty one) for `liftoff_replay_events`. `--status` sets the Launch Library status of the record
 (default `Go for Launch`).
-By default only the look witnesses run in a replay (`--witnesses look`: `look`, and the slow `look_slow` of `HOLD`); a recording whose replies are in call order (`replies.json`) needs this default. `--witnesses all` also runs the clock, text, light and motion witnesses on the simulated clock, and their reads use the backend too (a real backend is paid for them). The speech witness never runs: a recording has no audio. The command prints the list it replays.
+By default only the look witnesses run in a replay (`--witnesses look`: `look`, and the slow `look_slow` of `HOLD`); a recording whose replies are in call order (`replies.json`) needs this default. `--witnesses all` also runs the clock, text, light and motion witnesses (light and motion need the `wires` extra) on the simulated clock, and their reads use the backend too (a real backend is paid for them). The `stream_live` and speech witnesses never run: a recording has no live stream and no audio. The command prints the witnesses it replays and those it does not.
 
 ## The engine
 

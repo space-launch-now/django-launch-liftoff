@@ -24,7 +24,7 @@ clock, text and wire witnesses poll on a timer; the replay gives each one the si
 that timer and waits for it, as it waits for a look (see ``_drive``).
 
 ``--post`` makes one summary of the replay against the live run and hands it to the host's
-poster (``launch_liftoff.replay_report``), after the replay's transaction has ended. The live run
+poster (``launch_liftoff.replay_command``), after the replay's transaction has ended. The live run
 is the row of ``--detection``, never a row found by ``--key``: the replay makes its own row.
 """
 
@@ -44,26 +44,34 @@ from pathlib import Path
 from typing import Any
 
 from django.conf import settings
-from django.core.management.base import BaseCommand, CommandError
+from django.core.management.base import CommandError
 from django.db import transaction
 from django.test.utils import override_settings
 
-from launch_liftoff import conf, replay_report
+from launch_liftoff import conf, replay_command, replay_runs
 from launch_liftoff.engine.eventlog import EventLogError, read_events, replay_calls
 from launch_liftoff.engine.feeds import FrameFeedLike
 from launch_liftoff.engine.registry import WitnessFactory
 from launch_liftoff.engine.runner import (
+    LIGHT,
+    MOTION,
     WitnessContext,
     Witnesses,
     default_witnesses,
     engine_parts,
     run_modes_watch,
 )
+from launch_liftoff.engine.witnesses import clock as clock_witness
+from launch_liftoff.engine.witnesses import stream_live as stream_live_witness
+from launch_liftoff.engine.witnesses import text as text_witness
 from launch_liftoff.engine.witnesses.clock import ClockWitness
+from launch_liftoff.engine.witnesses.look import WITNESS as LOOK_NAME
 from launch_liftoff.engine.witnesses.look import LookWitness
+from launch_liftoff.engine.witnesses.speech import SPEECH
 from launch_liftoff.engine.witnesses.text import TextWitness
-from launch_liftoff.engine.witnesses.wires import WireWitness
+from launch_liftoff.engine.witnesses.wires import WireWitness, wires_installed
 from launch_liftoff.models import LiftoffDetection
+from launch_liftoff.replay_report import ReplayCall, ReplayReport
 from launch_liftoff.services import model_price
 from launch_liftoff.sources.file import FileFrameSource, load_frames
 from launch_liftoff.timeutil import iso
@@ -77,11 +85,28 @@ from launch_liftoff.types import (
     VisionReply,
 )
 
-# The witnesses a replay runs. The speech witness is not here: a recording has no audio (and the
-# witness is not changed without an audio replay). The clock, text and wire witnesses poll on a
-# timer (``stop.wait(every_s)``); ``_drive`` gives them the simulated clock for it.
 LOOK_WITNESSES = ("look", "look_slow")
-REPLAYED_WITNESSES = (*LOOK_WITNESSES, "clock", "text", "light", "motion")
+# Every witness a live watch can run (``default_witnesses``): the replay summary names each one
+# that did not run.
+LIVE_WITNESSES = (
+    stream_live_witness.NAME,
+    LOOK_NAME,
+    "look_slow",
+    clock_witness.NAME,
+    text_witness.NAME,
+    LIGHT,
+    MOTION,
+    SPEECH,
+)
+# The witnesses a replay never runs, each with its reason. (The speech witness is not changed
+# without an audio replay.)
+NEVER_REPLAYED = {
+    stream_live_witness.NAME: "a recording has no live stream",
+    SPEECH: "a recording has no audio",
+}
+# The witnesses a replay runs. The clock, text and wire witnesses poll on a timer
+# (``stop.wait(every_s)``); ``_drive`` gives them the simulated clock for it.
+REPLAYED_WITNESSES = tuple(name for name in LIVE_WITNESSES if name not in NEVER_REPLAYED)
 STOP_POLL_S = 0.05  # real seconds between two looks of a sleeping witness at its stop flag
 _wall = time.perf_counter  # the real-time clock that times a look; a test replaces it
 SETTLE_TIMEOUT_S = 600.0  # real seconds to wait for one look; longer than the claude command's own
@@ -592,7 +617,27 @@ def _named_notifier(path: str) -> Iterator[Callable[[Notification], None]]:
             close()
 
 
-class Command(BaseCommand):
+def _witnesses_run(choice: str) -> tuple[tuple[str, ...], str]:
+    """The witnesses that ``--witnesses choice`` runs here, and the words for those it does
+    not run, each group with its reason."""
+    chosen = REPLAYED_WITNESSES if choice == "all" else LOOK_WITNESSES
+    wires = wires_installed()
+    run = tuple(name for name in chosen if wires or name not in (LIGHT, MOTION))
+    skipped: dict[str, list[str]] = {}
+    for name in LIVE_WITNESSES:
+        if name in run:
+            continue
+        if name in NEVER_REPLAYED:
+            reason = NEVER_REPLAYED[name]
+        elif name in chosen:
+            reason = "the wires extra is not installed"
+        else:
+            reason = f"--witnesses {choice}"
+        skipped.setdefault(reason, []).append(name)
+    return run, ", ".join(f"{', '.join(names)} ({why})" for why, names in skipped.items())
+
+
+class Command(replay_command.ReplayCommand):
     help = "Replay a recording through the liftoff watch with a named backend and print the delay."
 
     def add_arguments(self, parser):
@@ -636,10 +681,11 @@ class Command(BaseCommand):
             default="look",
             help="look (default): the look witnesses alone, as before. A recording whose "
             "replies are in call order (replies.json) needs this. all: also the clock, text, "
-            "light and motion witnesses on the simulated clock. It costs one clock read each "
+            "light and motion witnesses on the simulated clock (light and motion need the wires "
+            "extra). It costs one clock read each "
             "2 s and one text read each 5 s of simulated time, and those reads use the "
-            "backend's replies too (a real backend is paid for them). The speech witness "
-            "never runs: a recording has no audio.",
+            "backend's replies too (a real backend is paid for them). The stream_live and "
+            "speech witnesses never run: a recording has no live stream and no audio.",
         )
         parser.add_argument("--key", default="replay")
         parser.add_argument("--name", default="Replay")
@@ -657,14 +703,14 @@ class Command(BaseCommand):
             default="Go for Launch",
             help="The Launch Library status the record holds.",
         )
-        replay_report.add_post_arguments(parser)
+        replay_command.add_post_arguments(parser)
 
     def handle(self, *args, **options):
         # The override below must win over the admin row, so the row is ignored here.
         with conf.ignore_admin():
             report = self._replay(options)
         if report is not None:  # outside the blocks above: a rolled-back replay still posts
-            replay_report.finish(report, self.stdout.write)
+            replay_command.finish(report, self.stdout.write)
 
     def _recording(self, options) -> _Recording:
         directory = Path(options["recording"])
@@ -715,18 +761,15 @@ class Command(BaseCommand):
 
     # --- The replay -----------------------------------------------------------------------
 
-    def _replay(self, options) -> replay_report.ReplayReport | None:
+    def _replay(self, options) -> ReplayReport | None:
         """Run the replay. With ``--post``, return its report."""
         rec = self._recording(options)
         _refuse_near_now(rec.net, options)
         out = Path(options["events_out"]) if options["events_out"] else None
         if out is not None and out.exists() and out.stat().st_size > 0:
             raise CommandError(f"--events-out file already holds events: {out}")
-        live_file_calls = None
-        if options["post"] and options["live"]:  # before the run: a bad file costs no model call
-            live_file_calls = replay_report.read_live_calls(
-                options["live"], engine_parts(), self._note
-            )
+        # Before the run: a bad file costs no model call.
+        live_file_calls = self._live_file_calls(options, engine_parts())
         with _modes_backend(options["backend"], rec.directory) as named:
             if options["notifier"] is None:
                 return self._run_modes(
@@ -736,9 +779,6 @@ class Command(BaseCommand):
                 notifier = self._replay_notifier(host_notifier)
                 return self._run_modes(options, rec, out, _Tally(named), notifier, live_file_calls)
 
-    def _note(self, text: str) -> None:
-        self.stderr.write(f"note: {text}")
-
     def _run_modes(
         self,
         options,
@@ -746,8 +786,8 @@ class Command(BaseCommand):
         out: Path | None,
         backend: _Tally,
         notifier: Callable[[Notification], None],
-        live_file_calls: tuple[replay_report.ReplayCall, ...] | None,
-    ) -> replay_report.ReplayReport | None:
+        live_file_calls: tuple[ReplayCall, ...] | None,
+    ) -> ReplayReport | None:
         start = _when(options["start"]) if options["start"] else rec.frames[0].taken_at
         settle = _Settle()
         clock = _SimClock(start, settle)
@@ -776,10 +816,7 @@ class Command(BaseCommand):
         else:
             shown = f"stub, nothing is sent; NOTIFY={options['notify']}"
         self.stdout.write(f"engine: modes (notifier: {shown})")
-        names = REPLAYED_WITNESSES if options["witnesses"] == "all" else LOOK_WITNESSES
-        skipped = "speech (a recording has no audio)"
-        if options["witnesses"] == "look":
-            skipped = "clock, text, light, motion, speech"
+        names, skipped = _witnesses_run(options["witnesses"])
         self.stdout.write(f"witnesses replayed: {', '.join(names)} (not {skipped})")
         with tempfile.TemporaryDirectory(prefix="liftoff-replay-") as scratch:
             events_path = out or Path(scratch) / "events.jsonl"
@@ -817,14 +854,15 @@ class Command(BaseCommand):
         self._report(result, row, backend, clock(), options, waited_s=waits.get(seen, 0.0))
         if not options["post"]:
             return None
-        live = replay_report.find_live_run(options["detection"], self._note)
-        return replay_report.build_report(
+        live = replay_runs.find_live_run(options["detection"], self._note)
+        return replay_command.build_report(
             launch=options["name"],
             run=live,
             watched=replayed,
             end_reason=result.outcome or "none: the run gave no outcome",
             events_read=events_read,
             live_file_calls=live_file_calls,
+            not_replayed=skipped,
         )
 
     def _replay_notifier(
@@ -860,7 +898,7 @@ class Command(BaseCommand):
 
     def _print_calls(
         self, path: Path, first_frame: datetime, kept: bool
-    ) -> tuple[dict[datetime, float], replay_report.WatchedDecider, int]:
+    ) -> tuple[dict[datetime, float], replay_runs.WatchedDecider, int]:
         """Replay the event file through a fresh decider and print each call with its frame time
         and its seconds from the first frame of the recording. The decider reads no clock, so
         these are the calls of the run. Returns, for each call time, the real seconds the look
@@ -868,7 +906,7 @@ class Command(BaseCommand):
         after the replay; and the number of events read."""
         try:
             events = read_events(path).events
-            replayed = replay_report.WatchedDecider(engine_parts().decider())
+            replayed = replay_runs.WatchedDecider(engine_parts().decider())
             calls = list(replay_calls(events, replayed))
         except EventLogError as exc:
             raise CommandError(f"Cannot read the event log: {exc}") from exc

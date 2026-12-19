@@ -666,6 +666,10 @@ def test_allow_near_now_lets_a_net_near_now_through(recording):
 
 # --- Tasks#1917: the clock, text and wire witnesses run in a replay too -------------------------
 
+NO_STREAM = "stream_live (a recording has no live stream)"
+NO_AUDIO = "speech (a recording has no audio)"
+NOT_IN_LOOK = f"{NO_STREAM}, clock, text, light, motion (--witnesses look), {NO_AUDIO}"
+
 
 def slow_never_yes(directory) -> SlowVision:
     return SlowVision([NO] * 400, tokens_in=1000, tokens_out=100)
@@ -690,7 +694,7 @@ def test_the_default_replay_runs_the_clock_and_the_wires_and_says_speech_is_left
     )
 
     assert "witnesses replayed: look, look_slow, clock, text, light, motion" in text
-    assert "not speech (a recording has no audio)" in text
+    assert "(not stream_live (a recording has no live stream), speech (" in text
     for name in ("clock", "light", "motion"):
         assert pulses_of(events, name), f"the {name} witness did not run"
     assert not pulses_of(events, "speech")
@@ -701,7 +705,7 @@ def test_the_option_look_runs_the_look_witnesses_alone(recording, tmp_path):
 
     text = run(recording, "--events-out", str(events), backend="tests.test_replay_modes.never_yes")
 
-    assert "witnesses replayed: look, look_slow (not clock, text, light, motion, speech)" in text
+    assert f"witnesses replayed: look, look_slow (not {NOT_IN_LOOK})" in text
     assert not any(pulses_of(events, name) for name in ("clock", "light", "motion"))
 
 
@@ -931,6 +935,69 @@ def test_post_posts_one_message_after_the_rows_are_rolled_back(recording, poster
     assert text.splitlines()[-1] == "posted"
     assert "rows rolled back" in text
     assert LiftoffDetection.objects.count() == 1  # the live row alone
+
+
+@pytest.mark.parametrize(
+    ("witnesses", "skipped"),
+    [
+        ("look", NOT_IN_LOOK),
+        ("all", f"{NO_STREAM}, {NO_AUDIO}"),
+    ],
+)
+def test_the_summary_names_the_witnesses_a_frame_replay_did_not_run(
+    recording, poster, witnesses, skipped
+):
+    text = run(recording, "--post", "--witnesses", witnesses)
+
+    (report,) = posted
+    lines = report.message(clean=lambda outside: f"<{outside}>").splitlines()
+    start = lines.index("Run")
+    assert f"not replayed: {skipped}" in lines[start : lines.index("", start)]  # as it is
+    assert f"(not {skipped})" in text
+
+
+def test_without_the_wires_extra_the_replay_names_light_and_motion_as_not_run(
+    recording, poster, monkeypatch
+):
+    from launch_liftoff.engine import runner
+    from launch_liftoff.management.commands import liftoff_replay as command
+
+    for module in (runner, command):
+        monkeypatch.setattr(module, "wires_installed", lambda: False)
+    skipped = f"{NO_STREAM}, light, motion (the wires extra is not installed), {NO_AUDIO}"
+
+    text = run(recording, "--post", "--witnesses", "all")
+
+    assert f"witnesses replayed: look, look_slow, clock, text (not {skipped})" in text
+    (report,) = posted
+    assert f"not replayed: {skipped}" in report.message().splitlines()
+
+
+def test_the_replay_knows_each_witness_a_live_watch_can_run():
+    """A witness that ``default_witnesses`` can build and the command does not know would be left
+    out of the replay summary in silence."""
+    from types import SimpleNamespace
+
+    from launch_liftoff.engine.params import EngineParams
+    from launch_liftoff.engine.runner import WitnessContext, default_witnesses
+    from launch_liftoff.engine.spend import SpendMeter
+    from launch_liftoff.management.commands import liftoff_replay as command
+    from launch_liftoff.types import Deps
+
+    frames = [stub_frame(at(s)) for s in range(0, 3)]
+    stream = FileFrameSource(frames, lambda: at(3)).open(StreamRef("youtube", "u"))
+    everything = SimpleNamespace(  # a stream with a live check, a frame feed and audio
+        live_check=stream.live_check, open_feed=stream.open_feed, audio=object()
+    )
+    ctx = WitnessContext(
+        everything,
+        Deps([], object(), lambda: at(3), transcriber=object()),
+        EngineParams(),
+        SpendMeter({}, 1),
+        lambda: at(3),
+    )
+
+    assert set(default_witnesses(ctx).factories) == set(command.LIVE_WITNESSES)
 
 
 def test_post_takes_the_live_calls_from_a_file_and_no_row_by_the_replay_key(
