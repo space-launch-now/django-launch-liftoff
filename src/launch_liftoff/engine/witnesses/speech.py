@@ -16,6 +16,10 @@ T-0 passes with no liftoff). Every reason waits for new words: the same transcri
 answer, so a read of words that an earlier read held is skipped. A read is first in line for a
 model process (``priority``): it does not wait behind the looks. Each read logs one line with three
 times and no words: the end of the newest word it read, its start and the handling of its reply.
+Each listen logs one line for each new stretch of speech, also with times and no words
+(Tasks#2029): the start and end of the stretch, the start of the listen, the time the clip was got,
+the end of the clip and the time the transcriber returned. A word heard before, also one that the
+transcriber now corrects, is not new.
 When the audio ends, or the watch ends because the stream is gone, no later read will come: the
 words that no read has held are read once more (``last_read``).
 Each read covers the last ``speech_window_s`` (60 s) and reads start at most 30 s apart (10 s in
@@ -39,7 +43,7 @@ from datetime import UTC, datetime, timedelta
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Pulse
 from launch_liftoff.engine.registry import WitnessFactory
-from launch_liftoff.engine.speech_read import HeardWord, SpeechReader, token
+from launch_liftoff.engine.speech_read import HeardWord, SpeechReader, group_words, token
 from launch_liftoff.engine.witness import Emit, Witness
 from launch_liftoff.errors import StreamEnded
 from launch_liftoff.phrases import speech_triggers
@@ -303,8 +307,9 @@ class SpeechWitness(Witness):
     while ``trigger.hold`` is true it is ``EngineParams.speech_hold_read_s`` instead.
     ``trigger`` is the ``ReadTrigger`` that the loop uses to ask for a read at once. ``on_heard``
     is called after each listen that got a clip (also one that heard nothing) with the words the
-    witness keeps (a copy, oldest first); the runner keeps them for the commentary of a notice.
-    It runs on the witness thread and must not raise (a fault is logged and ignored).
+    witness keeps (a copy, oldest first) and the end of the newest clip heard; the runner keeps
+    both for the commentary of a notice. It runs on the witness thread and must not raise (a fault
+    is logged and ignored).
     ``on_audio_end`` is called once, with the cause, when the audio source says it ended for good
     (``StreamEnded``); the witness then stops, and logs one INFO line.
 
@@ -331,7 +336,7 @@ class SpeechWitness(Witness):
         trigger: ReadTrigger | None = None,
         clip_s: float = CLIP_S,
         listen_every_s: float | None = None,
-        on_heard: Callable[[list[HeardWord]], None] | None = None,
+        on_heard: Callable[[list[HeardWord], datetime | None], None] | None = None,
         on_audio_end: Callable[[str], None] | None = None,
         on_language: Callable[[SpokenLanguage], None] | None = None,
     ) -> None:
@@ -427,12 +432,14 @@ class SpeechWitness(Witness):
             self._started_at = listened_at
         try:
             clip = self._audio(self._clip_length(listened_at))
+            got_at = self._now()
             heard = (
                 words_from_segments(clip, self._transcriber.transcribe(clip, stream=self._stream))
                 if clip
                 else []
             )
-            new = self._remember(heard)
+            transcribed_at = self._now()
+            new, first = self._remember(heard)
         except StreamEnded:
             raise
         except Exception as exc:
@@ -450,6 +457,7 @@ class SpeechWitness(Witness):
             return
         if clip:  # a listen that failed, or heard nothing, leaves the state of the last good one
             self._note_good_listen(listened_at, clip)
+            self._log_heard(first, listened_at, got_at, clip, transcribed_at)
             self._tell_heard()
             self._tell_language()
         now = self._now()
@@ -457,13 +465,34 @@ class SpeechWitness(Witness):
         kinds = speech_triggers(" ".join(w.text for w in new)) - _TRIGGERS_IGNORED
         self._start_read_if_due(emit, now, triggered=bool(kinds))
 
+    def _log_heard(
+        self,
+        first: Sequence[HeardWord],
+        listened_at: datetime,
+        got_at: datetime,
+        clip: AudioClip,
+        transcribed_at: datetime,
+    ) -> None:
+        """One line for each stretch of words heard for the first time: times only, no word."""
+        for line in group_words(sorted(first, key=lambda w: w.start)):
+            logger.info(
+                "speech heard: audio %s to %s, listen started %s, clip got %s, clip end %s, "
+                "transcriber returned %s",
+                iso(line[0].start),
+                iso(line[-1].end),
+                iso(listened_at),
+                iso(got_at),
+                iso(clip.started_at + timedelta(seconds=clip.duration_s)),
+                iso(transcribed_at),
+            )
+
     def _tell_heard(self) -> None:
         if self._on_heard is None:
             return
         with self._lock:
             words = list(self._words)
         try:
-            self._on_heard(words)
+            self._on_heard(words, self._last_end)
         except Exception as exc:  # the commentary of a notice must never stop the listening
             logger.warning("speech on_heard failed: %s", type(exc).__name__)
 
@@ -502,8 +531,9 @@ class SpeechWitness(Witness):
         self._last_end = end if self._last_end is None else max(end, self._last_end)
         self._last_listen = listened_at
 
-    def _remember(self, heard: list[HeardWord]) -> list[HeardWord]:
-        """Store the words that an earlier clip did not give. Return them.
+    def _remember(self, heard: list[HeardWord]) -> tuple[list[HeardWord], list[HeardWord]]:
+        """Store the words that an earlier clip did not give. Return them, and those of them
+        heard for the first time (not a change of a stored word).
 
         The transcriber gives a word of a window that the clip cuts short with its end at the cut
         and gives it again, with its true end, when the window is whole; a model may also change
@@ -516,6 +546,7 @@ class SpeechWitness(Witness):
         with self._lock:
             latest = max((w.end for w in [*self._words, *heard]), default=None)
             new: list[HeardWord] = []
+            first: list[HeardWord] = []
             for word in heard:
                 if latest is not None and word.end < latest - self._keep:
                     continue
@@ -523,6 +554,7 @@ class SpeechWitness(Witness):
                 if at is None:
                     new.append(word)
                     self._words.append(word)
+                    first.append(word)
                     continue
                 old = self._words[at]
                 if token(old.text) != token(word.text):
@@ -534,7 +566,7 @@ class SpeechWitness(Witness):
                 cutoff = max(w.end for w in self._words) - self._keep
                 self._words = [w for w in self._words if w.end >= cutoff]
                 self._words.sort(key=lambda w: w.start)  # the readers need time order
-        return new
+        return new, first
 
     def _emit_countdowns(self, emit: Emit, now: datetime) -> None:
         with self._lock:
