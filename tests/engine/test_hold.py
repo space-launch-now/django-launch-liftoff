@@ -25,6 +25,7 @@ from launch_liftoff.engine.modes import (
     SCRUBBED,
 )
 from launch_liftoff.engine.params import EngineParams
+from launch_liftoff.engine.pulses import QUOTE_START_KEY
 from launch_liftoff.engine.table import ModeTable, TreeRegistry
 from launch_liftoff.engine.trees import hold as hold_tree_module
 from launch_liftoff.engine.trees import scrub, signals
@@ -235,6 +236,30 @@ def test_one_unread_clock_or_a_gap_of_ten_seconds_does_not_break_the_run():
     rows = [clock("moving", 12), clock("moving", 14), clock("no_clock", 16), clock("moving", 18)]
     assert feed_more(decider, *rows, clock("moving", 28)) == []
     assert feed_more(decider, clock("moving", 32), first_seq=200) == [EnterMode(COUNTDOWN)]
+
+
+@pytest.mark.parametrize(
+    "later",
+    [speech(30, hold=True), status(30, "Hold")],
+    ids=["spoken hold", "record"],
+)
+def test_a_later_hold_signal_of_any_kind_starts_the_count_again(later):
+    decider = in_hold(speech(10, hold=True))
+    rows = sorted([later, *moving(12, 50)], key=lambda p: p.frame_at)
+    feed_more(decider, *rows)
+    assert decider.mode == HOLD
+    feed_more(decider, clock("moving", 52), first_seq=200)
+    assert decider.mode == COUNTDOWN
+
+
+def test_late_hold_words_with_a_clock_that_ran_since_give_the_call_and_the_count_again():
+    # the reply comes at 60 for words that were said at 10 (Tasks#2151)
+    decider = make_decider(COUNTDOWN, countdown=entry_tree)
+    run(decider, script(*moving(40, 60)))
+    words = speech(60, hold=True).value | {QUOTE_START_KEY: iso(at(10))}
+    actions = feed_more(decider, pulse("speech", "read", words, at(60)))
+    assert actions == [Call("hold", at(10), ("speech",)), EnterMode(HOLD), EnterMode(COUNTDOWN)]
+    assert decider.mode == COUNTDOWN
 
 
 def test_the_length_of_the_run_is_a_number_of_the_params():
