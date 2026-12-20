@@ -419,7 +419,7 @@ def test_a_mode_change_runs_the_new_tree_on_the_same_window_at_once():
         Call("hold", at(2), ("clock",)),
         EnterMode(HOLD),
     ]
-    assert seen == [(ModeState(COUNTDOWN, at(2)), [1])]
+    assert seen == [(ModeState(COUNTDOWN, at(2), came_from=PRE_LAUNCH), [1])]
     assert decider.mode == HOLD
 
 
@@ -436,9 +436,9 @@ def test_entered_at_is_the_frame_time_of_the_event_that_moved_the_watch():
         countdown=countdown,
     )
     run(decider, script((1, False), (7, False)))
-    assert got == [ModeState(COUNTDOWN, at(7))]
+    assert got == [ModeState(COUNTDOWN, at(7), came_from=PRE_LAUNCH)]
     run(decider, script((8, False), first_seq=3))
-    assert got[-1] == ModeState(COUNTDOWN, at(7))
+    assert got[-1] == ModeState(COUNTDOWN, at(7), came_from=PRE_LAUNCH)
 
 
 def test_end_watch_enters_ended_and_stops_the_decider():

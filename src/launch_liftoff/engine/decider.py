@@ -16,7 +16,8 @@ What a tree must meet (the contract of units U15 to U19)
   The tree reads the whole window each time: it runs again on each new event, and a late event
   can change what the window shows.
 * ``mode`` is a ``ModeState``: the mode name, the frame time of the event that moved the
-  watch into it (None for the start mode) and the calls the decider has returned so far. A tree
+  watch into it (None for the start mode), the mode it came from and the calls the decider has
+  returned so far. A tree
   that needs a state that outlives the 30 s window ("a scrub was called and is not confirmed")
   reads it from these calls.
 * ``params`` is the ``EngineParams`` the decider was made with.
@@ -74,11 +75,13 @@ class ModeState:
     or for a speech read the time of its words; see the module text). It is None for the start
     mode. ``calls`` is every call returned so far, in
     order, with the ones of the same run before a mode change; the decider fills it for each tree
-    run, so a mode that a test builds by hand has none."""
+    run, so a mode that a test builds by hand has none. ``came_from`` is the mode before this one
+    (None for the start mode, also after a restart)."""
 
     name: str
     entered_at: datetime | None = None
     calls: tuple[Call, ...] = ()
+    came_from: str | None = None
 
 
 class Tree(Protocol):
@@ -263,7 +266,7 @@ class Decider:
                     since = action.at if isinstance(action, EnterMode) else None
                     if since is not None:
                         at = max(at, since)  # a later move of this run counts from no earlier
-                    mode = ModeState(target, since or at)
+                    mode = ModeState(target, since or at, came_from=mode.name)
                     moved = True
                 out.append(action)
             if not moved:

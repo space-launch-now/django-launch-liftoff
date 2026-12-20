@@ -623,6 +623,15 @@ class WatchRow:
             resolved_at=now
         )
 
+    def reopen_hold(self) -> None:
+        """The watch is back in ``HOLD`` with no new call (the same hold, Tasks#2155): the
+        newest hold of this row is open again."""
+        row = self._row
+        assert row is not None
+        holds = row.events.filter(kind=LiftoffEvent.Kind.HOLD)
+        newest = holds.order_by("-first_seen_at", "-pk").values_list("pk", flat=True)[:1]
+        holds.filter(pk__in=list(newest)).update(resolved_at=None)
+
     # -- saving -------------------------------------------------------------------------------
 
     def checkpoint(

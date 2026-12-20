@@ -212,9 +212,10 @@ def test_a_scrub_notice_has_the_called_off_words_and_the_card(live):
 
 
 def test_only_the_newest_hold_keeps_its_picture_on_the_row(live):
-    script = {"clock": [stopped(-50), (-45, "moving", {}), stopped(-40), (-35, "moving", {})]}
-    script["clock"] += [stopped(-30), (-25, "moving", {}), stopped(-20), (-15, "moving", {})]
-    launch = FedLaunch(-60, script, stop_after=60)
+    # four holds, each after a count that ran for 25 s: a shorter run is the same hold
+    script = {"clock": [stopped(-110), (-105, "moving", {}), stopped(-80), (-75, "moving", {})]}
+    script["clock"] += [stopped(-50), (-45, "moving", {}), stopped(-20), (-15, "moving", {})]
+    launch = FedLaunch(-120, script, stop_after=120)
 
     launch.run()
 

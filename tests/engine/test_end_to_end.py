@@ -92,6 +92,11 @@ def moving(offset):
     return (offset, "moving", {})
 
 
+def no_clock(offset):
+    """The clock left the screen: a slow yes does not end a hold while a stopped clock shows."""
+    return (offset, "no_clock", {})
+
+
 def called_off(offset):
     return (offset, "read", {"called_off": True})
 
@@ -345,13 +350,13 @@ def test_a_hold_set_by_the_record_says_from_the_record(live):
 
 
 def test_a_second_hold_in_one_watch_is_a_second_event_row(live):
-    script = {"clock": [stopped(-40), moving(-35), stopped(-20)]}
-    launch = Launch(-60, script, stop_after=50)
+    script = {"clock": [stopped(-40), moving(-35), stopped(-10)]}  # the count ran for 25 s
+    launch = Launch(-60, script, stop_after=60)
 
     launch.run()
 
     events = list(LiftoffEvent.objects.order_by("first_seen_at"))
-    assert [e.first_seen_at for e in events] == [sec(-40), sec(-20)]
+    assert [e.first_seen_at for e in events] == [sec(-40), sec(-10)]
     assert launch.kinds() == ["hold", "hold"]
     assert events[0].resolved_at is not None and events[1].resolved_at is None
 
@@ -440,7 +445,7 @@ def test_a_hold_is_resolved_when_a_success_status_ends_the_watch(live):
 
 def test_in_hold_only_the_slow_look_runs_and_each_mode_change_swaps_the_looks(live):
     script = {
-        "clock": [stopped(-40)],
+        "clock": [stopped(-40), no_clock(-35)],
         "look_slow": [look(-30, True, slow=True)],  # a slow yes: back to COUNTDOWN
         "look": [],
     }
@@ -468,7 +473,7 @@ def test_in_hold_only_the_slow_look_runs_and_each_mode_change_swaps_the_looks(li
 
 def test_a_hold_then_a_slow_yes_then_two_fast_yes_looks_gives_hold_then_liftoff(live):
     script = {
-        "clock": [stopped(-40)],
+        "clock": [stopped(-40), no_clock(-35)],
         "look_slow": [look(-30, True, slow=True)],
         "look": [look(-25, True), look(-24, True)],
     }
@@ -734,7 +739,7 @@ def test_a_false_scrub_in_a_real_hold_does_not_lose_the_liftoff(live, t):
     # the NET and the rocket goes at T+t. Past the climb span only the slow look can open
     # COUNTDOWN again, so it must go on running while the scrub is open.
     script = {
-        "clock": [stopped(-40)],
+        "clock": [stopped(-40), no_clock(-35)],
         "speech": [called_off(-30)],
         "look_slow": [look(t, True, slow=True)],
         "look": [look(t + 1, True), look(t + 2, True), look(t + 3, True)],

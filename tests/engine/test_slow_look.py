@@ -190,11 +190,13 @@ def slow(sec, yes):
 
 
 def in_hold(decider=None):
-    """A decider that went PRE_LAUNCH -> COUNTDOWN (tick at -25) -> HOLD (clock stopped at -20)."""
+    """A decider that went PRE_LAUNCH -> COUNTDOWN (tick at -25) -> HOLD (clock stopped at -20,
+    and then off the screen: a slow yes counts only when the clock does not stand)."""
     decider = decider or make_decider()
     actions = feed(decider, baseline(), tick(-25), stopped(-20))
     assert decider.mode == HOLD
     assert actions == [EnterMode(COUNTDOWN), Call("hold", at(-20), ("clock",)), EnterMode(HOLD)]
+    assert feed(decider, pulse("clock", "no_clock", {}, at(-19.5)), first_seq=50) == []
     return decider
 
 
@@ -329,7 +331,7 @@ def test_the_old_hold_signal_does_not_send_countdown_back_to_hold_on_later_event
 def test_a_new_hold_signal_after_the_slow_yes_holds_again_with_a_second_hold_call():
     decider = in_hold()
     feed(decider, slow(-10, True), first_seq=100)
-    actions = feed(decider, stopped(-5), first_seq=200)
+    actions = feed(decider, stopped(15), first_seq=200)  # the count ran for 25 s
     assert [type(a).__name__ for a in actions] == ["Call", "EnterMode"]
     assert decider.mode == HOLD
     assert [c.kind for c in decider.calls] == ["hold", "hold"]
