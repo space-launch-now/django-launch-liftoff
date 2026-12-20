@@ -10,7 +10,7 @@ from dataclasses import replace
 
 import pytest
 
-from launch_liftoff.backends.claude_cli import TOKEN_ENV, ClaudeCliPool
+from launch_liftoff.backends.claude_cli import TOKEN_ENV, ClaudeCliPool, ClaudeCliTieredPool
 from launch_liftoff.errors import LimitReached, NotLoggedIn, VisionError
 from launch_liftoff.priority import first_in_line
 from launch_liftoff.testing import stub_jpeg
@@ -616,3 +616,76 @@ def test_close_wakes_the_callers_behind_a_first_in_line_one(pool):
     queued.join()
 
     assert queued.errors == dict.fromkeys(("look-1", "speech"), "The claude pool is closed")
+
+
+@pytest.fixture
+def tiered(tmp_path):
+    script = tmp_path / "fake_claude.py"
+    script.write_text(FAKE_CHILD, encoding="utf-8")
+    (tmp_path / "mode.txt").write_text("ok")
+    made = []
+
+    def build(**kwargs):
+        kwargs.setdefault("timeout", 20.0)
+        built = ClaudeCliTieredPool(command=[sys.executable, str(script)], **kwargs)
+        made.append(built)
+        return built
+
+    build.records = lambda: _records(tmp_path)
+    yield build
+    for built in made:
+        built.close()
+
+
+def _model_of(record):
+    argv = record["argv"]
+    return argv[argv.index("--model") + 1]
+
+
+def test_each_tier_runs_on_its_own_model_and_process(tiered):
+    backend = tiered(fast_model="claude-fast-1", strong_model="claude-strong-1")
+    assert isinstance(backend, VisionBackend)
+    fast = backend.ask(stub_jpeg(), "read the clock", "fast")
+    strong = backend.ask(stub_jpeg(), "is it climbing", "strong", max_tokens=600)
+    assert (fast.model, strong.model) == ("claude-fast-1", "claude-strong-1")
+    records = tiered.records()
+    fast_pid, strong_pid = json.loads(fast.text)["pid"], json.loads(strong.text)["pid"]
+    assert fast_pid != strong_pid
+    assert _model_of(records[fast_pid]) == "claude-fast-1"
+    assert _model_of(records[strong_pid]) == "claude-strong-1"
+
+
+def test_the_tiered_defaults_are_haiku_for_fast_and_sonnet_for_strong(tiered):
+    backend = tiered()
+    assert backend.ask(b"", "q", "fast").model == "claude-haiku-5-5"
+    assert backend.ask(b"", "q", "strong").model == "claude-sonnet-5-5"
+
+
+def test_each_tier_has_its_own_processes(tiered):
+    backend = tiered(size=1)
+    pids = {json.loads(backend.ask(b"", "q", tier).text)["pid"] for tier in ("fast", "strong")}
+    assert len(pids) == 2  # size 1 per tier: the strong call did not wait for the fast process
+
+
+def test_an_unknown_tier_is_a_vision_error(tiered):
+    with pytest.raises(VisionError, match="Unknown tier"):
+        tiered().ask(b"", "q", "medium")
+
+
+def test_close_ends_both_tiers_and_later_calls_fail(tiered):
+    backend = tiered()
+    for tier in ("fast", "strong"):
+        backend.ask(b"", "q", tier)
+    pids = list(tiered.records())
+    assert len(pids) == 2 and all(pid_alive(p) for p in pids)
+    backend.close()
+    assert wait_until(lambda: not any(pid_alive(p) for p in pids))
+    for tier in ("fast", "strong"):
+        with pytest.raises(VisionError, match="closed"):
+            backend.ask(b"", "q", tier)
+    backend.close()  # twice is fine
+
+
+def test_the_tiered_pool_refuses_bad_settings():
+    with pytest.raises(VisionError):
+        ClaudeCliTieredPool(command=[sys.executable, "-c", ""], size=0)

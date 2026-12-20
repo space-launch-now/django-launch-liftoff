@@ -54,6 +54,7 @@ python manage.py migrate launch_liftoff
 | `backends.anthropic.AnthropicVision` | Vision backend (extra `[anthropic]`). |
 | `backends.claude_cli.ClaudeCliVision` | Development backend on the `claude` command: one process for each call, about 7.5 s a look. |
 | `backends.claude_cli.ClaudeCliPool` | Backend on the `claude` command with long-lived processes: about 1 s a look (see below). |
+| `backends.claude_cli.ClaudeCliTieredPool` | Two `ClaudeCliPool`s, one per tier: fast reads on Haiku, strong reads on Sonnet (see below). |
 | `sources.ytdlp.YtDlpFrameSource` | Reads a YouTube or X live stream with `yt-dlp` and `ffmpeg` (extra `[ytdlp]`). No cookie, proxy, login, header or user-agent option exists. Each `ffmpeg` (the two frame feeds and the audio) is watched: an end or a stall of 15 s is logged with its cause (no address), an ended one is opened again up to 5 times in a row (pauses of 2, 5, 10, 20 and 30 s; a process must run 60 s to give the tries back), and the watch ends with the cause when the look feed cannot be brought back. |
 | `sources.file.FileFrameSource` | For tests and replays: a directory of JPEGs named by wall time, on a simulated clock. |
 | `live_check` | The live test of plan 8.3: the source says live, time moves, the start time fits, the newest frame is fresh. |
@@ -95,6 +96,15 @@ use the room the owner needs, and the owner's own use can end a watch with `Limi
 Errors: `LimitReached` (a plan limit: a `rate_limit_event` with status `rejected`, or a result
 that starts "You've hit your") and `NotLoggedIn` (no sign-in) are `VisionError`s that are never
 retried. No error message or log line holds what the child printed.
+
+**One pool per tier.** `ClaudeCliPool` runs every call on its one model, so on the subscription
+the fast reads (clock and text) would run on the strong model. `ClaudeCliTieredPool(command="claude",
+fast_model="claude-haiku-5-5", strong_model="claude-sonnet-5-5", size=4, timeout=30.0, wait_s=10.0,
+recycle_after=200)` keeps one `ClaudeCliPool` per tier and sends each call to the pool of its tier,
+as `AnthropicVision` does. Each pool has `size` processes, so it runs up to `2 * size`. A reply
+names the model of the pool that answered, so the API-price figure uses the right prices. An
+unknown tier raises `VisionError`. `close()` ends both pools. With no arguments it is a valid
+`liftoff_replay --backend` target: `launch_liftoff.backends.claude_cli.ClaudeCliTieredPool`.
 
 A host names the backend in code: it builds the pool and passes it where `AnthropicVision` goes.
 For `liftoff_replay`, `--backend` takes a dotted path (see "Replay a recording" for
