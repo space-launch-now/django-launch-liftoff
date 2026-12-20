@@ -480,6 +480,13 @@ def test_the_default_clock_times():
     assert (witness.moving_s, witness.gap_s) == (3.0, 10.0)
 
 
+def test_a_slow_read_period_widens_the_gap_so_a_clock_can_still_stop():
+    # reads 15 s apart are further apart than clock_gap_s (10 s)
+    rig = Rig(every_s=15.0, still_s=30.0)
+    out = [rig.read(sec, "T-00:00:28") for sec in (0, 15, 30)]
+    assert states(out) == [MOVING, STOPPED]
+
+
 def test_the_witness_runs_in_a_group_and_stops_at_once():
     feed = FrameFeed()
     feed.push(stub_frame(at(0)))

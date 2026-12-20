@@ -152,12 +152,12 @@ class ClockWitness(Witness):
         self.every_s = every_s
         self.still_s = still_s
         self.moving_s = moving_s
-        self.gap_s = gap_s
+        self.gap_s = max(gap_s, 2 * every_s)  # one missed read is no gap, at any read period
         self._feed = feed
         self._vision = vision
         self._on_reply = on_reply
         self._now = now or (lambda: datetime.now(UTC))
-        self._tracker = ClockTracker(still_s, moving_s=moving_s, gap_s=gap_s)
+        self._tracker = ClockTracker(still_s, moving_s=moving_s, gap_s=self.gap_s)
         self._last_frame_at: datetime | None = None
 
     def step(self) -> Pulse | None:
