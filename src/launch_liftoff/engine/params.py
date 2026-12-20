@@ -95,7 +95,8 @@ class EngineParams:
     # ``clock_still_s``, a stopped clock would end a spoken hold.
     clock_moving_s: float = 3.0
     # Tasks#2152 (no settings column): the same text counts as standing only while the reads that
-    # show it are no more than this far apart. A longer gap starts the count again.
+    # show it are no more than this far apart. A longer gap starts the count again. The witness
+    # widens it to two read periods when ``clock_read_every_s`` is over half of it.
     clock_gap_s: float = 10.0
 
     @classmethod

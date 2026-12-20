@@ -15,9 +15,9 @@ clock started to move again (Tasks#1862).
   pulsed, and ``restarted_at`` is the frame time of the first of the two changes.
 * ``no_clock``: the frame shows no clear countdown (P21). Pulsed at each read. The witness keeps
   the last text over such reads. Before a stop, the same text after them counts from when it
-  first showed only when the reads that show it are at most ``clock_gap_s`` apart; after a longer
-  gap the count starts again. After a stop, a clock that comes back unchanged gives no pulse,
-  however long the gap.
+  first showed only when the reads that show it are at most ``clock_gap_s`` apart (or two read
+  periods, when that is longer); after a longer gap the count starts again. After a stop, a clock
+  that comes back unchanged gives no pulse, however long the gap.
 
 Only the countdown counts. A screen can also show a wall clock or a planned T-0, which move while
 the countdown stands. The model lists each clock with its kind (``parse.parse_frame``); with no
