@@ -363,7 +363,8 @@ def test_there_is_one_new_migration_after_0002():
     assert names[3].startswith("0004_")  # the engine default and a help text: no column changes
     assert names[4].startswith("0005_")  # the token columns of a detection row (Tasks#2040)
     assert names[5].startswith("0006_")  # the clock still default: no column changes (Tasks#2152)
-    assert len(names) == 6
+    assert names[6].startswith("0007_")  # a data step: a stored 3 s still time moves to 30 s
+    assert len(names) == 7
 
 
 @pytest.mark.django_db(transaction=True)
@@ -385,11 +386,32 @@ def test_the_migration_keeps_a_settings_row_and_gives_it_the_defaults():
         assert (row.step_far, row.enabled, row.notify) == (42.0, True, "log")
         for name, (_, default) in SETTINGS.items():
             # An existing row keeps the "rules" that 0003 gave it: 0004 only alters the field
-            # default and does not touch a row. The same holds for 0006 and the clock still time.
-            expected = {"engine": "rules", "clock_still_s": 3.0}.get(name, default)
+            # default and does not touch a row.
+            expected = "rules" if name == "engine" else default
             assert getattr(row, name) == expected, name
         assert liftoff_models.LiftoffDetection.objects.filter(launch_key="k").count() == 1
         assert LiftoffWitnessEvent.objects.count() == 0
+    finally:
+        MigrationExecutor(connection).migrate(latest)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    ("stored", "after"), [(3.0, 30.0), (5.0, 5.0)], ids=["old default moves", "other value stays"]
+)
+def test_the_migration_moves_only_a_stored_old_clock_still_default(stored, after):
+    executor = MigrationExecutor(connection)
+    latest = executor.loader.graph.leaf_nodes()
+    old = [("launch_liftoff", "0006_clock_still_default")]
+    try:
+        executor.migrate(old)
+        old_apps = MigrationExecutor(connection).loader.project_state(old).apps
+        settings_row = old_apps.get_model("launch_liftoff", "LiftoffAdminSettings")
+        settings_row.objects.create(pk=1, clock_still_s=stored, step_far=42.0)
+
+        MigrationExecutor(connection).migrate(latest)
+        row = LiftoffAdminSettings.objects.get(pk=1)
+        assert (row.clock_still_s, row.step_far) == (after, 42.0)
     finally:
         MigrationExecutor(connection).migrate(latest)
 
