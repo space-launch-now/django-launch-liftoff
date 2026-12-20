@@ -72,6 +72,7 @@ def test_transcript_prompt_asks_four_questions_and_rejects_hypothetical_past_and
     assert "hold-down" in text
     assert text.endswith("[3 s ago] hold, hold, hold")
 
+
 def test_the_hold_question_takes_an_abort_after_ignition_and_not_an_earlier_stop():
     # Tasks#2150: with no case for an abort the reader gave no hold, or a late one.
     flat = " ".join(prompts.transcript_prompt("[3 s ago] engine stop").split())
