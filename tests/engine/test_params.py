@@ -18,7 +18,9 @@ def test_defaults_match_the_design():
     assert p.climb_before_s == 120  # D28: a climb counts from 2 minutes before the NET
     assert p.climb_after_s == 120  # D28: to 2 minutes after the NET
     assert p.watch_start_before_s == 300  # D23: a watch starts when the NET is under 5 minutes away
-    assert p.clock_still_s == 3  # P18: a clock must stand still 3 s
+    assert p.clock_still_s == 30  # P18, Tasks#2152: a clock must stand still 30 s
+    assert p.clock_moving_s == 3  # Tasks#2152: "moving" only while the text changed within 3 s
+    assert p.clock_gap_s == 10  # Tasks#2152: reads of one text at most 10 s apart
     assert p.look_every_s == 1  # P2: one look each second
     assert p.look_frames == 4  # P2: four frames
     assert p.look_frame_step_s == 1  # P2: 1 s apart
@@ -45,6 +47,8 @@ def test_every_field_is_pinned_by_the_test_above():
         "climb_after_s",
         "watch_start_before_s",
         "clock_still_s",
+        "clock_moving_s",
+        "clock_gap_s",
         "look_every_s",
         "look_frames",
         "look_frame_step_s",
