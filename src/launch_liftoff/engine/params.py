@@ -20,6 +20,7 @@ _CODE_ONLY = frozenset(
         "speech_timed_read_s",
         "speech_hold_read_s",
         "no_liftoff_read_after_s",
+        "hold_clock_run_s",
     }
 )
 
@@ -80,6 +81,10 @@ class EngineParams:
     # (10 s) is the floor: a smaller number here reads no faster.
     speech_hold_read_s: float = 10.0
     no_liftoff_read_after_s: float = 20.0
+    # Tasks#2151 (a start value; no settings column): in HOLD a clock that runs this long after
+    # the newest hold signal means the count is on again. It must stay under the decider's late
+    # limit of 30 s, or the start of the run has left the window.
+    hold_clock_run_s: float = 20.0
 
     @classmethod
     def from_settings(cls, get: Callable[[str], Any]) -> EngineParams:

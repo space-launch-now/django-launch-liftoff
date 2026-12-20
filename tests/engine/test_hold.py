@@ -169,12 +169,21 @@ def test_a_spoken_resume_ends_a_hold_that_began_from_speech():
 # -- the clock that never stopped -------------------------------------------------------------
 
 
-def test_a_hold_from_speech_while_the_clock_keeps_moving_stays_in_hold():
+def moving(start, end):
+    """A ``moving`` pulse each 2 s, from ``start`` to ``end`` inclusive."""
+    return [clock("moving", sec) for sec in range(start, end + 1, 2)]
+
+
+def test_a_hold_from_speech_while_the_clock_keeps_moving_resumes_after_the_run():
+    # a false speech hold: the clock runs on all the time (Tasks#2151)
     decider = in_hold(clock("moving", 8), speech(10, hold=True))
     assert decider.mode == HOLD
-    rows = [clock("moving", sec) for sec in range(12, 60, 2)]
-    assert feed_more(decider, *rows) == []
+    # one moving pulse just after the hold is no resume, and a run of 18 s is none
+    assert feed_more(decider, *moving(12, 30)) == []
     assert decider.mode == HOLD
+    assert feed_more(decider, clock("moving", 32), first_seq=200) == [EnterMode(COUNTDOWN)]
+    assert decider.entered_at == at(32)
+    assert [c.kind for c in decider.calls] == ["hold"]
 
 
 @pytest.mark.parametrize(
@@ -182,11 +191,66 @@ def test_a_hold_from_speech_while_the_clock_keeps_moving_stays_in_hold():
     [text(10, hold_card=True), status(10, "Hold")],
     ids=["text card", "record"],
 )
-def test_a_hold_from_a_card_or_the_record_with_a_moving_clock_stays_in_hold(entry):
+def test_a_hold_from_a_card_or_the_record_resumes_only_after_the_run(entry):
     decider = in_hold(entry)
     assert decider.mode == HOLD
-    assert feed_more(decider, clock("moving", 12), clock("moving", 14)) == []
+    assert feed_more(decider, *moving(12, 30)) == []
     assert decider.mode == HOLD
+    assert feed_more(decider, clock("moving", 32), first_seq=200) == [EnterMode(COUNTDOWN)]
+
+
+def test_a_clock_stop_after_a_resume_by_the_running_clock_holds_again():
+    # a card for one second (its fade), then no card while the clock runs; then the abort
+    decider = in_hold(text(10, hold_card=True))
+    rows = sorted([*moving(12, 32), text(15), text(20)], key=lambda p: p.frame_at)
+    assert feed_more(decider, *rows) == [EnterMode(COUNTDOWN)]
+    assert feed_more(decider, clock("stopped", 40), first_seq=200) == [
+        Call("hold", at(40), ("clock",)),
+        EnterMode(HOLD),
+    ]
+
+
+def test_a_card_that_stays_up_keeps_the_hold_and_the_run_starts_after_the_last_card():
+    decider = in_hold(text(10, hold_card=True))
+    cards = [text(sec, hold_card=True) for sec in range(15, 61, 5)]
+    rows = sorted([*cards, *moving(12, 80)], key=lambda p: p.frame_at)
+    assert feed_more(decider, *rows) == []
+    assert decider.mode == HOLD
+    # the first moving pulse after the last card is at 62
+    assert feed_more(decider, *moving(82, 100), first_seq=200) == [EnterMode(COUNTDOWN)]
+    assert decider.entered_at == at(82)
+    assert decider.mode == COUNTDOWN
+
+
+def test_a_gap_in_the_moving_pulses_starts_the_run_again():
+    decider = in_hold(speech(10, hold=True))
+    # no clock shows for 12 s
+    assert feed_more(decider, *moving(12, 20), *moving(32, 50)) == []
+    assert decider.mode == HOLD
+    assert feed_more(decider, clock("moving", 52), first_seq=200) == [EnterMode(COUNTDOWN)]
+
+
+def test_one_unread_clock_or_a_gap_of_ten_seconds_does_not_break_the_run():
+    decider = in_hold(speech(10, hold=True))
+    rows = [clock("moving", 12), clock("moving", 14), clock("no_clock", 16), clock("moving", 18)]
+    assert feed_more(decider, *rows, clock("moving", 28)) == []
+    assert feed_more(decider, clock("moving", 32), first_seq=200) == [EnterMode(COUNTDOWN)]
+
+
+def test_the_length_of_the_run_is_a_number_of_the_params():
+    window = script(*moving(12, 16))
+    mode = ModeState(HOLD, at(10))
+    assert hold_tree(window, mode, EngineParams(hold_clock_run_s=4)) == [EnterMode(COUNTDOWN)]
+    assert hold_tree(window, mode, EngineParams(hold_clock_run_s=5)) == []
+
+
+def test_with_a_scrub_open_a_running_clock_alone_is_no_resume():
+    # a resume would tell users that the count resumed: a running clock is not enough for that
+    decider = in_hold(speech(10, hold=True))
+    feed_more(decider, speech(11, called_off=True))
+    assert feed_more(decider, *moving(12, 60), first_seq=200) == []
+    assert decider.mode == HOLD
+    assert [c.kind for c in decider.calls] == ["hold", "scrub_pending"]
 
 
 def test_such_a_hold_ends_by_a_spoken_resume():

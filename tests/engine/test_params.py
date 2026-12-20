@@ -32,6 +32,7 @@ def test_defaults_match_the_design():
     assert p.speech_timed_read_s == 30  # Tasks#1862: a timed speech read each 30 s
     assert p.speech_hold_read_s == 10  # Tasks#2070: in HOLD, each 10 s
     assert p.no_liftoff_read_after_s == 20  # Tasks#1862: a read 20 s after T-0 with no liftoff
+    assert p.hold_clock_run_s == 20  # Tasks#2151: a clock that runs 20 s ends a HOLD
 
 
 def test_every_field_is_pinned_by_the_test_above():
@@ -59,6 +60,7 @@ def test_every_field_is_pinned_by_the_test_above():
         "speech_timed_read_s",
         "speech_hold_read_s",
         "no_liftoff_read_after_s",
+        "hold_clock_run_s",
     }
 
 
