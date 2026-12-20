@@ -76,7 +76,8 @@ def test_the_hold_question_takes_an_abort_after_ignition_and_not_an_earlier_stop
     # Tasks#2150: with no case for an abort the reader gave no hold, or a late one.
     flat = " ".join(prompts.transcript_prompt("[3 s ago] engine stop").split())
     question = flat[flat.index("3. hold") : flat.index("4. resumed")]
-    for case in ("an abort", "an engine stop", "engines that lit", "did not lift off", "any language"):
+    cases = ("an abort", "an engine stop", "engines that lit", "did not lift off", "any language")
+    for case in cases:
         assert case in question
     assert "a call-off of today's attempt is a scrub" in question
     assert "an explanation of an earlier stop" in question
