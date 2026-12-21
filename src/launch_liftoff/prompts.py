@@ -78,8 +78,15 @@ def transcript_prompt(transcript: str) -> str:
         "when an earlier line says it more clearly.\n"
         "3. hold: true only when the speaker says now that the countdown is on hold or has "
         'stopped ("hold, hold, hold", "we are in a hold", "holding the count", "the count is '
-        'holding"). A hold is a pause, not a scrub. A planned built-in hold counts. Answer false '
-        'for "hold-down" clamps or arms, and for a hold that is already over.\n'
+        'holding"), or that this attempt just had an abort, an engine stop, or engines that lit '
+        "and the rocket did not lift off. Judge the words in any language. A hold is a pause, "
+        "not a scrub: a call-off of today's attempt is a scrub (question 2). A planned built-in "
+        'hold counts. Answer false for "hold-down" clamps or arms, for a hold that is already '
+        "over, for an explanation of an earlier stop (one from minutes ago, not one that has just "
+        "happened), for a possible abort, abort modes or a launch abort system, and for a stop of "
+        "an earlier attempt or another launch. The words come from speech recognition, which can "
+        'write "abort" as "a board" or "aboard": when the count has just run out and "a board" '
+        'or "aboard" makes no sense as written, read it as "abort".\n'
         "4. resumed: true only when the speaker says now that the count has resumed after a "
         "hold.\n"
         "Each true answer needs the exact words, copied from the transcript, as its quote.\n"
