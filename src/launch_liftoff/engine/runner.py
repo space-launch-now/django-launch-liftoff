@@ -355,8 +355,9 @@ class WitnessContext:
     params: EngineParams
     meter: SpendMeter
     clock: Callable[[], datetime]
-    # Called with the words the speech witness keeps after each listen (``SpeechWitness``).
-    on_heard: Callable[[list[HeardWord]], None] | None = None
+    # Called after each listen with the words the speech witness keeps and the end of the audio
+    # it heard (``SpeechWitness``).
+    on_heard: Callable[[list[HeardWord], datetime | None], None] | None = None
     # Called with the cause when the audio ended for good (``SpeechWitness``).
     on_audio_end: Callable[[str], None] | None = None
     # Called with the language verdict of the audio when it changes (``SpeechWitness``).
@@ -1387,13 +1388,22 @@ class _Watch:
         try:
             events = tuple(self._memory)
             frames = self._feed_frames()
-            words, ran = self._heard.snapshot()
+            words, ran, heard_to = self._heard.snapshot()
             # A hold's strip goes into ``progress``, which is saved whole every 15 s: a small one.
             small = call is not None and call.kind in (CALL_HOLD, *_NOTICE_CALLS)
             limit = HOLD_SHEET_MAX_BYTES if small else None
             if call is None:
                 found = gather(
-                    None, None, (), events, frames, words=words, speech_ran=ran, max_bytes=limit
+                    None,
+                    None,
+                    (),
+                    events,
+                    frames,
+                    words=words,
+                    speech_ran=ran,
+                    heard_to=heard_to,
+                    now=self._clock(),
+                    max_bytes=limit,
                 )
             else:
                 found = gather(
@@ -1405,6 +1415,7 @@ class _Watch:
                     from_record=call.from_record,
                     words=words,
                     speech_ran=ran,
+                    heard_to=heard_to,
                     max_bytes=limit,
                 )
             note = language_note(found.speech_verdict, self._language)
