@@ -809,8 +809,8 @@ class ClaudeCliTieredPool:
     The fast pool runs with thinking off (``think=False``, so ``POOL_NO_THINKING_ENV``):
     its answers are short JSON, and Haiku with thinking wrote a median of about 300 tokens for one,
     against about 57 without it (Tasks#2156). ``fast_thinking=True`` turns it back on. The strong
-    pool always thinks, as before. A reply names the model of the pool that answered. An unknown tier raises
-    ``VisionError``. Call ``close()`` when done.
+    pool always thinks, as before. A reply names the model of the pool that answered. An unknown
+    tier raises ``VisionError``. Call ``close()`` when done.
     """
 
     def __init__(
