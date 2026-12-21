@@ -28,7 +28,8 @@ with open(os.path.join(here, f"child-{pid}.json"), "w") as fh:
         "argv": sys.argv[1:],
         "env": sorted(os.environ),
         "fixed": {n: os.environ.get(n) for n in
-                  ("DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")},
+                  ("DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+                   "CLAUDE_CODE_EXTRA_BODY")},
         "cwd": os.getcwd(),
         "files": os.listdir(os.getcwd()),
     }, fh)
@@ -361,9 +362,42 @@ def test_the_child_environment_never_has_an_anthropic_name(pool, monkeypatch):
     assert seen["fixed"] == {
         "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_EXTRA_BODY": None,  # the default pool thinks
     }
     for name, value in secrets.items():  # the parent keeps its own
         assert os.environ[name] == value
+
+
+EXTRA_BODY = "CLAUDE_CODE_EXTRA_BODY"
+NO_THINKING = {"thinking": {"type": "disabled"}}
+
+
+def _thinking_of(pool_, body):
+    """The child's CLAUDE_CODE_EXTRA_BODY, parsed as JSON (None when it is not set)."""
+    raw = pool_.records()[body["pid"]]["fixed"][EXTRA_BODY]
+    return None if raw is None else json.loads(raw)
+
+
+def test_a_pool_thinks_by_default_and_think_false_turns_thinking_off(pool, monkeypatch):
+    monkeypatch.delenv(EXTRA_BODY, raising=False)
+    _, body = look(pool(size=1))
+    assert _thinking_of(pool, body) is None
+    _, body = look(pool(size=1, think=False))
+    assert _thinking_of(pool, body) == NO_THINKING
+
+
+@pytest.mark.parametrize("think", [True, False])
+def test_the_parents_thinking_settings_never_reach_the_child(pool, monkeypatch, think):
+    parent_body = '{"thinking": {"type": "enabled", "budget_tokens": 9999}}'
+    monkeypatch.setenv(EXTRA_BODY, parent_body)
+    monkeypatch.setenv("MAX_THINKING_TOKENS", "31999")
+    _, body = look(pool(size=1, think=think))
+    seen = pool.records()[body["pid"]]
+    assert "MAX_THINKING_TOKENS" not in seen["env"]
+    # think=True: the parent's value is dropped.
+    # think=False: the pool's own value, not the parent's.
+    assert _thinking_of(pool, body) == (None if think else NO_THINKING)
+    assert os.environ[EXTRA_BODY] == parent_body  # the parent keeps its own
 
 
 MADE_UP_TOKEN = "tok-" + "made-up-" + "value"  # built here: not a real token, short on purpose
@@ -665,6 +699,24 @@ def test_each_tier_has_its_own_processes(tiered):
     backend = tiered(size=1)
     pids = {json.loads(backend.ask(b"", "q", tier).text)["pid"] for tier in ("fast", "strong")}
     assert len(pids) == 2  # size 1 per tier: the strong call did not wait for the fast process
+
+
+def _fast_and_strong_thinking(backend, tiered):
+    fast = json.loads(backend.ask(b"", "q", "fast").text)
+    strong = json.loads(backend.ask(b"", "q", "strong").text)
+    return _thinking_of(tiered, fast), _thinking_of(tiered, strong)
+
+
+def test_the_fast_tier_runs_with_thinking_off_and_the_strong_tier_does_not(tiered, monkeypatch):
+    monkeypatch.setenv(EXTRA_BODY, '{"thinking": {"type": "enabled"}}')  # reaches neither tier
+    fast, strong = _fast_and_strong_thinking(tiered(), tiered)
+    assert (fast, strong) == (NO_THINKING, None)
+
+
+def test_fast_thinking_true_leaves_the_fast_tier_with_thinking_on(tiered, monkeypatch):
+    monkeypatch.delenv(EXTRA_BODY, raising=False)
+    fast, strong = _fast_and_strong_thinking(tiered(fast_thinking=True), tiered)
+    assert (fast, strong) == (None, None)
 
 
 def test_an_unknown_tier_is_a_vision_error(tiered):

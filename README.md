@@ -66,7 +66,7 @@ python manage.py migrate launch_liftoff
 ### The `claude` command pool
 
 `ClaudeCliPool(command="claude", model="claude-sonnet-5-5", size=4, timeout=30.0, wait_s=10.0,
-recycle_after=200)` has the same `ask(image, prompt, tier, max_tokens, thinking)` as the other
+recycle_after=200, think=True)` has the same `ask(image, prompt, tier, max_tokens, thinking)` as the other
 backends. It keeps `size` long-lived `claude` processes that speak stream-JSON. A look takes a free
 process, clears its context with `/clear` (not on its first use), sends the prompt and the picture
 inline, and reads events until the result. If no process is free after `wait_s`, the call fails
@@ -78,9 +78,12 @@ the next look starts a new one; each process is also replaced after `recycle_aft
 The model is the `model` argument; `tier`, `max_tokens` and `thinking` are ignored. The child has
 no tool and no MCP server, saves no session, runs in an empty folder and gets the same allowlisted
 environment as `ClaudeCliVision` (never an `ANTHROPIC_*` name) plus `DISABLE_AUTOUPDATER=1` and
-`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. The backend reports 0 `tokens_in` and `tokens_out`,
-so it never counts to `MAX_COST_USD`; the tokens of each model go in `VisionReply.usage`, for the
-API-price figure of the detection row (below). The `claude` command must be signed in on the
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. With `think=False` the child also gets
+`CLAUDE_CODE_EXTRA_BODY={"thinking": {"type": "disabled"}}`, which the `claude` command merges into
+each API request, so the model writes no thinking text. The pool sets this value itself; a
+`CLAUDE_CODE_EXTRA_BODY` or `MAX_THINKING_TOKENS` in the parent never reaches the child. The
+backend reports 0 `tokens_in` and `tokens_out`, so it never counts to `MAX_COST_USD`; the tokens of
+each model go in `VisionReply.usage`, for the API-price figure of the detection row (below). The `claude` command must be signed in on the
 host, or the host must give it a subscription token (below). No `ANTHROPIC_API_KEY` in the parent
 reaches the child.
 
@@ -100,10 +103,14 @@ retried. No error message or log line holds what the child printed.
 **One pool per tier.** `ClaudeCliPool` runs every call on its one model, so on the subscription
 the fast reads (clock and text) would run on the strong model. `ClaudeCliTieredPool(command="claude",
 fast_model="claude-haiku-5-5", strong_model="claude-sonnet-5-5", size=4, timeout=30.0, wait_s=10.0,
-recycle_after=200)` keeps one `ClaudeCliPool` per tier and sends each call to the pool of its tier,
+recycle_after=200, fast_thinking=False)` keeps one `ClaudeCliPool` per tier and sends each call to the pool of its tier,
 as `AnthropicVision` does. Each pool has `size` processes, so it runs up to `2 * size`. A reply
 names the model of the pool that answered, so the API-price figure uses the right prices. An
-unknown tier raises `VisionError`. `close()` ends both pools. With no arguments it is a valid
+unknown tier raises `VisionError`. The fast pool runs with thinking off (`think=False`, set through
+`CLAUDE_CODE_EXTRA_BODY` as above): its answers are short JSON, and Haiku with thinking wrote a
+median of about 300 tokens for one, against about 57 without it. Pass `fast_thinking=True` to turn
+thinking back on. The strong pool does not change; it still thinks.
+`close()` ends both pools. With no arguments it is a valid
 `liftoff_replay --backend` target: `launch_liftoff.backends.claude_cli.ClaudeCliTieredPool`.
 
 A host names the backend in code: it builds the pool and passes it where `AnthropicVision` goes.

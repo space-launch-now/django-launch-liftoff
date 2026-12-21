@@ -473,6 +473,12 @@ POOL_WAIT_S = 10.0
 POOL_RECYCLE_AFTER = 200
 # Fixed values the backend sets itself; they are never copied from the parent's environment.
 POOL_FIXED_ENV = {"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+# Added to ``POOL_FIXED_ENV`` when ``think`` is False: the ``claude`` command merges this JSON into
+# each API request body, so the model runs with no extended thinking. This is the one switch that
+# works on Haiku; ``CLAUDE_CODE_DISABLE_THINKING``, ``MAX_THINKING_TOKENS`` and ``--effort`` do not
+# stop it (Tasks#2156). Also fixed, never copied from the parent's environment.
+POOL_NO_THINKING_BODY = {"thinking": {"type": "disabled"}}
+POOL_NO_THINKING_ENV = {"CLAUDE_CODE_EXTRA_BODY": json.dumps(POOL_NO_THINKING_BODY)}
 _CLEAR = "/clear"
 
 
@@ -563,13 +569,16 @@ class ClaudeCliPool:
 
     The child environment is ``child_environment()`` (no ``ANTHROPIC_*`` name, no
     ``CLAUDE_CODE_USE_*``; ``CLAUDE_CODE_OAUTH_TOKEN`` only when the parent has it) plus
-    ``POOL_FIXED_ENV``. A process that fails, times out or ends is
-    killed and not given back; the next look starts a fresh one. A process is also dropped after
-    ``recycle_after`` looks. If no process is free, a call waits up to ``wait_s`` and then raises
-    ``VisionError``. While a call that is first in line waits (``priority.first_in_line``, the
-    speech read), no other call takes a freed or a new process. A plan limit raises
-    ``LimitReached`` and a missing sign-in ``NotLoggedIn``; neither is retried here. Safe to call
-    from several threads. Call ``close()`` when done.
+    ``POOL_FIXED_ENV``. With ``think=False`` it also has ``POOL_NO_THINKING_ENV``
+    (``CLAUDE_CODE_EXTRA_BODY``, which turns thinking off in the request body), so the model
+    writes no thinking text; the default (``think=True``) leaves the command as it is. A parent's
+    own ``CLAUDE_CODE_EXTRA_BODY`` or ``MAX_THINKING_TOKENS`` never reaches the child. A process
+    that fails, times out or ends is killed and not given back; the next look starts a fresh one.
+    A process is also dropped after ``recycle_after`` looks. If no process is free, a call waits up
+    to ``wait_s`` and then raises ``VisionError``. While a call that is first in line waits
+    (``priority.first_in_line``, the speech read), no other call takes a freed or a new process. A
+    plan limit raises ``LimitReached`` and a missing sign-in ``NotLoggedIn``; neither is retried
+    here. Safe to call from several threads. Call ``close()`` when done.
     """
 
     def __init__(
@@ -580,6 +589,7 @@ class ClaudeCliPool:
         timeout: float = POOL_TIMEOUT_S,
         wait_s: float = POOL_WAIT_S,
         recycle_after: int = POOL_RECYCLE_AFTER,
+        think: bool = True,
     ):
         self.command = _command_list(command, "ClaudeCliPool")
         if size < 1 or recycle_after < 1:
@@ -589,6 +599,7 @@ class ClaudeCliPool:
         self.timeout = timeout
         self.wait_s = wait_s
         self.recycle_after = recycle_after
+        self.think = think
         self._cond = threading.Condition()
         self._idle: list[_PoolChild] = []
         self._all: set[_PoolChild] = set()  # every live child, idle or busy
@@ -619,6 +630,8 @@ class ClaudeCliPool:
 
     def _spawn(self) -> _PoolChild:
         env = {**child_environment(), **POOL_FIXED_ENV}
+        if not self.think:
+            env.update(POOL_NO_THINKING_ENV)
         try:
             return _PoolChild(self._argv(), self._cwd, env)
         except OSError as exc:
@@ -791,8 +804,13 @@ class ClaudeCliTieredPool:
     the cheap fast reads (clock, text) on the strong model. This backend keeps one
     ``ClaudeCliPool`` per tier: ``fast`` on ``fast_model`` (default ``claude-haiku-5-5``) and
     ``strong`` on ``strong_model`` (default ``claude-sonnet-5-5``), as ``AnthropicVision`` does.
-    Each pool has ``size`` processes; the other arguments go to both pools. A reply names the model
-    of the pool that answered. An unknown tier raises ``VisionError``. Call ``close()`` when done.
+    Each pool has ``size`` processes; the other arguments go to both pools, except
+    ``fast_thinking``.
+    The fast pool runs with thinking off (``think=False``, so ``POOL_NO_THINKING_ENV``):
+    its answers are short JSON, and Haiku with thinking wrote a median of about 300 tokens for one,
+    against about 57 without it (Tasks#2156). ``fast_thinking=True`` turns it back on. The strong
+    pool always thinks, as before. A reply names the model of the pool that answered. An unknown tier raises
+    ``VisionError``. Call ``close()`` when done.
     """
 
     def __init__(
@@ -804,13 +822,14 @@ class ClaudeCliTieredPool:
         timeout: float = POOL_TIMEOUT_S,
         wait_s: float = POOL_WAIT_S,
         recycle_after: int = POOL_RECYCLE_AFTER,
+        fast_thinking: bool = False,
     ):
-        def pool(model: str) -> ClaudeCliPool:
-            return ClaudeCliPool(command, model, size, timeout, wait_s, recycle_after)
+        def pool(model: str, think: bool) -> ClaudeCliPool:
+            return ClaudeCliPool(command, model, size, timeout, wait_s, recycle_after, think)
 
-        fast = pool(fast_model)
+        fast = pool(fast_model, fast_thinking)
         try:
-            strong = pool(strong_model)
+            strong = pool(strong_model, True)
         except BaseException:
             fast.close()
             raise
