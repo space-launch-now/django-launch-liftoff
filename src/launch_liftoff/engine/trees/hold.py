@@ -12,7 +12,8 @@ never the scrub call. With a scrub open ("called, not confirmed") four things ca
   ``Call(scrub)`` and ``SCRUBBED``. The level is ``high`` when a signal that is not speech agrees
   and ``medium`` when the second signal is the words again;
 * the count is on again: the clock ``moving`` after a ``stopped`` (D21), a spoken ``resumed``
-  (P23) or a slow look that says yes gives ``COUNTDOWN``. With a scrub open it also gives
+  (P23) or a slow look that says yes gives ``COUNTDOWN``; so does a clock that only runs,
+  with no scrub open (see below). With a scrub open it also gives
   ``Call(count_resumed)``, so the watch says that the scrub was a false alarm;
 * the NET changes in the record (D22): ``EndWatch("net_moved")`` and the mode ``ENDED`` (P30). A
   move to another day while a scrub is open is the second signal and gives the scrub;
@@ -41,13 +42,14 @@ Two rules hold for every signal:
   ``pulses.said_at``): it belongs to the time before the hold
   (the same rule as ``signals.hold_exit``). A look is ignored too when it is at the entry
   itself: the look that was running when the hold began says nothing about the count after it.
-* The clock is a resume signal only when it stopped first. A hold can start from speech, a text
-  card or the record while the clock on screen never stops; its witness then pulses ``moving``
-  at every read, and the tree must not read that as "the count is on again", or the two modes
-  would swap for ever. So ``moving`` counts only when a ``stopped`` pulse (not older than the
-  hold) came before it. A hold with no ``stopped`` clock ends by a spoken ``resumed``, a NET
-  change or a scrub. The runner must put ``stopped`` in ``keep_latest`` (``KEEP_LATEST``),
-  or the ``stopped`` pulse leaves the window after 30 s and a long hold never resumes.
+* A clock that stopped in the hold (a ``stopped`` pulse not older than the hold) resumes at the
+  first ``moving`` after it. The runner must put ``stopped`` in ``keep_latest``
+  (``KEEP_LATEST``), or that pulse leaves the window after 30 s and a long hold never sees it.
+  A hold can also start from speech, a text card or the record while the clock never stops; its
+  witness then pulses ``moving`` at every read. With no ``stopped`` in the hold and no scrub
+  open, ``moving`` counts only as a run of ``hold_clock_run_s`` after the newest hold signal of
+  every kind (Tasks#2151): a card that stays up keeps the hold, and one ``moving`` is no resume.
+  With a scrub open a run is not enough, for a resume then tells users that the count resumed.
   With a scrub open there is one more case (Tasks#1862): the clock stops, the words are said, the
   clock moves, and only then the reply comes. The hold starts at the words, so that stop is older
   than the hold. A ``moving`` pulse whose ``restarted_at`` is after the words gives the resume.
@@ -121,6 +123,9 @@ SIGNAL_LOOK = "look"  # the signal name of a slow look that opens the count agai
 # Witness names and kinds that U17 (signals.py) already holds are imported; the rest are new here.
 # The witnesses are other units; tests compare the names with them.
 CLOCK_MOVING_KIND = "moving"
+# Clock reads come each 2 s. With no ``moving`` for longer than this the clock was hidden or
+# unreadable, and the run of a moving clock starts again (Tasks#2151).
+_RUN_GAP_S = 10.0
 SPEECH_RESUMED_KEY = "resumed"
 LOOK_SLOW_KEY = "slow"  # in the value of a look of the slow witness (look.SLOW_KEY)
 
@@ -224,8 +229,32 @@ def _resume_floor(window: tuple[Event, ...], found: Pending | None) -> datetime 
     return max((at for at in floors if at is not None), default=None)
 
 
+def _ran_at(window: tuple[Event, ...], since: datetime | None, run_s: float) -> datetime | None:
+    """The first ``moving`` at which the clock has run for ``run_s`` with no gap, counted after
+    the entry and the newest hold signal of every kind."""
+    held = max((s.at for s in find_hold_signals(window)), default=None)
+    moving = sorted(
+        e.pulse.frame_at
+        for e in window
+        if _is(e, CLOCK_WITNESS, CLOCK_MOVING_KIND) and _fresh(e, since)
+    )
+    first = last = None
+    for at in moving:
+        if held is not None and at <= held:
+            continue
+        if last is None or (at - last).total_seconds() > _RUN_GAP_S:
+            first = at
+        last = at
+        if (at - first).total_seconds() >= run_s:
+            return at
+    return None
+
+
 def _resume_times(
-    window: tuple[Event, ...], since: datetime | None, found: Pending | None
+    window: tuple[Event, ...],
+    since: datetime | None,
+    found: Pending | None,
+    params: EngineParams,
 ) -> list[tuple[datetime, str]]:
     """Times at which the count is on again, oldest first, each with its signal name (for speech
     the time of the words)."""
@@ -248,6 +277,10 @@ def _resume_times(
             for e in window
             if _is(e, CLOCK_WITNESS, CLOCK_MOVING_KIND) and e.pulse.frame_at > stopped_at
         ]
+    elif found is None:  # no stop in this hold: the clock only runs
+        ran = _ran_at(window, since, params.hold_clock_run_s)
+        if ran is not None:
+            times.append((ran, SIGNAL_CLOCK))
     if found is not None:  # a stop from before the words; the clock moved again after them
         replies = [
             e.pulse.frame_at
@@ -281,9 +314,12 @@ def _count_on(
 
 
 def _resume_exit(
-    window: tuple[Event, ...], since: datetime | None, found: Pending | None
+    window: tuple[Event, ...],
+    since: datetime | None,
+    found: Pending | None,
+    params: EngineParams,
 ) -> _Exit | None:
-    times = _resume_times(window, since, found)
+    times = _resume_times(window, since, found, params)
     if not times:
         return None
     at, signal = times[0]
@@ -341,7 +377,7 @@ def hold_tree(
         _liftoff_exit(events, mode, params) if found is not None else None,
         _scrub_exit(events, found, mode) if found is not None else None,
         _net_exit(events, mode.entered_at, found),
-        _resume_exit(events, mode.entered_at, found),
+        _resume_exit(events, mode.entered_at, found, params),
         _look_exit(events, mode.entered_at, found),
     )
     exits = [found_exit for found_exit in candidates if found_exit is not None]
