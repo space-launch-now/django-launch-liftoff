@@ -412,17 +412,15 @@ def test_a_card_read_again_after_the_resume_words_does_not_delay_the_resume():
 
 
 @pytest.mark.parametrize("reply,last_card", [(28, 30), (40, 45)])
-def test_a_card_that_stays_up_past_a_late_reply_is_a_new_hold_after_the_count_resumed(
-    reply, last_card
-):
+def test_a_card_that_stays_up_past_a_late_reply_holds_again_with_no_second_notice(reply, last_card):
     decider, feed = watching()
     feed(*(card(sec) for sec in range(5, reply, 5)))
     feed(heard(reply, 17, "resumed"))
     assert decider.mode == COUNTDOWN
     feed(card(last_card))
     assert decider.mode == HOLD
-    assert kinds(decider) == ["hold", "hold"]
-    # the card is gone: the next slow look that sees the count ends this second hold
+    assert kinds(decider) == ["hold"]  # the count ran for less than 20 s (Tasks#2155)
+    # the card is gone: the next slow look that sees the count ends the hold
     feed(tick(last_card + 10), slow_yes(last_card + 12))
     assert decider.mode == COUNTDOWN
 
@@ -432,7 +430,7 @@ def test_a_card_or_status_that_comes_after_the_count_resumed_holds_again(new_sig
     decider, feed = watching()
     feed(heard(14, 10, "hold"), heard(30, 18, "resumed"))
     assert decider.mode == COUNTDOWN
-    feed(new_signal(35))
+    feed(new_signal(45))
     assert decider.mode == HOLD
     assert kinds(decider) == ["hold", "hold"]
 
@@ -446,6 +444,7 @@ def test_a_slow_look_older_than_a_stop_or_a_spoken_hold_does_not_end_the_hold(ne
     decider, feed = watching()
     feed(card(10), newer, slow_yes(20))  # the reply of the look comes late
     assert decider.mode == HOLD
+    feed(pulse("clock", "no_clock", {}, at(28)))  # a slow yes does not end a standing clock
     feed(slow_yes(30))
     assert decider.mode == COUNTDOWN
 

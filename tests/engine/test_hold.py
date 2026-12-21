@@ -326,7 +326,40 @@ def test_without_keep_latest_the_long_hold_never_sees_its_stopped_pulse():
     feed_more(decider, *[clock("no_clock", sec) for sec in range(20, 200, 10)])
     assert feed_more(decider, clock("moving", 210), first_seq=500) == []
     assert decider.mode == HOLD
-    assert KEEP_LATEST == ("stopped",)
+    assert KEEP_LATEST == ("stopped", "no_clock")
+
+
+# -- a slow look and a clock that stands (Tasks#2155) ------------------------------------------
+
+
+def slow_yes(sec):
+    return pulse("look", "look", {"yes": True, "slow": True}, at(sec))
+
+
+def test_a_slow_yes_does_not_end_the_hold_while_the_clock_is_stopped():
+    decider = in_hold(clock("stopped", 10))
+    assert feed_more(decider, slow_yes(20)) == []
+    assert decider.mode == HOLD
+
+
+def test_a_slow_yes_stays_ignored_long_after_the_stop():
+    decider = in_hold(clock("stopped", 10))
+    feed_more(decider, *[clock("error", sec) for sec in range(20, 200, 10)])
+    assert feed_more(decider, slow_yes(210), first_seq=500) == []
+    assert decider.mode == HOLD
+
+
+def test_a_slow_yes_ends_the_hold_when_the_stopped_clock_left_the_screen():
+    decider = in_hold(clock("stopped", 10))
+    feed_more(decider, clock("no_clock", 12))
+    assert feed_more(decider, slow_yes(20), first_seq=200) == [EnterMode(COUNTDOWN)]
+
+
+def test_a_slow_yes_from_the_time_of_a_stopped_clock_does_not_count_later():
+    decider = in_hold(clock("stopped", 10))
+    feed_more(decider, slow_yes(20))
+    assert feed_more(decider, clock("no_clock", 22), first_seq=200) == []
+    assert decider.mode == HOLD
 
 
 # -- Done when: hold then a NET pulse gives EndWatch ----------------------------------------

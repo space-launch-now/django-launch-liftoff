@@ -33,7 +33,9 @@ ends because the stream is gone first has the speech witness read the words that
 What a call does here (unit U20). ``liftoff`` ends the row with outcome ``liftoff`` and sends the
 one notice, with the frame time of the call as the liftoff time. ``scrub`` does the same with
 outcome ``scrub`` and the level of the call. ``hold`` writes one event row and sends one hold
-notice (a second hold is a second row); leaving ``HOLD`` resolves the open holds. The watch
+notice (a second hold is a second row); leaving ``HOLD`` resolves the open holds. A hold after a
+count that ran for less than ``SAME_HOLD_COUNT_RAN_S`` is the same hold: no call and no notice,
+and the row of the first one is open again (Tasks#2155). The watch
 goes on after a hold. ``climb_out_of_span`` is logged and never a notice. A mode change starts
 and stops witnesses.
 A call has no level of its own (U29, D35): each call the runner takes goes into
@@ -84,7 +86,7 @@ from launch_liftoff import conf
 from launch_liftoff.engine import hook
 from launch_liftoff.engine.actions import Action, Call, EndWatch, EnterMode
 from launch_liftoff.engine.commentary import HeardLog
-from launch_liftoff.engine.decider import Decider, TreeError
+from launch_liftoff.engine.decider import Decider, ModeState, TreeError
 from launch_liftoff.engine.eventlog import EngineParts, EventLogError, EventWriter, read_events
 from launch_liftoff.engine.evidence import (
     EVIDENCE_WITNESSES,
@@ -94,7 +96,7 @@ from launch_liftoff.engine.evidence import (
 )
 from launch_liftoff.engine.feeds import OK, FrameFeedLike
 from launch_liftoff.engine.intake import Intake
-from launch_liftoff.engine.modes import DEFAULT_ROWS, ENDED, HOLD, ModeError
+from launch_liftoff.engine.modes import COUNTDOWN, DEFAULT_ROWS, ENDED, HOLD, ModeError
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.persist import WatchRow
 from launch_liftoff.engine.pulses import Event, Pulse, Sequencer
@@ -169,6 +171,9 @@ CHECKPOINT_EVERY_S = 15.0  # how often the engine state, the cost and the lease 
 # second): the limit must be above that, or a single bad event would end a good watch.
 TREE_ERRORS_MAX = 100
 TREE_ERROR_OUTCOME = "vision_failed"  # the one existing outcome that says "the detector failed"
+# Two holds with the count on for less than this between them are one hold (Tasks#2155): a clock
+# set back to a recycle point runs for some seconds and stops again. A guess: "about 20 s".
+SAME_HOLD_COUNT_RAN_S = 20.0
 
 CALL_LIFTOFF = countdown.CALL_LIFTOFF
 CALL_SCRUB = hold.CALL_SCRUB
@@ -230,8 +235,23 @@ def outcome_for_end(reason: str) -> str:
 # --- The trees and the table ----------------------------------------------------------------
 
 
+def _same_hold(mode: ModeState, hold_call: Call) -> bool:
+    """True when ``hold_call`` is the hold that the watch just left: it came to ``COUNTDOWN``
+    from ``HOLD`` less than ``SAME_HOLD_COUNT_RAN_S`` before, and the last thing told of the
+    count was a hold. After a ``count_resumed`` notice the next hold is told."""
+    if mode.name != COUNTDOWN or mode.came_from != HOLD:
+        return False
+    if (hold_call.at - mode.entered_at).total_seconds() >= SAME_HOLD_COUNT_RAN_S:
+        return False
+    told = [c.kind for c in mode.calls if c.kind in (CALL_HOLD, CALL_COUNT_RESUMED)]
+    return told[-1:] == [CALL_HOLD]
+
+
 def _hold_rule(window, mode, params):  # noqa: ANN001, ARG001  the shape of a tree
-    return signals.hold_exit(window, mode)
+    actions = signals.hold_exit(window, mode)
+    if actions and _same_hold(mode, actions[0]):
+        return actions[1:]  # the move to HOLD with no call
+    return actions
 
 
 def _hold_tree_with_status_exit(trees: TreeRegistry) -> None:
@@ -1252,6 +1272,11 @@ class _Watch:
                     mode = action.mode
                     if action.mode != HOLD:
                         self._row.close_holds(self._clock())
+                    elif not any(
+                        isinstance(a, Call) and a.kind in (CALL_HOLD, *_NOTICE_CALLS)
+                        for a in actions
+                    ):
+                        self._row.reopen_hold()  # the same hold goes on: no call, no notice
                     changed = True
             if (
                 deferred

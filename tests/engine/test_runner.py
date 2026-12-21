@@ -19,13 +19,13 @@ from django.db import DatabaseError
 
 from launch_liftoff.engine import hook, runner
 from launch_liftoff.engine.actions import Call
-from launch_liftoff.engine.decider import Decider
+from launch_liftoff.engine.decider import Decider, ModeState
 from launch_liftoff.engine.eventlog import EngineParts, read_events, replay_calls
 from launch_liftoff.engine.feeds import STALLED, FeedHealth, FrameFeed
 from launch_liftoff.engine.modes import DEFAULT_ROWS, ModeError
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.persist import EventStore, stored_events
-from launch_liftoff.engine.pulses import Pulse
+from launch_liftoff.engine.pulses import Pulse, Sequencer
 from launch_liftoff.engine.runner import (
     WitnessContext,
     Witnesses,
@@ -68,7 +68,8 @@ class ScriptedWitness(Witness):
 
     name = "look"
 
-    def __init__(self, rows, born, lag_s=0.0):
+    def __init__(self, rows, born, lag_s=0.0, name="look"):
+        self.name = name
         self._lag = timedelta(seconds=lag_s)
         self._rows = sorted(rows, key=lambda r: r[0])
         self._born = born
@@ -97,7 +98,7 @@ class ScriptedWitness(Witness):
             self._emitted += 1
             if frame <= self._born:
                 continue
-            self._emit(Pulse("look", kind, value, frame, frame))
+            self._emit(Pulse(self.name, kind, value, frame, frame))
 
 
 def looks(*rows):
@@ -118,7 +119,9 @@ class Harness:
         live_checks=(LIVE,),
         on_sleep=None,
         lag_s=0.0,
+        scripted="look",
     ):
+        self.scripted = scripted
         self.lag_s = lag_s
         self.now = sec(start_s)
         self.rows = list(rows)
@@ -168,11 +171,11 @@ class Harness:
         self.meter = ctx.meter
 
         def make():
-            witness = ScriptedWitness(self.rows, self.now, self.lag_s)
+            witness = ScriptedWitness(self.rows, self.now, self.lag_s, self.scripted)
             self.instances.append(witness)
             return witness
 
-        return Witnesses({"look": make})
+        return Witnesses({self.scripted: make})
 
     def run(self, **kw):
         return run_modes_watch(
@@ -796,6 +799,90 @@ def test_engine_parts_joins_three_trees_and_one_keep_list():
     assert {"record.baseline", "record.net", "stopped"} <= set(parts.keep_latest)
     assert len(parts.keep_latest) == len(set(parts.keep_latest))
     assert parts.decider().mode == "PRE_LAUNCH"
+
+
+# --- One notice for one hold (Tasks#2155) ------------------------------------------------------
+
+
+def clock_at(offset, state):
+    return Pulse("clock", state, {}, sec(offset), sec(offset))
+
+
+def speech_at(offset, **flags):
+    value = {"hold": False, "resumed": False, "called_off": False, **flags}
+    value.update(quote="hand written words", read_at="2026-01-01T00:00:00Z", placed=True)
+    return Pulse("speech", "read", value, sec(offset), sec(offset))
+
+
+def calls_after(*pulses):
+    """The kinds of the calls the real trees make for ``pulses``, and the mode at the end."""
+    decider = engine_parts().decider()
+    sequencer = Sequencer()
+    for pulse in pulses:
+        decider.feed(sequencer.stamp(pulse))
+    return [call.kind for call in decider.calls], decider.mode
+
+
+@pytest.mark.parametrize(("ran_s", "holds"), [(4, 1), (19.9, 1), (20, 2), (60, 2)])
+def test_a_count_that_ran_a_short_time_between_two_holds_gives_no_second_notice(ran_s, holds):
+    kinds, mode = calls_after(
+        clock_at(0, "stopped"), clock_at(10, "moving"), clock_at(10 + ran_s, "stopped")
+    )
+
+    assert kinds == ["hold"] * holds
+    assert mode == "HOLD"
+
+
+def test_many_short_runs_are_still_one_hold_and_a_long_one_ends_it():
+    short = [clock_at(0, "stopped")]
+    for start in (10, 20, 30):
+        short += [clock_at(start, "moving"), clock_at(start + 4, "stopped")]
+
+    assert calls_after(*short)[0] == ["hold"]
+    long_run = [clock_at(40, "moving"), clock_at(70, "stopped")]
+    assert calls_after(*short, *long_run)[0] == ["hold", "hold"]
+
+
+def test_a_spoken_resume_and_a_spoken_hold_soon_after_are_one_hold():
+    kinds, _ = calls_after(
+        speech_at(0, hold=True), speech_at(10, resumed=True), speech_at(15, hold=True)
+    )
+
+    assert kinds == ["hold"]
+
+
+def test_a_hold_soon_after_a_count_resumed_notice_is_told():
+    # the watch said that the count is on again, so the next stop needs its own notice
+    kinds, _ = calls_after(
+        clock_at(0, "stopped"),
+        speech_at(10, called_off=True),
+        clock_at(30, "moving"),
+        clock_at(34, "stopped"),
+    )
+
+    assert kinds == ["hold", "scrub_pending", "count_resumed", "hold"]
+
+
+def test_a_hold_after_a_countdown_that_did_not_come_from_hold_is_told():
+    window = (Sequencer().stamp(clock_at(5, "stopped")),)
+    calls = (Call("hold", sec(-3600), ("clock",)),)
+    mode = ModeState("COUNTDOWN", sec(0), calls, came_from="PRE_LAUNCH")
+
+    actions = engine_parts().trees.get("countdown")(window, mode, EngineParams())
+
+    assert [a.kind for a in actions if isinstance(a, Call)] == ["hold"]
+
+
+def test_a_short_run_of_the_count_keeps_one_hold_row_and_one_notice(live):
+    rows = [(-300, "stopped", {}), (-290, "moving", {}), (-286, "stopped", {})]
+    harness = Harness(-310, rows=rows, stop_after=40, scripted="clock")
+
+    harness.run()
+
+    events = LiftoffEvent.objects.filter(kind=LiftoffEvent.Kind.HOLD)
+    assert [(e.first_seen_at, e.resolved_at) for e in events] == [(sec(-300), None)]
+    assert len(harness.sent) == 1
+    assert LiftoffCall.objects.filter(kind=CallKind.HOLD).count() == 1
 
 
 def test_register_modes_engine_puts_a_runner_under_modes():

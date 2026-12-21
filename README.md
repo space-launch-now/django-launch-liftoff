@@ -319,7 +319,9 @@ The `modes` engine decides (see "The modes engine" below for its modes, witnesse
 short: two yes looks in a row on the newest frames give a liftoff; a hold comes from the clock standing still
 (only whether it moves, never the time it shows), the speech, hold text on the screen or the Launch Library status, and sends one `hold`
 notification for each episode; a scrub read of the speech ends the watch with `scrub`. A hold
-never ends the watch and never counts as a scrub.
+never ends the watch and never counts as a scrub. When the count is on again for less than 20
+seconds and then holds again, it is the same episode: no second notification. A yes from the slow
+look does not end a hold while the newest clock state is `stopped`.
 
 The speech comes from the host's `Transcriber` (`Deps.transcriber`; the stream's `audio()`
 gives the clip). A `Transcriber` is `transcribe(clip, *, stream=None)`: `stream` names the stream of the clip (the speech witness passes its own name), so a transcriber with state keeps it for each stream. The speech witness sends the strong model a text read of the last minutes when
