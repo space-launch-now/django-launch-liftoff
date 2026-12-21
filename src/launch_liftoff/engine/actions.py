@@ -28,11 +28,14 @@ class EnterMode:
     """Move the watch to another mode (the mode table says which moves are allowed).
 
     ``at`` is the time from which the new mode counts signals, when it is not the time of the
-    event that decided the move (the count on again, Tasks#1862). Two moves to one mode are equal
-    whatever their ``at``."""
+    event that decided the move (the count on again, Tasks#1862). ``by`` names the signal that
+    decided the move, when a tree says it (the hold tree does for the count on again, so the
+    runner knows a move that a slow look alone made). Two moves to one mode are equal whatever
+    their ``at`` and ``by``."""
 
     mode: str
     at: datetime | None = field(default=None, compare=False)
+    by: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         require_text("mode", self.mode)

@@ -24,8 +24,10 @@ never the scrub call. With a scrub open ("called, not confirmed") four things ca
 * a slow look says yes (U23, P24, D36, guess G20): ``COUNTDOWN``, with no call. A climb is called
   only in ``COUNTDOWN`` (P34) and by two yes in a row (P6), so one slow yes only opens the mode
   where the look runs each second. The look witness of ``HOLD`` runs at ``hold_look_every_s``.
-  A look counts for nothing when the newest clock state at its frame is ``stopped``: one yes on
-  old footage must not end a hold that the clock still shows (Tasks#2155).
+  A yes counts also while the clock shows ``stopped``: a clock graphic can freeze while the
+  rocket climbs, and a missed liftoff costs more than a yes on old footage, which costs no
+  call. The runner keeps that case to one notice: a hold soon after a move that a slow look
+  alone made is the same hold (``EnterMode.by``, Tasks#2175).
 
 When more than one is in the window, the one with the earlier frame time wins (P29).
 
@@ -125,8 +127,6 @@ SIGNAL_LOOK = "look"  # the signal name of a slow look that opens the count agai
 # Witness names and kinds that U17 (signals.py) already holds are imported; the rest are new here.
 # The witnesses are other units; tests compare the names with them.
 CLOCK_MOVING_KIND = "moving"
-CLOCK_NO_CLOCK_KIND = "no_clock"
-CLOCK_STATE_KINDS = (CLOCK_STOPPED_KIND, CLOCK_MOVING_KIND, CLOCK_NO_CLOCK_KIND)
 # Clock reads come each 2 s. With no ``moving`` for longer than this the clock was hidden or
 # unreadable, and the run of a moving clock starts again (Tasks#2151).
 _RUN_GAP_S = 10.0
@@ -135,10 +135,8 @@ LOOK_SLOW_KEY = "slow"  # in the value of a look of the slow witness (look.SLOW_
 
 # Pulse kinds the runner must pass to ``Decider(keep_latest=...)``: the newest ``stopped`` stays
 # in the window past the late limit, because the clock pulses it once and a hold can last
-# minutes. The newest ``no_clock`` stays too: the slow look asks which clock state is the newest,
-# and an old ``stopped`` must not look newest when the clock has left the screen. ``moving``, the
-# speech and the NET are read at the event, so they need no keep.
-KEEP_LATEST = (CLOCK_STOPPED_KIND, CLOCK_NO_CLOCK_KIND)
+# minutes. ``moving``, the speech and the NET are read at the event, so they need no keep.
+KEEP_LATEST = (CLOCK_STOPPED_KIND,)
 
 # The exits, in the order that settles two at the same frame time (P29 gives no rule for a
 # tie; a guess): a scrub is a call and the record wants it, so it goes first; a NET move ends
@@ -308,12 +306,13 @@ def _resume_times(
 def _count_on(
     window: tuple[Event, ...], at: datetime, signal: str, found: Pending | None
 ) -> tuple[Action, ...]:
-    """The move back to ``COUNTDOWN``. With a scrub open it brings ``Call(count_resumed)``.
+    """The move back to ``COUNTDOWN``, with ``signal`` as its ``by``. With a scrub open it brings
+    ``Call(count_resumed)``.
 
     ``COUNTDOWN`` counts from ``at``, or from just after the newest hold signal when that is
     later: every hold signal in the window is answered."""
     answered = [s.at + timedelta(microseconds=1) for s in find_hold_signals(window)]
-    move = EnterMode(COUNTDOWN, max([at, *answered]))
+    move = EnterMode(COUNTDOWN, max([at, *answered]), by=signal)
     if found is None:
         return (move,)
     return (scrub.count_resumed_call(at, signal, found), move)
@@ -332,20 +331,6 @@ def _resume_exit(
     return _Exit(at, _RANK_RESUME, _count_on(window, at, signal, found))
 
 
-def _clock_stands(window: tuple[Event, ...], at: datetime) -> bool:
-    """True when the newest clock state at ``at`` is ``stopped`` (a failed read is no state)."""
-    states = [
-        e
-        for e in window
-        if e.pulse.witness == CLOCK_WITNESS
-        and e.pulse.kind in CLOCK_STATE_KINDS
-        and e.pulse.frame_at <= at
-    ]
-    if not states:
-        return False
-    return max(states, key=lambda e: (e.pulse.frame_at, e.seq)).pulse.kind == CLOCK_STOPPED_KIND
-
-
 def _look_exit(
     window: tuple[Event, ...], since: datetime | None, found: Pending | None
 ) -> _Exit | None:
@@ -353,7 +338,7 @@ def _look_exit(
 
     Only a look marked ``slow`` counts: the slow witness runs in ``HOLD`` and nothing else makes
     that mark. "After" is strict: a look stamped at the entry frame is not newer than the hold
-    signal. A look while the clock stands does not count (``_clock_stands``)."""
+    signal."""
     floor = _resume_floor(window, found)
     yes = [
         e.pulse.frame_at
@@ -362,7 +347,6 @@ def _look_exit(
         and e.pulse.value.get(LOOK_SLOW_KEY) is True
         and (since is None or e.pulse.frame_at > since)
         and (floor is None or e.pulse.frame_at > floor)
-        and not _clock_stands(window, e.pulse.frame_at)
     ]
     if not yes:
         return None

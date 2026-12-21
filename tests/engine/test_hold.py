@@ -33,6 +33,7 @@ from launch_liftoff.engine.trees.hold import (
     CALL_SCRUB,
     KEEP_LATEST,
     SCRUB_CARD_WINDOW_S,
+    SIGNAL_LOOK,
     hold_tree,
     register,
 )
@@ -326,40 +327,40 @@ def test_without_keep_latest_the_long_hold_never_sees_its_stopped_pulse():
     feed_more(decider, *[clock("no_clock", sec) for sec in range(20, 200, 10)])
     assert feed_more(decider, clock("moving", 210), first_seq=500) == []
     assert decider.mode == HOLD
-    assert KEEP_LATEST == ("stopped", "no_clock")
+    assert KEEP_LATEST == ("stopped",)
 
 
-# -- a slow look and a clock that stands (Tasks#2155) ------------------------------------------
+# -- a slow look and a clock that stands (Tasks#2175) ------------------------------------------
 
 
 def slow_yes(sec):
     return pulse("look", "look", {"yes": True, "slow": True}, at(sec))
 
 
-def test_a_slow_yes_does_not_end_the_hold_while_the_clock_is_stopped():
+def test_a_slow_yes_ends_the_hold_while_the_clock_is_stopped():
+    # a clock graphic can freeze while the rocket climbs: the look must still open the count
     decider = in_hold(clock("stopped", 10))
-    assert feed_more(decider, slow_yes(20)) == []
-    assert decider.mode == HOLD
+    actions = feed_more(decider, slow_yes(20))
+    assert actions == [EnterMode(COUNTDOWN)]
+    assert decider.mode == COUNTDOWN
 
 
-def test_a_slow_yes_stays_ignored_long_after_the_stop():
+def test_a_slow_yes_long_after_the_stop_still_ends_the_hold():
     decider = in_hold(clock("stopped", 10))
     feed_more(decider, *[clock("error", sec) for sec in range(20, 200, 10)])
-    assert feed_more(decider, slow_yes(210), first_seq=500) == []
-    assert decider.mode == HOLD
+    assert feed_more(decider, slow_yes(210), first_seq=500) == [EnterMode(COUNTDOWN)]
 
 
-def test_a_slow_yes_ends_the_hold_when_the_stopped_clock_left_the_screen():
+def test_the_move_of_a_slow_yes_names_the_look():
     decider = in_hold(clock("stopped", 10))
-    feed_more(decider, clock("no_clock", 12))
-    assert feed_more(decider, slow_yes(20), first_seq=200) == [EnterMode(COUNTDOWN)]
+    [move] = feed_more(decider, slow_yes(20))
+    assert move.by == SIGNAL_LOOK
 
 
-def test_a_slow_yes_from_the_time_of_a_stopped_clock_does_not_count_later():
+def test_the_move_of_a_moving_clock_does_not_name_the_look():
     decider = in_hold(clock("stopped", 10))
-    feed_more(decider, slow_yes(20))
-    assert feed_more(decider, clock("no_clock", 22), first_seq=200) == []
-    assert decider.mode == HOLD
+    [move] = feed_more(decider, clock("moving", 20))
+    assert move.by != SIGNAL_LOOK
 
 
 # -- Done when: hold then a NET pulse gives EndWatch ----------------------------------------

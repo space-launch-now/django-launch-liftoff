@@ -863,6 +863,28 @@ def test_a_hold_soon_after_a_count_resumed_notice_is_told():
     assert kinds == ["hold", "scrub_pending", "count_resumed", "hold"]
 
 
+def slow_yes_at(offset):
+    return Pulse("look", "look", {"yes": True, "slow": True}, sec(offset), sec(offset))
+
+
+@pytest.mark.parametrize(("gap_s", "holds"), [(54, 1), (119, 1), (120, 2), (300, 2)])
+def test_a_hold_soon_after_a_slow_look_alone_opened_the_count_is_the_same_hold(gap_s, holds):
+    # Tasks#2175: one yes on old footage while the clock stands, then the clock reads stopped
+    kinds, mode = calls_after(
+        clock_at(0, "stopped"), slow_yes_at(10), clock_at(10 + gap_s, "stopped")
+    )
+
+    assert kinds == ["hold"] * holds
+    assert mode == "HOLD"
+
+
+def test_after_a_slow_look_a_moving_clock_does_not_widen_the_same_hold_limit():
+    # the clock ran, so the move to COUNTDOWN is the clock's: the 20 s limit counts again
+    kinds, _ = calls_after(clock_at(0, "stopped"), clock_at(10, "moving"), clock_at(64, "stopped"))
+
+    assert kinds == ["hold", "hold"]
+
+
 def test_a_hold_after_a_countdown_that_did_not_come_from_hold_is_told():
     window = (Sequencer().stamp(clock_at(5, "stopped")),)
     calls = (Call("hold", sec(-3600), ("clock",)),)

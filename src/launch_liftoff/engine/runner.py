@@ -35,7 +35,9 @@ one notice, with the frame time of the call as the liftoff time. ``scrub`` does 
 outcome ``scrub`` and the level of the call. ``hold`` writes one event row and sends one hold
 notice (a second hold is a second row); leaving ``HOLD`` resolves the open holds. A hold after a
 count that ran for less than ``SAME_HOLD_COUNT_RAN_S`` is the same hold: no call and no notice,
-and the row of the first one is open again (Tasks#2155). The watch
+and the row of the first one is open again (Tasks#2155). So is a hold less than
+``SAME_HOLD_AFTER_LOOK_S`` after a slow look alone opened the count: a yes on old footage while
+the clock stands must not give a second notice (Tasks#2175). The watch
 goes on after a hold. ``climb_out_of_span`` is logged and never a notice. A mode change starts
 and stops witnesses.
 A call has no level of its own (U29, D35): each call the runner takes goes into
@@ -174,6 +176,10 @@ TREE_ERROR_OUTCOME = "vision_failed"  # the one existing outcome that says "the 
 # Two holds with the count on for less than this between them are one hold (Tasks#2155): a clock
 # set back to a recycle point runs for some seconds and stops again. A guess: "about 20 s".
 SAME_HOLD_COUNT_RAN_S = 20.0
+# A hold this soon after a slow look alone ended the last one is that hold (Tasks#2175): the look
+# may have seen old footage, and the user was told of no resume. A guess: on ``ift2`` the watch
+# held again 54 s after such a look. Over it, a new hold is told, also when the look was wrong.
+SAME_HOLD_AFTER_LOOK_S = 120.0
 
 CALL_LIFTOFF = countdown.CALL_LIFTOFF
 CALL_SCRUB = hold.CALL_SCRUB
@@ -237,11 +243,13 @@ def outcome_for_end(reason: str) -> str:
 
 def _same_hold(mode: ModeState, hold_call: Call) -> bool:
     """True when ``hold_call`` is the hold that the watch just left: it came to ``COUNTDOWN``
-    from ``HOLD`` less than ``SAME_HOLD_COUNT_RAN_S`` before, and the last thing told of the
-    count was a hold. After a ``count_resumed`` notice the next hold is told."""
+    from ``HOLD`` less than ``SAME_HOLD_COUNT_RAN_S`` before (``SAME_HOLD_AFTER_LOOK_S`` when a
+    slow look alone made that move), and the last thing told of the count was a hold. After a
+    ``count_resumed`` notice the next hold is told."""
     if mode.name != COUNTDOWN or mode.came_from != HOLD:
         return False
-    if (hold_call.at - mode.entered_at).total_seconds() >= SAME_HOLD_COUNT_RAN_S:
+    limit = SAME_HOLD_AFTER_LOOK_S if mode.came_by == hold.SIGNAL_LOOK else SAME_HOLD_COUNT_RAN_S
+    if (hold_call.at - mode.entered_at).total_seconds() >= limit:
         return False
     told = [c.kind for c in mode.calls if c.kind in (CALL_HOLD, CALL_COUNT_RESUMED)]
     return told[-1:] == [CALL_HOLD]
