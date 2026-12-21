@@ -666,9 +666,10 @@ def test_the_clock_does_not_run_in_the_late_state_nor_in_a_late_countdown(live):
 @pytest.mark.django_db
 def test_a_clock_frozen_on_screen_does_not_stop_a_late_liftoff_call(live):
     # Past the NET the countdown clock on screen stands still. A clock witness started at the
-    # late entry (+200 s) would pulse ``stopped`` after ``clock_still_s`` (+204 s here), and the
-    # hold rule, which runs before the COUNTDOWN tree, would move the watch to HOLD with a hold
-    # notice. In a COUNTDOWN entered late with status Go the clock does not run.
+    # late entry (+200 s) would pulse ``stopped`` after ``clock_still_s`` (the script here pulses
+    # it from +204 s on), and the hold rule, which runs before the COUNTDOWN tree, would move the
+    # watch to HOLD with a hold notice. In a COUNTDOWN entered late with status Go the clock does
+    # not run.
     harness = LateHarness(
         180,
         clock=[(t, "stopped", {}) for t in range(204, 260, 2)],

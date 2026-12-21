@@ -375,17 +375,22 @@ def gather(
     from_record: bool = False,
     words: Sequence[HeardWord] = (),
     speech_ran: bool = False,
+    heard_to: datetime | None = None,
+    now: datetime | None = None,
     max_bytes: int | None = None,
 ) -> Evidence:
     """The evidence of one call, or of a no-result end (``call_kind`` and ``at`` None).
 
     ``events`` are the pulses the loop kept (``EVIDENCE_WITNESSES``), ``frames`` the frames of the
-    look feed, oldest first, ``words`` what the speech witness heard and ``speech_ran`` whether it
-    listened at all. A call with no frame in the feed gets no strip."""
+    look feed, oldest first, ``words`` what the speech witness heard, ``speech_ran`` whether it
+    listened at all, ``heard_to`` the end of the newest audio it heard and ``now`` the time of a
+    no-result end. A call with no frame in the feed gets no strip."""
     reasons = reason_lines(call_kind, at, names, events, from_record=from_record)
     picked = strip_frames(call_kind, at, frames)
     sheet = build_film_strip(tiles(picked, events, call=call_kind is not None), max_bytes)
-    said = commentary.judge(call_kind, at, words, events, ran=speech_ran)
+    said = commentary.judge(
+        call_kind, at, words, events, ran=speech_ran, heard_to=heard_to, now=now
+    )
     return Evidence(
         sheet=sheet,
         reasons=reasons,

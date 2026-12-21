@@ -73,6 +73,21 @@ def test_transcript_prompt_asks_four_questions_and_rejects_hypothetical_past_and
     assert text.endswith("[3 s ago] hold, hold, hold")
 
 
+def test_the_hold_question_takes_an_abort_after_ignition_and_not_an_earlier_stop():
+    # Tasks#2150: with no case for an abort the reader gave no hold, or a late one.
+    flat = " ".join(prompts.transcript_prompt("[3 s ago] engine stop").split())
+    question = flat[flat.index("3. hold") : flat.index("4. resumed")]
+    cases = ("an abort", "an engine stop", "engines that lit", "did not lift off", "any language")
+    for case in cases:
+        assert case in question
+    assert "a call-off of today's attempt is a scrub" in question
+    assert "an explanation of an earlier stop" in question
+    for no in ("abort modes", "launch abort system", "a possible abort", "another launch"):
+        assert no in question
+    # The transcriber wrote "abort" as "a board" in three of the five aborts of the replay set.
+    assert '"abort" as "a board" or "aboard"' in question
+
+
 def test_speech_triggers_name_each_kind_once():
     assert speech_triggers("hold, hold, hold") == {"hold"}
     assert speech_triggers("we may scrub; ten, nine, liftoff") == {"scrub", "liftoff"}

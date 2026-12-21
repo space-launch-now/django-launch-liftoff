@@ -20,6 +20,7 @@ from launch_liftoff.engine.commentary import (
     HeardLog,
     judge,
 )
+from launch_liftoff.engine.evidence import gather
 from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.engine.speech_read import HeardWord
 from launch_liftoff.engine.witnesses.speech import SpeechWitness
@@ -226,19 +227,110 @@ def test_the_short_agree_window_holds_for_hold_and_scrub_too(kind, words):
 
 def test_the_log_merges_the_snapshots_and_tells_whether_the_witness_listened():
     log = HeardLog()
-    assert log.snapshot() == ([], False)
+    assert log.snapshot() == ([], False, None)
 
     log.set([])  # a listen that heard nothing still counts as a listen
-    assert log.snapshot() == ([], True)
+    assert log.snapshot() == ([], True, None)
     log.set(say("one to", 0))
     log.set(say("one two three", 0))  # a later snapshot replaces the span it covers
 
-    words, ran = log.snapshot()
+    words, ran, _ = log.snapshot()
     assert ran and [w.text for w in words] == ["one", "two", "three"]
     log.set(say("late", 10))
     assert [w.text for w in log.snapshot()[0]] == ["one", "two", "three", "late"]
     log.set(say("much later", 1000))
     assert [w.text for w in log.snapshot()[0]] == ["much", "later"]  # 150 s behind is gone
+
+
+def test_the_log_keeps_the_newest_end_of_the_audio_heard():
+    log = HeardLog()
+
+    log.set([], at(20))
+    log.set(say("one", 0), at(30))
+    log.set([], at(25))  # an older end does not take the newer one back
+    log.set([])
+
+    assert log.snapshot()[2] == at(30)
+
+
+# --- The silent note says what was heard (Tasks#2029) -------------------------------------------
+
+NOT_HEARD = "the audio was not heard in the last 60 s"
+
+
+def test_a_line_that_starts_before_and_ends_inside_the_last_minute_counts():
+    words = say("good evening everyone from the pad tonight friends", -52, gap=0.9)
+
+    said = judge("liftoff", at(10), words, [], ran=True)
+
+    assert words[0].start < at(-50) < words[-1].end
+    assert said.note == "heard 1 lines in the last 60 s, none with liftoff words"
+
+
+def test_a_line_that_ends_before_the_last_minute_does_not_count():
+    said = judge("liftoff", at(10), say("good evening", -55), [], ran=True)
+
+    assert said.note == "no speech in the last 60 s"
+
+
+@pytest.mark.parametrize("words", [[], say("good evening", 30)], ids=["no words", "old words"])
+def test_audio_last_read_a_minute_before_the_call_is_not_no_speech(words):
+    said = judge("liftoff", at(100), words, [], ran=True, heard_to=at(40))
+
+    assert said.verdict == "silent"
+    assert said.note == NOT_HEARD
+
+
+@pytest.mark.parametrize(
+    ("unheard", "note"),
+    [
+        (19, "no speech in the last 60 s"),
+        (20, "no speech in the audio heard in the last 60 s; the last 20 s were not heard"),
+        (59.6, "no speech in the audio heard in the last 60 s; the last 59 s were not heard"),
+        (60, NOT_HEARD),
+    ],
+)
+def test_the_silent_note_says_how_much_of_the_end_was_not_heard(unheard, note):
+    said = judge("liftoff", at(100), [], [], ran=True, heard_to=at(100 - unheard))
+
+    assert said.note == note
+
+
+@pytest.mark.parametrize(("unheard", "suffix"), [(19, ""), (20, "; the last 20 s were not heard")])
+def test_the_note_with_lines_says_how_much_of_the_end_was_not_heard(unheard, suffix):
+    words = say("good evening", 60)
+
+    said = judge("liftoff", at(100), words, [], ran=True, heard_to=at(100 - unheard))
+
+    assert said.note == f"heard 1 lines in the last 60 s, none with liftoff words{suffix}"
+
+
+@pytest.mark.parametrize(
+    ("words", "heard_to", "note"),
+    [
+        (say("good evening", 0), 10, NOT_HEARD),
+        ([], 10, NOT_HEARD),
+        (
+            say("good evening", 60),
+            75,
+            "heard 1 lines in the last 60 s, none about an event; the last 25 s were not heard",
+        ),
+        ([], 75, "no speech in the audio heard in the last 60 s; the last 25 s were not heard"),
+        (say("good evening", 0), 99, "no speech in the last 60 s"),
+    ],
+)
+def test_a_notice_with_no_call_measures_the_silent_note_from_now(words, heard_to, note):
+    said = judge(None, None, words, [], ran=True, heard_to=at(heard_to), now=at(100))
+
+    assert said.verdict == "silent"
+    assert said.note == note
+
+
+def test_gather_hands_the_end_of_the_audio_and_now_to_the_judge():
+    call = gather("liftoff", at(100), ("look",), [], [], speech_ran=True, heard_to=at(30))
+    end = gather(None, None, (), [], [], speech_ran=True, heard_to=at(30), now=at(100))
+
+    assert call.speech_note == end.speech_note == NOT_HEARD
 
 
 # --- The four verdicts with a real speech witness and a fake transcriber -------------------------
@@ -272,7 +364,7 @@ def listen(lines, *, audio=True):
 )
 def test_the_four_verdicts_from_a_real_speech_witness(lines, audio, verdict):
     log, pulses = listen(lines, audio=audio)
-    words, ran = log.snapshot()
+    words, ran, _ = log.snapshot()
 
     said = judge("liftoff", NET, words, [Event(p, n + 1) for n, p in enumerate(pulses)], ran=ran)
 
@@ -286,9 +378,10 @@ def test_the_four_verdicts_from_a_real_speech_witness(lines, audio, verdict):
 class SpokenLaunch(FedLaunch):
     """A launch whose speech witness hands the log some made-up words."""
 
-    def __init__(self, *args, words=None, **kwargs):
+    def __init__(self, *args, words=None, heard_to=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.words = words
+        self.heard_to = heard_to  # the end of the audio the witness read
         self.on_heard = None
 
     def witnesses(self, ctx):
@@ -297,7 +390,7 @@ class SpokenLaunch(FedLaunch):
 
     def sleep(self, seconds):
         if self.words is not None and self.on_heard is not None:
-            self.on_heard(self.words)
+            self.on_heard(self.words, self.heard_to)
             self.words = None
         super().sleep(seconds)
 
@@ -366,8 +459,37 @@ def test_a_hold_notice_keeps_its_commentary_for_a_retry(liftoff_settings):
     assert launch.sent[1].speech_verdict == "agrees"
 
 
+def test_a_call_notice_says_that_the_audio_was_not_heard(liftoff_settings):
+    launch = SpokenLaunch(-60, {"look": [look(1, True), look(2, True)]}, words=[], heard_to=at(-70))
+
+    launch.run()
+
+    (notice,) = launch.sent
+    assert notice.speech_note == NOT_HEARD
+
+
+def test_a_no_result_notice_measures_the_audio_heard_from_now(liftoff_settings):
+    # The newest word and the end of the audio are the same: only the clock of the end of the
+    # watch shows that the audio stopped long before.
+    words = say("good evening everyone", -80)
+    launch = SpokenLaunch(
+        -60,
+        {"look": [look(offset, False) for offset in range(-20, -5)]},
+        words=words,
+        heard_to=words[-1].end,
+        end_feed_after=52,
+    )
+
+    launch.run()
+
+    (notice,) = launch.sent
+    assert notice.kind == "no_result"
+    assert launch.now - words[-1].end >= timedelta(seconds=60)
+    assert notice.speech_note == NOT_HEARD
+
+
 def test_a_fault_in_on_heard_never_stops_the_listening(caplog):
-    def broken(words):
+    def broken(words, heard_to):
         raise RuntimeError("no log today")
 
     clip = AudioClip(b"", NET - timedelta(seconds=30), 30.0, encoding="none")

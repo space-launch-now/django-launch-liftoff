@@ -1,7 +1,9 @@
-"""Two VisionBackends that run the ``claude`` command: ``ClaudeCliVision`` and ``ClaudeCliPool``.
+"""VisionBackends that run the ``claude`` command: ``ClaudeCliVision``, ``ClaudeCliPool`` and
+``ClaudeCliTieredPool``.
 
 ``ClaudeCliVision`` is the simple development path (one process per call). ``ClaudeCliPool``
 (below) keeps long-lived processes and answers a look in about 1 s; its notes are on the class.
+``ClaudeCliTieredPool`` keeps one such pool per tier, so fast reads run on the fast model.
 ``ask_claude`` asks the command one text question, with no tool, for a host that reads text.
 
 It proves plumbing, not accuracy: the command is slow (about 7.5 s a call) and its answers differ
@@ -44,7 +46,7 @@ from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
 
-from launch_liftoff.backends.anthropic import DEFAULT_STRONG_MODEL
+from launch_liftoff.backends.anthropic import DEFAULT_FAST_MODEL, DEFAULT_STRONG_MODEL
 from launch_liftoff.errors import LimitReached, NotLoggedIn, VisionError
 from launch_liftoff.parse import extract_json
 from launch_liftoff.priority import is_first_in_line
@@ -780,3 +782,60 @@ class ClaudeCliPool:
                 )
             raise VisionError("The claude command reported an error; run it by hand to see why")
         return text
+
+
+class ClaudeCliTieredPool:
+    """A VisionBackend on the ``claude`` command that sends each tier to its own model.
+
+    ``ClaudeCliPool`` pins one model and ignores the tier, so a host on the subscription would run
+    the cheap fast reads (clock, text) on the strong model. This backend keeps one
+    ``ClaudeCliPool`` per tier: ``fast`` on ``fast_model`` (default ``claude-haiku-5-5``) and
+    ``strong`` on ``strong_model`` (default ``claude-sonnet-5-5``), as ``AnthropicVision`` does.
+    Each pool has ``size`` processes; the other arguments go to both pools. A reply names the model
+    of the pool that answered. An unknown tier raises ``VisionError``. Call ``close()`` when done.
+    """
+
+    def __init__(
+        self,
+        command: str | Sequence[str] = DEFAULT_COMMAND,
+        fast_model: str = DEFAULT_FAST_MODEL,
+        strong_model: str = DEFAULT_STRONG_MODEL,
+        size: int = POOL_SIZE,
+        timeout: float = POOL_TIMEOUT_S,
+        wait_s: float = POOL_WAIT_S,
+        recycle_after: int = POOL_RECYCLE_AFTER,
+    ):
+        def pool(model: str) -> ClaudeCliPool:
+            return ClaudeCliPool(command, model, size, timeout, wait_s, recycle_after)
+
+        fast = pool(fast_model)
+        try:
+            strong = pool(strong_model)
+        except BaseException:
+            fast.close()
+            raise
+        self.pools: dict[str, ClaudeCliPool] = {"fast": fast, "strong": strong}
+
+    def __enter__(self) -> ClaudeCliTieredPool:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close both pools. Safe to call twice."""
+        for pool in self.pools.values():
+            pool.close()
+
+    def ask(
+        self,
+        image: bytes,
+        prompt: str,
+        tier: Tier,
+        max_tokens: int | None = None,
+        thinking: dict[str, Any] | None = None,
+    ) -> VisionReply:
+        pool = self.pools.get(tier)
+        if pool is None:
+            raise VisionError(f"Unknown tier: {tier!r}")
+        return pool.ask(image, prompt, tier, max_tokens, thinking)

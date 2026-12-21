@@ -6,15 +6,18 @@ no decision relies on the clock; only whether it moves). The text stays inside t
 After a stop, each ``moving`` pulse also holds ``restarted_at``, the frame time at which the
 clock started to move again (Tasks#1862).
 
-* ``moving``: the countdown shows and its text changed within ``clock_still_s`` of frame time.
-  Pulsed at each read.
+* ``moving``: the countdown shows and its text changed within ``clock_moving_s`` of frame time.
+  Pulsed at each read. From ``clock_moving_s`` to ``clock_still_s`` of the same text there is no
+  pulse: the clock may stand, and a run of ``moving`` ends a hold.
 * ``stopped``: the same text for at least ``clock_still_s`` (P18). Pulsed once. ``moving`` comes
   again (D21) only when the countdown changes a second time: one new text can be a misread, or a
   countdown that was set back and still stands (a recycle). Neither is a restart, so neither is
   pulsed, and ``restarted_at`` is the frame time of the first of the two changes.
 * ``no_clock``: the frame shows no clear countdown (P21). Pulsed at each read. The witness keeps
-  the last text over such reads: the same text after them counts from when it first showed, so a
-  stopped clock that comes back unchanged gives no pulse.
+  the last text over such reads. Before a stop, the same text after them counts from when it
+  first showed only when the reads that show it are at most ``clock_gap_s`` apart (or two read
+  periods, when that is longer); after a longer gap the count starts again. After a stop, a clock
+  that comes back unchanged gives no pulse, however long the gap.
 
 Only the countdown counts. A screen can also show a wall clock or a planned T-0, which move while
 the countdown stands. The model lists each clock with its kind (``parse.parse_frame``); with no
@@ -62,18 +65,30 @@ class ClockTracker:
     """The state machine. Not thread-safe: one witness thread is the only caller.
 
     ``observe(text, at)`` takes the countdown text of one read (None for no countdown) and the
-    frame time, and returns the state to pulse, or None when there is nothing new to say (a clock
-    that goes on standing still after its one ``stopped``, or one new text after a stop, which
-    does not yet show that it runs). A read with no countdown changes nothing that is kept.
+    frame time, and returns the state to pulse, or None when there is nothing new to say (the
+    same text for ``moving_s`` or more that is not yet ``still_s``, a clock that goes on standing
+    still after its one ``stopped``, or one new text after a stop, which does not yet show that
+    it runs). A read with no countdown changes nothing that is kept.
+    Before a stop, two reads of one text more than ``gap_s`` apart do not show that it stood.
     ``restarted_at`` is the frame time of the newest change of text that ended a stop, or None.
     """
 
-    def __init__(self, still_s: float) -> None:
-        if not still_s > 0:
-            raise ValueError(f"still_s must be positive, got {still_s!r}")
+    def __init__(
+        self,
+        still_s: float,
+        *,
+        moving_s: float = EngineParams.clock_moving_s,
+        gap_s: float = EngineParams.clock_gap_s,
+    ) -> None:
+        for name, value in (("still_s", still_s), ("moving_s", moving_s), ("gap_s", gap_s)):
+            if not value > 0:
+                raise ValueError(f"{name} must be positive, got {value!r}")
         self._still_s = still_s
+        self._moving_s = moving_s
+        self._gap_s = gap_s
         self._text: str | None = None
         self._since: datetime | None = None
+        self._seen: datetime | None = None  # the newest read that showed ``_text``
         self._stopped = False
         self._changed: tuple[str, datetime] | None = None  # one new text after a stop
         self.restarted_at: datetime | None = None
@@ -82,14 +97,19 @@ class ClockTracker:
         if not text:
             return NO_CLOCK
         if self._stopped:
-            return self._observe_stopped(text, at)
-        if text != self._text:
-            self._text, self._since = text, at
+            state = self._observe_stopped(text, at)
+            if text == self._text:  # also a new text that was just taken over
+                self._seen = at
+            return state
+        if text != self._text or (at - self._seen).total_seconds() > self._gap_s:
+            self._text, self._since, self._seen = text, at, at
             return MOVING
-        if (at - self._since).total_seconds() >= self._still_s:
+        self._seen = at
+        still = (at - self._since).total_seconds()
+        if still >= self._still_s:
             self._stopped = True
             return STOPPED
-        return MOVING
+        return MOVING if still < self._moving_s else None
 
     def _observe_stopped(self, text: str, at: datetime) -> str | None:
         if text == self._text:
@@ -124,20 +144,24 @@ class ClockWitness(Witness):
         *,
         every_s: float = EngineParams.clock_read_every_s,
         still_s: float = EngineParams.clock_still_s,
+        moving_s: float = EngineParams.clock_moving_s,
+        gap_s: float = EngineParams.clock_gap_s,
         on_reply: Callable[[VisionReply], object] | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self.every_s = every_s
         self.still_s = still_s
+        self.moving_s = moving_s
+        self.gap_s = max(gap_s, 2 * every_s)  # one missed read is no gap, at any read period
         self._feed = feed
         self._vision = vision
         self._on_reply = on_reply
         self._now = now or (lambda: datetime.now(UTC))
-        self._tracker = ClockTracker(still_s)
+        self._tracker = ClockTracker(still_s, moving_s=moving_s, gap_s=self.gap_s)
         self._last_frame_at: datetime | None = None
 
     def step(self) -> Pulse | None:
-        """One read. The pulse for it, or None: no new frame, or the clock still stands.
+        """One read. The pulse for it, or None: no new frame, or nothing new to say.
 
         A frame that was read before is skipped: a stalled feed must not look like a stopped
         clock. A model error or an unreadable reply gives a ``clock_error`` pulse and keeps the
@@ -196,6 +220,8 @@ def clock_factory(
             vision,
             every_s=numbers.clock_read_every_s,
             still_s=numbers.clock_still_s,
+            moving_s=numbers.clock_moving_s,
+            gap_s=numbers.clock_gap_s,
             on_reply=on_reply,
             now=now,
         )

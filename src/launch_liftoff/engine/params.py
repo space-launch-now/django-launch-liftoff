@@ -20,6 +20,9 @@ _CODE_ONLY = frozenset(
         "speech_timed_read_s",
         "speech_hold_read_s",
         "no_liftoff_read_after_s",
+        "hold_clock_run_s",
+        "clock_moving_s",
+        "clock_gap_s",
     }
 )
 
@@ -41,7 +44,9 @@ class EngineParams:
     # D23: a watch starts when the NET is less than 5 minutes away.
     watch_start_before_s: float = 300.0
     # P18: a clock must stand still this long before the clock witness pulses "stopped".
-    clock_still_s: float = 3.0
+    # Measured on replay frames: a frozen webcast overlay stood up to 25 s and then jumped down,
+    # while the count never stopped (Tasks#2152).
+    clock_still_s: float = 30.0
     # P2: one look each second, over four frames that are 1 s apart.
     look_every_s: float = 1.0
     look_frames: int = 4
@@ -80,6 +85,19 @@ class EngineParams:
     # (10 s) is the floor: a smaller number here reads no faster.
     speech_hold_read_s: float = 10.0
     no_liftoff_read_after_s: float = 20.0
+    # Tasks#2151 (a start value; no settings column): in HOLD a clock that runs this long after
+    # the newest hold signal means the count is on again. It must stay under the decider's late
+    # limit of 30 s, or the start of the run has left the window.
+    hold_clock_run_s: float = 20.0
+    # Tasks#2152 (no settings column): the clock witness pulses "moving" only while the text
+    # changed within this, and says nothing from here to ``clock_still_s``. The HOLD tree ends a
+    # hold after ``hold_clock_run_s`` of "moving" pulses: if a standing clock said "moving" for
+    # ``clock_still_s``, a stopped clock would end a spoken hold.
+    clock_moving_s: float = 3.0
+    # Tasks#2152 (no settings column): the same text counts as standing only while the reads that
+    # show it are no more than this far apart. A longer gap starts the count again. The witness
+    # widens it to two read periods when ``clock_read_every_s`` is over half of it.
+    clock_gap_s: float = 10.0
 
     @classmethod
     def from_settings(cls, get: Callable[[str], Any]) -> EngineParams:
