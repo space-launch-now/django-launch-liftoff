@@ -32,7 +32,12 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # never runs: it keeps the names visible to type checkers and editors
     from launch_liftoff import conf
-    from launch_liftoff.backends.claude_cli import DEFAULT_COMMAND, ClaudeCliPool, ask_claude
+    from launch_liftoff.backends.claude_cli import (
+        DEFAULT_COMMAND,
+        ClaudeCliPool,
+        ClaudeCliTieredPool,
+        ask_claude,
+    )
     from launch_liftoff.engine import hook, runner, statuses
     from launch_liftoff.engine.pulses import Pulse
     from launch_liftoff.engine.runner import (
@@ -65,6 +70,7 @@ if TYPE_CHECKING:  # never runs: it keeps the names visible to type checkers and
 # name -> (home module, attribute there). An attribute of ``None`` means the name is the module.
 _HOME: dict[str, tuple[str, str | None]] = {
     "ClaudeCliPool": ("launch_liftoff.backends.claude_cli", "ClaudeCliPool"),
+    "ClaudeCliTieredPool": ("launch_liftoff.backends.claude_cli", "ClaudeCliTieredPool"),
     "DEFAULT_COMMAND": ("launch_liftoff.backends.claude_cli", "DEFAULT_COMMAND"),
     "Deps": ("launch_liftoff.types", "Deps"),
     "FakeFrameSource": ("launch_liftoff.testing", "FakeFrameSource"),
@@ -111,6 +117,7 @@ __all__ = [
     "DEFAULT_COMMAND",
     "STATUS_IDS",
     "ClaudeCliPool",
+    "ClaudeCliTieredPool",
     "Deps",
     "FakeFrameSource",
     "FakeStream",
