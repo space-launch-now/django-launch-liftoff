@@ -21,7 +21,8 @@ default the look witnesses run alone, as before. ``--witnesses all`` adds the cl
 and motion witnesses (see ``REPLAYED_WITNESSES``); they use the backend's replies too, so a
 backend that answers by call number needs the default. The
 clock, text and wire witnesses poll on a timer; the replay gives each one the simulated clock for
-that timer and waits for it, as it waits for a look (see ``_drive``).
+that timer and waits for it, as it waits for a look (see ``_drive``). The light and motion wires
+read only the newest seconds of the recording (``_RecentFeed``), as from a live feed.
 
 ``--post`` makes one summary of the replay against the live run and hands it to the host's
 poster (``launch_liftoff.replay_command``), after the replay's transaction has ended. The live run
@@ -49,6 +50,7 @@ from django.db import transaction
 from django.test.utils import override_settings
 
 from launch_liftoff import conf, replay_command, replay_runs
+from launch_liftoff.engine.decider import LATE_LIMIT_S
 from launch_liftoff.engine.eventlog import EventLogError, read_events, replay_calls
 from launch_liftoff.engine.feeds import FrameFeedLike
 from launch_liftoff.engine.registry import WitnessFactory
@@ -278,6 +280,23 @@ class _SubscribeFeed:
         return remove
 
 
+class _RecentFeed:
+    """A replay feed that holds only its newest ``keep_s`` seconds, as a live feed holds only its
+    newest frames. A wire witness reads each frame that its feed holds, and a file feed holds the
+    whole recording: a wire that starts late would pulse all of it at once, and the decider drops
+    a pulse that old as late."""
+
+    def __init__(self, inner: FrameFeedLike, clock: Callable[[], datetime], keep_s: float):
+        self._inner = inner
+        self._clock = clock
+        self._keep = timedelta(seconds=keep_s)
+
+    def latest(self, count: int, step_s: float, *, slack_s: float = 0.0) -> list[Frame]:
+        oldest = self._clock() - self._keep
+        frames = self._inner.latest(count, step_s, slack_s=slack_s)
+        return [frame for frame in frames if frame.taken_at >= oldest]
+
+
 class _Settle:
     """What the replay waits for in real time before it moves the simulated clock.
 
@@ -484,11 +503,14 @@ def _drive(
     on the simulated clock (``_SimStop``): the clock wakes the witness when its time comes, one
     witness at a time, and waits until it has read and slept again, so a slow model call holds
     the clock as a slow look does. With a ``tally``, a clock or text pulse arrives after the
-    real seconds of its call.
+    real seconds of its call. A wire witness reads no frame older than the decider takes
+    (``_RecentFeed``).
 
-    It uses ``run`` and, for the clock and text witnesses, ``step``, ``_now``, ``read_once`` and
-    ``_pulse``; the replay tests fail if one is renamed.
+    It uses ``run``; for a wire witness ``_feed``; and, for the clock and text witnesses,
+    ``step``, ``_now``, ``read_once`` and ``_pulse``. The replay tests fail if one is renamed.
     """
+    if isinstance(witness, WireWitness):
+        witness._feed = _RecentFeed(witness._feed, clock, LATE_LIMIT_S)
     settle.expect_driver(witness)
     run = witness.run
 

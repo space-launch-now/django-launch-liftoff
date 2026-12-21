@@ -21,8 +21,9 @@ import pytest
 from django.core.management import CommandError, call_command
 from django.db import OperationalError, connection
 
-from launch_liftoff.engine.eventlog import read_events
+from launch_liftoff.engine.eventlog import read_events, replay_calls
 from launch_liftoff.engine.persist import WatchRow
+from launch_liftoff.engine.runner import engine_parts
 from launch_liftoff.management.commands.liftoff_replay import _Settle, _SimClock
 from launch_liftoff.models import LiftoffCall, LiftoffDetection, LiftoffWitnessEvent
 from launch_liftoff.sources.file import FileFrameSource, frame_filename
@@ -69,15 +70,19 @@ def forget_backends():
     made.clear()
 
 
-@pytest.fixture
-def recording(tmp_path):
-    """A generated recording: a frame each second from NET - 60 s to NET + 60 s."""
-    directory = tmp_path / "recording"
+def make_recording(directory, first=FIRST, last=LAST):
+    """Write a generated recording: a frame each second from NET + ``first`` to NET + ``last``."""
     directory.mkdir()
-    for second in range(FIRST, LAST + 1):
+    for second in range(first, last + 1):
         frame = stub_frame(at(second), "climb" if second >= 0 else "pad")
         (directory / frame_filename(frame.taken_at)).write_bytes(frame.jpeg)
     return directory
+
+
+@pytest.fixture
+def recording(tmp_path):
+    """A generated recording: a frame each second from NET - 60 s to NET + 60 s."""
+    return make_recording(tmp_path / "recording")
 
 
 @pytest.fixture(autouse=True)
@@ -698,6 +703,27 @@ def test_the_default_replay_runs_the_clock_and_the_wires_and_says_speech_is_left
     for name in ("clock", "light", "motion"):
         assert pulses_of(events, name), f"the {name} witness did not run"
     assert not pulses_of(events, "speech")
+
+
+def test_a_wire_that_starts_late_pulses_no_frame_the_decider_drops_as_late(tmp_path):
+    """Tasks#2149: the wires start when COUNTDOWN opens, at NET - 30 s here. The file feed holds
+    the whole recording, so they pulsed all of it at once and the decider dropped it as late."""
+    events = tmp_path / "events.jsonl"
+
+    run(
+        make_recording(tmp_path / "recording", first=-300),
+        "--witnesses",
+        "all",
+        "--events-out",
+        str(events),
+        backend="tests.test_replay_modes.never_yes",
+    )
+
+    decider = engine_parts().decider()
+    list(replay_calls(read_events(events).events, decider))
+    assert decider.dropped_count == 0
+    for wire in ("light", "motion"):
+        assert pulses_of(events, wire), f"the {wire} witness did not run"
 
 
 def test_the_option_look_runs_the_look_witnesses_alone(recording, tmp_path):
