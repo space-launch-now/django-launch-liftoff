@@ -11,6 +11,7 @@ import pytest
 
 from launch_liftoff.engine.feeds import FrameFeed
 from launch_liftoff.engine.intake import Intake
+from launch_liftoff.engine.modes import HOLD
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Sequencer, to_json
 from launch_liftoff.engine.registry import WitnessRegistry
@@ -30,6 +31,7 @@ from launch_liftoff.prompts import fast_frame_prompt
 from launch_liftoff.testing import RecordedVision, stub_frame, tiles_reply
 from launch_liftoff.timeutil import iso
 from launch_liftoff.types import ClockReading, TileReading, VisionReply
+from tests.engine.test_hold import feed_more, in_hold, speech
 from tests.helpers import at
 
 WAIT = 5.0
@@ -42,9 +44,14 @@ def reply(clock_text):
 
 
 class Rig:
-    """A feed, a scripted model and a witness. ``read`` pushes a frame and runs one step."""
+    """A feed, a scripted model and a witness. ``read`` pushes a frame and runs one step.
+
+    ``still_s`` is 3 s here, so that a test of the states needs few reads. A test of the stop
+    times passes the real 30 s.
+    """
 
     def __init__(self, replies=(), **kwargs):
+        kwargs.setdefault("still_s", 3.0)
         self.feed = FrameFeed()
         self.vision = RecordedVision(list(replies), tokens_in=0, tokens_out=0)
         self.arrived = at(1000)
@@ -170,7 +177,7 @@ def test_the_same_text_after_a_short_gap_goes_on_counting_the_still_time():
     assert rig.read(3, "T-00:00:28").kind == STOPPED
 
 
-def test_a_moving_clock_that_shows_the_same_text_after_a_long_gap_is_stopped():
+def test_a_gap_within_gap_s_counts_to_the_still_time():
     rig = Rig()
     assert rig.read(0, "T-00:00:28").kind == MOVING
     assert rig.read(2, None).kind == NO_CLOCK
@@ -353,6 +360,79 @@ def test_a_failed_call_costs_nothing_and_does_not_reach_the_callback():
     assert seen == []
 
 
+# --- false stops (Tasks#2152) ------------------------------------------------------------
+
+
+def test_the_same_text_after_a_long_gap_starts_the_still_time_again():
+    # A camera counter read once, 36 s of no clock, read once more: that clock did not stand.
+    rig = Rig(still_s=30.0)
+    assert rig.read(0, "T-00:00:28").kind == MOVING
+    assert states([rig.read(sec, None) for sec in (2, 12, 22, 34)]) == [NO_CLOCK] * 4
+    assert rig.read(36, "T-00:00:28").kind == MOVING
+    # The count starts from 36: the reads are 8 s apart, inside the gap.
+    assert [rig.read(sec, "T-00:00:28") for sec in (44, 52, 60, 65.9)] == [None] * 4
+    assert rig.read(66, "T-00:00:28").kind == STOPPED
+
+
+@pytest.mark.parametrize(("second_read", "state"), [(10.0, STOPPED), (10.1, MOVING)])
+def test_a_gap_of_gap_s_still_counts_and_a_longer_one_does_not(second_read, state):
+    tracker = ClockTracker(still_s=10.0, gap_s=10.0)
+    assert tracker.observe("T-00:00:10", at(0)) == MOVING
+    assert tracker.observe("T-00:00:10", at(second_read)) == state
+
+
+def test_the_still_time_after_a_restart_counts_from_the_restart():
+    rig = Rig(still_s=30.0)
+    rig.read(0, "T-00:00:28")
+    assert [rig.read(sec, "T-00:00:28") for sec in (8, 16, 24)] == [None] * 3
+    assert rig.read(30, "T-00:00:28").kind == STOPPED
+    assert rig.read(50, "T-00:00:27") is None
+    assert rig.read(52, "T-00:00:25").kind == MOVING
+    assert [rig.read(sec, "T-00:00:25") for sec in (60, 68, 76)] == [None] * 3
+    assert rig.read(82, "T-00:00:25").kind == STOPPED
+
+
+def test_a_frozen_overlay_that_then_jumps_down_gives_no_stop():
+    # The webcast overlay stood for 25 s while the count went on, then showed the right time.
+    rig = Rig(still_s=EngineParams.clock_still_s)  # the default is the fix
+    out = [rig.read(0, "T-00:02:00"), rig.read(2, "T-00:01:58")]
+    out += [rig.read(sec, "T-00:01:56") for sec in (*range(4, 29, 2), 29)]
+    out.append(rig.read(31, "T-00:01:30"))
+    assert STOPPED not in states(out)
+    assert out[-1].kind == MOVING
+
+
+def test_a_standing_clock_says_moving_then_nothing_then_one_stopped():
+    rig = Rig(still_s=30.0)
+    assert [rig.read(sec, "T-00:00:28").kind for sec in (0, 2, 2.9)] == [MOVING] * 3
+    assert [rig.read(sec, "T-00:00:28") for sec in (3.0, 4, 12, 20, 28, 29.9)] == [None] * 6
+    assert rig.read(30, "T-00:00:28").kind == STOPPED
+    assert rig.read(32, "T-00:00:28") is None
+
+
+def test_no_moving_pulse_comes_from_a_clock_that_stands_longer_than_moving_s():
+    # The HOLD tree ends a hold after a run of "moving" pulses (``hold_clock_run_s``).
+    rig = Rig(still_s=30.0)
+    pulses = [rig.read(sec, "T-00:00:28") for sec in range(0, 61, 2)]
+    assert [(p.kind, p.frame_at) for p in pulses if p is not None] == [
+        (MOVING, at(0)),
+        (MOVING, at(2)),
+        (STOPPED, at(30)),
+    ]
+
+
+def test_a_stopped_clock_under_a_spoken_hold_does_not_resume_it():
+    rig = Rig(still_s=30.0)
+    decider = in_hold(speech(10, hold=True))
+    pulses = []
+    for sec in range(10, 71, 2):
+        rig.arrived = at(sec)
+        pulses.append(rig.read(sec, "T-00:00:28"))
+    assert feed_more(decider, *[p for p in pulses if p is not None]) == []
+    assert decider.mode == HOLD
+    assert states(pulses) == [MOVING, MOVING, STOPPED]
+
+
 # --- the tracker, alone ------------------------------------------------------------------
 
 
@@ -368,24 +448,43 @@ def test_the_tracker_returns_the_state_for_each_read():
     assert tracker.restarted_at == at(7)
 
 
-def test_the_tracker_refuses_a_zero_still_time():
-    with pytest.raises(ValueError):
-        ClockTracker(still_s=0)
+@pytest.mark.parametrize("name", ["still_s", "moving_s", "gap_s"])
+def test_the_tracker_refuses_a_zero_time(name):
+    with pytest.raises(ValueError, match=name):
+        ClockTracker(**{"still_s": 3.0, name: 0})
 
 
 # --- the thread --------------------------------------------------------------------------
 
 
-def test_the_params_set_the_read_period_and_the_stopped_time():
-    params = EngineParams(clock_read_every_s=7.0, clock_still_s=5.0)
-    witness = clock_factory(FrameFeed(), RecordedVision([]), params)()
-    assert witness.every_s == 7.0
-    assert witness.still_s == 5.0
+def test_the_params_set_the_read_period_and_the_clock_times():
+    params = EngineParams(
+        clock_read_every_s=7.0, clock_still_s=50.0, clock_moving_s=5.0, clock_gap_s=40.0
+    )
+    feed = FrameFeed()
+    vision = RecordedVision([reply("T-00:00:28")] * 4)
+    witness = clock_factory(feed, vision, params)()
+    assert (witness.every_s, witness.still_s) == (7.0, 50.0)
+    assert (witness.moving_s, witness.gap_s) == (5.0, 40.0)
+    out = []
+    for sec in (0, 4, 34, 50):
+        feed.push(stub_frame(at(sec)))
+        out.append(witness.step())
+    # 4 s is under moving_s, the gap of 30 s is under gap_s, and 50 s is still_s.
+    assert [p and p.kind for p in out] == [MOVING, MOVING, None, STOPPED]
 
 
-def test_the_defaults_are_two_seconds_and_three_seconds():
+def test_the_default_clock_times():
     witness = ClockWitness(FrameFeed(), RecordedVision([]))
-    assert (witness.every_s, witness.still_s) == (2.0, 3.0)
+    assert (witness.every_s, witness.still_s) == (2.0, 30.0)
+    assert (witness.moving_s, witness.gap_s) == (3.0, 10.0)
+
+
+def test_a_slow_read_period_widens_the_gap_so_a_clock_can_still_stop():
+    # reads 15 s apart are further apart than clock_gap_s (10 s)
+    rig = Rig(every_s=15.0, still_s=30.0)
+    out = [rig.read(sec, "T-00:00:28") for sec in (0, 15, 30)]
+    assert states(out) == [MOVING, STOPPED]
 
 
 def test_the_witness_runs_in_a_group_and_stops_at_once():

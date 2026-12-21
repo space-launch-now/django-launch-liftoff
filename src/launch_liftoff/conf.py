@@ -63,7 +63,7 @@ DEFAULTS: dict[str, Any] = {
     "CLIMB_BEFORE_S": 120.0,
     "CLIMB_AFTER_S": 120.0,
     "WATCH_START_BEFORE_S": 300.0,
-    "CLOCK_STILL_S": 3.0,
+    "CLOCK_STILL_S": 30.0,
     "LOOK_EVERY_S": 1.0,
     "LOOK_FRAMES": 4,
     "LOOK_FRAME_STEP_S": 1.0,

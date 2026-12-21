@@ -211,7 +211,7 @@ default either, a call of it that used those cache tokens counts in `unpriced_ca
 | `CLIMB_BEFORE_S` | 120 seconds | yes | A climb counts from this long before NET. |
 | `CLIMB_AFTER_S` | 120 seconds | yes | A climb counts until this long after NET (after a late entry into `COUNTDOWN`: after the entry). From this long after NET, with status Go, the late state looks slowly. |
 | `WATCH_START_BEFORE_S` | 300 seconds | yes | A `modes` watch starts when NET is less than this far away. |
-| `CLOCK_STILL_S` | 3 seconds | yes | A clock must stand still this long to be stopped. |
+| `CLOCK_STILL_S` | 30 seconds | yes | A clock must stand still this long to be stopped. |
 | `LOOK_EVERY_S` | 1 second | yes | Time between looks. |
 | `LOOK_FRAMES` | 4 frames | yes | Frames in one look. |
 | `LOOK_FRAME_STEP_S` | 1 second | yes | Time between the frames of one look. |
