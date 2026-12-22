@@ -76,12 +76,14 @@ class ModeState:
     mode. ``calls`` is every call returned so far, in
     order, with the ones of the same run before a mode change; the decider fills it for each tree
     run, so a mode that a test builds by hand has none. ``came_from`` is the mode before this one
-    (None for the start mode, also after a restart)."""
+    (None for the start mode, also after a restart). ``came_by`` is the ``EnterMode.by`` of the
+    move into this mode (None when the tree named no signal)."""
 
     name: str
     entered_at: datetime | None = None
     calls: tuple[Call, ...] = ()
     came_from: str | None = None
+    came_by: str | None = None
 
 
 class Tree(Protocol):
@@ -266,7 +268,8 @@ class Decider:
                     since = action.at if isinstance(action, EnterMode) else None
                     if since is not None:
                         at = max(at, since)  # a later move of this run counts from no earlier
-                    mode = ModeState(target, since or at, came_from=mode.name)
+                    by = action.by if isinstance(action, EnterMode) else None
+                    mode = ModeState(target, since or at, came_from=mode.name, came_by=by)
                     moved = True
                 out.append(action)
             if not moved:
