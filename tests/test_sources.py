@@ -22,6 +22,7 @@ from launch_liftoff.sources.file import (
 from launch_liftoff.sources.reader import STDERR_TAIL_BYTES
 from launch_liftoff.sources.reader import read_some as _read_some
 from launch_liftoff.sources.ytdlp import (
+    REFUSAL_LINE_MAX,
     YtDlpFrameSource,
     _JpegCutter,
     classify_error,
@@ -281,6 +282,59 @@ def test_ytdlp_maps_a_refusal_to_stream_refused_with_site_and_reason(stderr):
         stream_for(Runner(result(stderr=stderr, returncode=1)), kind="x").live_check()
     assert caught.value.site == "x"
     assert caught.value.reason
+
+
+BOT_CHECK_LINE = (
+    "ERROR: [youtube] abc123XYZ_0: Sign in to confirm you\u2019re not a bot."
+    " Use --cookies-from-browser or --cookies for the authentication."
+    " See  https://example.invalid/wiki/faq  for how to pass cookies"
+)
+
+
+def test_a_refusal_keeps_the_whole_line_of_the_text_not_only_the_marker():
+    refusal = classify_error("WARNING: slow\n" + BOT_CHECK_LINE + "\nERROR: more", "youtube")
+    assert isinstance(refusal, StreamRefused)
+    assert refusal.reason == (
+        "ERROR: [youtube] <id>: Sign in to confirm you\u2019re not a bot."
+        " Use --cookies-from-browser or --cookies for the authentication."
+        " See <address> for how to pass cookies"
+    )
+    assert refusal.reason in str(refusal)
+
+
+def test_an_http_refusal_is_not_taken_from_a_line_that_only_has_the_digits():
+    stderr = "frame=  403 fps=30 q=-1.0\n[http] Server returned 403 Forbidden (access denied)"
+    assert classify_error(stderr, "youtube").reason == (
+        "[http] Server returned 403 Forbidden (access denied)"
+    )
+
+
+def test_an_http_refusal_is_not_taken_from_the_line_of_a_404():
+    stderr = "[http] Server returned 404 Not Found\n[http] Server returned 403 Forbidden"
+    assert classify_error(stderr, "youtube").reason == "[http] Server returned 403 Forbidden"
+
+
+def test_a_refusal_line_is_cut_at_the_limit():
+    long_line = "ERROR: HTTP Error 429: Too Many Requests " + "x" * 2000
+    assert len(classify_error(long_line, "x").reason) == REFUSAL_LINE_MAX
+
+
+@pytest.mark.parametrize(
+    ("stderr", "reason"),
+    [
+        (
+            "ERROR: unable to download: HTTP Error 403: Forbidden",
+            "ERROR: unable to download: HTTP Error 403: Forbidden",
+        ),
+        (
+            "junk\n[http] Server returned 403 Forbidden (access denied)",
+            "[http] Server returned 403 Forbidden (access denied)",
+        ),
+        ("ERROR: captcha required", "ERROR: captcha required"),
+    ],
+)
+def test_a_refusal_reason_is_the_line_that_shows_it(stderr, reason):
+    assert classify_error(stderr, "youtube").reason == reason
 
 
 def test_other_failures_are_stream_errors():
