@@ -180,7 +180,7 @@ def classify_error(stderr: str, site: str) -> Exception:
     lowered = text.lower()
     code = _http_refusal(lowered)
     if code is not None:
-        reason = _refusal_line(text, lambda line: _HTTP_4XX.search(line) is not None)
+        reason = _refusal_line(text, lambda line: _http_refusal(line) is not None)
         return StreamRefused(f"{site} refused the stream: {reason}", site=site, reason=reason)
     for marker in _REFUSAL_MARKERS:
         if marker in lowered:

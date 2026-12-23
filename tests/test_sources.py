@@ -309,6 +309,11 @@ def test_an_http_refusal_is_not_taken_from_a_line_that_only_has_the_digits():
     )
 
 
+def test_an_http_refusal_is_not_taken_from_the_line_of_a_404():
+    stderr = "[http] Server returned 404 Not Found\n[http] Server returned 403 Forbidden"
+    assert classify_error(stderr, "youtube").reason == "[http] Server returned 403 Forbidden"
+
+
 def test_a_refusal_line_is_cut_at_the_limit():
     long_line = "ERROR: HTTP Error 429: Too Many Requests " + "x" * 2000
     assert len(classify_error(long_line, "x").reason) == REFUSAL_LINE_MAX
