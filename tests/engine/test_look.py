@@ -324,7 +324,12 @@ def test_n_frames_give_n_pulses_with_the_frame_at_of_each_frame():
     assert [p.kind for p in pulses] == [LOOK_KIND] * 8
     assert [p.witness for p in pulses] == ["look"] * 8
     assert [p.value["yes"] for p in pulses] == [i >= 5 for i in range(8)]
-    assert pulses[7].value == {"yes": True, "confidence": 0.9, "why": "rocket above the tower"}
+    assert pulses[7].value == {
+        "yes": True,
+        "confidence": 0.9,
+        "why": "rocket above the tower",
+        "frames": 4,
+    }
 
 
 def test_a_pulse_is_stamped_with_the_time_of_the_reply_apart_from_frame_at():
@@ -478,12 +483,20 @@ def test_stopping_ends_the_run_and_no_pulse_comes_after():
 # --- Errors ---------------------------------------------------------------------------------
 
 
+def test_the_frames_of_a_look_grow_to_the_strip_size_after_the_witness_starts():
+    # Tasks#2176: the first looks have black tiles; the tree does not count them.
+    frames = [frame(i) for i in range(6)]
+    with Running(RecordedVision([NO] * 6), params=EngineParams(max_looks_in_flight=1)) as run:
+        events = run.push_in_chunks(frames)
+    assert [e.pulse.value["frames"] for e in events] == [1, 2, 3, 4, 4, 4]
+
+
 def test_unreadable_text_gives_yes_none():
     with Running(RecordedVision(["I cannot tell what this is."])) as run:
         run.push(frame(0))
         (event,) = run.events(1)
     assert event.pulse.kind == LOOK_KIND
-    assert event.pulse.value == {"yes": None, "confidence": None, "why": ""}
+    assert event.pulse.value == {"yes": None, "confidence": None, "why": "", "frames": 1}
     assert event.pulse.frame_at == BASE
 
 

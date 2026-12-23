@@ -5,7 +5,16 @@ order and not more than ``LOOK_GAP_FACTOR`` look steps apart. The call time is t
 the second yes. A climb counts only from ``climb_before_s`` before to ``climb_after_s`` after the
 NET of the newest record pulse (D28); a pair outside that span gives no call and one note (a
 ``Call`` of kind ``CALL_OUT_OF_SPAN``, so the decider gives it once). The call has no level (O8).
-Light, motion and speech take no part (P4, P5).
+Speech takes no part (P4, P5).
+
+Two guards against a false call (Tasks#2176; the clock is not read by either):
+
+* A look that has fewer than ``look_frames`` frames in its strip (the first looks after the
+  witness starts: black tiles) does not count, as a yes or as a no. A look with no ``frames`` key
+  (an event file from before the key) counts as full.
+* Before the NET, two yes looks are not enough. A pair whose second yes is before the NET needs
+  a wire that is on (the light or motion wire, as the exit below reads it) or a third yes in a row;
+  the call then comes at the third yes. From the NET on, two yes looks are enough, as before.
 
 A late entry (Tasks#2022, changes D28): when the mode was entered ``climb_after_s`` or more after
 the NET (a slow look or a heard count of the late ``PRE_LAUNCH``, or a slow look of ``HOLD``) and
@@ -48,7 +57,7 @@ from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.engine.table import TreeRegistry
 from launch_liftoff.engine.trees.prelaunch import KEEP_LATEST, late_go_entry, latest_net, now_of
-from launch_liftoff.engine.trees.signals import LOOK_KIND, LOOK_WITNESS
+from launch_liftoff.engine.trees.signals import LOOK_FRAMES_KEY, LOOK_KIND, LOOK_WITNESS
 from launch_liftoff.engine.trees.signals import LOOK_YES_KEY as YES_KEY
 from launch_liftoff.engine.witnesses.wires import LIGHT_NAME, MOTION_NAME, blind_kind
 
@@ -56,6 +65,7 @@ __all__ = [
     "BASELINE_KIND",
     "BLIND_DEADLINE_EXTRA_S",
     "CALL_BLIND_EXIT",
+    "EARLY_YES_RUN",
     "CALL_LIFTOFF",
     "CALL_OUT_OF_SPAN",
     "KEEP_LATEST_KINDS",
@@ -105,6 +115,10 @@ CALL_BLIND_EXIT = "wires_blind_exit"
 # constant for now: the owner may change the number.
 BLIND_DEADLINE_EXTRA_S = 300.0
 
+# Tasks#2176: before the NET, with no wire on, a liftoff call needs this many yes looks in a row.
+# A module constant for now: the owner may change the number.
+EARLY_YES_RUN = 3
+
 # Guess G11 of the build plan: two looks are "in a row" when their frames are at most this many
 # look steps (``look_every_s``) apart.
 LOOK_GAP_FACTOR = 1.5
@@ -145,19 +159,21 @@ def countdown_tree(
 
 def liftoff_rule(window: tuple[Event, ...], mode: ModeState, params: EngineParams) -> list[Action]:
     """The liftoff rule of ``COUNTDOWN`` (P4, P6, D28): ``[Call(liftoff), EnterMode(
-    LIFTOFF_CONFIRMED)]`` for the first pair of yes looks inside the climb span; the one note
-    ``CALL_OUT_OF_SPAN`` for a pair outside it; ``[]`` with no pair or no NET. ``HOLD`` uses it
+    LIFTOFF_CONFIRMED)]`` for the first pair of yes looks inside the climb span that the guards
+    of the module text let through; the one note ``CALL_OUT_OF_SPAN`` when every pair is outside
+    the span; ``[]`` with no pair, no NET, or a pair that a guard refused. ``HOLD`` uses it
     too while a scrub is not confirmed (Tasks#1862), so the liftoff is called the same way."""
     net = latest_net(window)
     if net is None:
         return []
-    pairs = _yes_pairs(window, params.look_every_s * LOOK_GAP_FACTOR)
+    pairs = _yes_pairs(window, params)
     start = late_go_entry(window, mode.entered_at, params)
-    inside = [t for t in pairs if _in_span(t, net, start, params)]
+    in_span = [(t, run) for t, run in pairs if _in_span(t, net, start, params)]
+    inside = [t for t, run in in_span if not _early_refused(window, net, t, run)]
     if inside:
         return [_call(CALL_LIFTOFF, inside[0], net), EnterMode(LIFTOFF_CONFIRMED)]
-    if pairs:
-        return [_call(CALL_OUT_OF_SPAN, pairs[0], net)]
+    if not in_span and pairs:
+        return [_call(CALL_OUT_OF_SPAN, pairs[0][0], net)]
     return []
 
 
@@ -170,18 +186,41 @@ def _call(kind: str, at: datetime, net: datetime) -> Call:
     )
 
 
-def _yes_pairs(window: tuple[Event, ...], max_gap_s: float) -> list[datetime]:
-    """The frame time of the second yes of each pair of looks in a row, oldest first."""
+def _yes_pairs(window: tuple[Event, ...], params: EngineParams) -> list[tuple[datetime, int]]:
+    """The frame time of the second yes of each pair of looks in a row, oldest first, each with
+    the number of yes looks in its run (2 for a first pair, 3 when a third yes follows). A look
+    with too few frames is left out (``_full_look``)."""
+    max_gap_s = params.look_every_s * LOOK_GAP_FACTOR
     looks = [
-        e.pulse for e in window if e.pulse.witness == LOOK_WITNESS and e.pulse.kind == LOOK_KIND
+        e.pulse
+        for e in window
+        if e.pulse.witness == LOOK_WITNESS
+        and e.pulse.kind == LOOK_KIND
+        and _full_look(e.pulse, params)
     ]
-    return [
-        second.frame_at
-        for first, second in zip(looks, looks[1:], strict=False)
-        if first.value.get(YES_KEY) is True
-        and second.value.get(YES_KEY) is True
-        and 0 < (second.frame_at - first.frame_at).total_seconds() <= max_gap_s
-    ]
+    found = []
+    yes_run = 1
+    for first, second in zip(looks, looks[1:], strict=False):
+        both = first.value.get(YES_KEY) is True and second.value.get(YES_KEY) is True
+        in_row = 0 < (second.frame_at - first.frame_at).total_seconds() <= max_gap_s
+        yes_run = yes_run + 1 if both and in_row else 1
+        if yes_run > 1:
+            found.append((second.frame_at, yes_run))
+    return found
+
+
+def _early_refused(window: tuple[Event, ...], net: datetime, at: datetime, yes_run: int) -> bool:
+    """Tasks#2176: a pair whose second yes is before the NET counts only with a wire that is on
+    or ``EARLY_YES_RUN`` yes looks in a row."""
+    if at >= net or yes_run >= EARLY_YES_RUN:
+        return False
+    return not any(_wire_on(window, name) for name in WIRE_NAMES)
+
+
+def _full_look(look: Pulse, params: EngineParams) -> bool:
+    """False for a look whose strip had fewer than ``look_frames`` frames (Tasks#2176)."""
+    frames = look.value.get(LOOK_FRAMES_KEY)
+    return not isinstance(frames, int) or isinstance(frames, bool) or frames >= params.look_frames
 
 
 def _late_entry(net: datetime, mode: ModeState, params: EngineParams) -> datetime | None:

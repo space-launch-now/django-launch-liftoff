@@ -246,10 +246,11 @@ def test_one_yes_sixty_seconds_before_the_net_gives_none():
     assert decider.mode == COUNTDOWN
 
 
-def test_two_yes_sixty_seconds_before_the_net_are_inside_the_span():
+def test_three_yes_sixty_seconds_before_the_net_are_inside_the_span():
+    # Before the NET, two yes looks need a wire (Tasks#2176); with none, the third yes calls.
     decider = make_decider()
-    feed_all(decider, [baseline(), look(-60, True), look(-59, True)])
-    assert [c.at for c in liftoff_calls(decider)] == [at(-59)]
+    feed_all(decider, [baseline(), look(-60, True), look(-59, True), look(-58, True)])
+    assert [c.at for c in liftoff_calls(decider)] == [at(-58)]
 
 
 @pytest.mark.parametrize(
@@ -258,7 +259,9 @@ def test_two_yes_sixty_seconds_before_the_net_are_inside_the_span():
 )
 def test_the_span_edges_are_inclusive(second_yes, is_call):
     decider = make_decider()
-    feed_all(decider, [baseline(-400), look(second_yes - 1, True), look(second_yes, True)])
+    # Tasks#2176: before the NET, two yes looks need a wire that is on.
+    wire_on = pulse("light", "light", {"on": True}, at(second_yes - 2))
+    feed_all(decider, [baseline(-400), wire_on, look(second_yes - 1, True), look(second_yes, True)])
     assert bool(liftoff_calls(decider)) is is_call
     assert bool(notes(decider)) is (not is_call)
 

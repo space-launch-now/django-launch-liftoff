@@ -226,3 +226,74 @@ def test_scrub_at_the_same_second_as_the_change_counts_as_next(det):
     call(det, "scrub", 100)
     matched = [r for r in score_detection(det, RULE) if r.label == "matched"]
     assert [(r.truth, r.gap_s) for r in matched] == [(n, 0.0)]
+
+
+# --- Tasks#2176: an early call is false; a NET move in the edit of In Flight is no scrub -----
+
+
+def test_a_call_252_s_before_in_flight_is_false_not_matched(det):
+    status(det, "Launch in Flight", 252, prev=240)
+    c = call(det, "liftoff", 0)
+    rows = score_detection(det, RULE)
+    assert [(r.kind, r.label, r.gap_s, r.call) for r in rows] == [
+        ("liftoff", "false", -252.0, c),
+        ("liftoff", "missed", None, None),
+    ]
+    assert rows[1].truth is not None  # the In Flight change that no call matched
+
+
+def test_a_call_inside_the_limit_still_matches(det):
+    status(det, "Launch in Flight", 179)
+    c = call(det, "liftoff", 0)
+    (row,) = score_detection(det, RULE)
+    assert (row.label, row.gap_s, row.call) == ("matched", -179.0, c)
+
+
+def test_a_call_exactly_at_the_limit_matches(det):
+    status(det, "Launch in Flight", 180)
+    call(det, "liftoff", 0)
+    (row,) = score_detection(det, RULE)
+    assert (row.label, row.gap_s) == ("matched", -180.0)
+
+
+def test_an_early_false_call_and_a_later_call_in_time_give_false_and_matched(det):
+    status(det, "Launch in Flight", 300)
+    early = call(det, "liftoff", 0)
+    later = call(det, "liftoff", 290)
+    rows = score_detection(det, RULE)
+    assert sorted((r.label, r.call.pk) for r in rows) == sorted(
+        [("false", early.pk), ("matched", later.pk)]
+    )
+
+
+def test_in_flight_with_a_net_move_in_the_same_edit_gives_no_scrub_row(det):
+    status(det, "Launch in Flight", 200, prev=190)
+    net_move(det, 200, net_s=200)
+    call(det, "liftoff", 198)
+    rows = score_detection(det, RULE)
+    assert [(r.kind, r.label) for r in rows] == [("liftoff", "matched")]
+
+
+def test_a_net_move_a_few_seconds_apart_from_in_flight_is_the_same_edit(det):
+    status(det, "Launch in Flight", 200)
+    net_move(det, 203, net_s=200)
+    call(det, "liftoff", 198)
+    assert [(r.kind, r.label) for r in score_detection(det, RULE)] == [("liftoff", "matched")]
+
+
+def test_a_net_move_minutes_before_in_flight_is_still_a_scrub_change(det):
+    status(det, "Launch in Flight", 600)
+    net_move(det, 300, net_s=3600)
+    call(det, "scrub", 290)
+    call(det, "liftoff", 598)
+    assert sorted((r.kind, r.label) for r in score_detection(det, RULE)) == [
+        ("liftoff", "matched"),
+        ("scrub", "matched"),
+    ]
+
+
+def test_a_net_move_with_no_in_flight_is_still_missed_without_a_scrub_call(det):
+    net_move(det, 300)
+    assert [(r.kind, r.label) for r in score_detection(det, RULE, deciders=["d1"])] == [
+        ("scrub", "missed")
+    ]

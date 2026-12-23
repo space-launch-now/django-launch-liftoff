@@ -44,6 +44,7 @@ from launch_liftoff.engine.statuses import HOLD as HOLD_STATUS
 __all__ = [
     "CALL_HOLD",
     "END_STATUSES",
+    "LOOK_FRAMES_KEY",
     "STATUS_EXIT_REASON",
     "SAME_SECOND_S",
     "SIGNAL_CLOCK",
@@ -90,6 +91,10 @@ LOOK_WITNESS = "look"
 LOOK_KIND = "look"
 LOOK_YES_KEY = "yes"
 LOOK_SLOW_KEY = "slow"
+# The number of frames in the strip of the look (Tasks#2176). A look that has fewer than
+# ``look_frames`` has black tiles and does not count for a liftoff. A look without the key (an
+# event file from before the key) counts as full.
+LOOK_FRAMES_KEY = "frames"
 
 # D33 and A10: these statuses end the watch. Hold and Go for Launch end nothing; In Flight starts
 # the limit of D34 (the runner reads it with ``in_flight_seen``).
