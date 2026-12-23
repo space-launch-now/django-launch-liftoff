@@ -10,6 +10,11 @@ run, the tree that decides and the modes it may move to. The trees are in
 The code is the truth. `tests/test_decision_tree_doc.py` compares the diagram and the
 constants table of this page with the code, and fails when they drift apart.
 
+The same trees are drawn on the whiteboard
+[Liftoff detector state map](https://claude.ai/artifact/HL6tLDsE5jVhRdrRhxJ8Jx), with the
+reasons and the measured figures behind each rule. When a rule changes, change the whiteboard
+first, then this page.
+
 ## The modes and their moves
 
 Each arrow is an exit of the mode table. The label says what causes it.
