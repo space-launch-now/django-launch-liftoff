@@ -230,7 +230,7 @@ class Launch:
 def hold_then_resume_then_liftoff():
     return {
         "clock": [stopped(-40), moving(-35)],
-        "look": [look(-30, True), look(-29, True)],
+        "look": [look(-30, True), look(-29, True), look(-28, True)],
     }
 
 
@@ -475,7 +475,7 @@ def test_a_hold_then_a_slow_yes_then_two_fast_yes_looks_gives_hold_then_liftoff(
     script = {
         "clock": [stopped(-40), no_clock(-35)],
         "look_slow": [look(-30, True, slow=True)],
-        "look": [look(-25, True), look(-24, True)],
+        "look": [look(-25, True), look(-24, True), look(-23, True)],
     }
     launch = Launch(-60, script)
 
@@ -606,7 +606,7 @@ def test_called_off_then_the_count_resumes_gives_the_notice_then_count_resumed_t
     script = {
         "clock": [stopped(-40), moving(-30)],
         "speech": [called_off(-35)],
-        "look": [look(-20, True), look(-19, True)],
+        "look": [look(-20, True), look(-19, True), look(-18, True)],
     }
     launch = Launch(-60, script)
 
@@ -719,7 +719,7 @@ def test_a_net_move_with_no_scrub_open_sends_no_closing_notice(live):
 def test_while_a_scrub_is_open_the_look_runs_each_second_and_two_yes_looks_call_the_liftoff(live):
     script = {
         "speech": [called_off(-50)],
-        "look": [look(-20, True), look(-19, True)],
+        "look": [look(-20, True), look(-19, True), look(-18, True)],
         "look_slow": [],
     }
     launch = Launch(-60, script)
@@ -758,7 +758,7 @@ def test_a_slow_look_that_says_no_does_not_break_the_two_yes_looks_of_an_open_sc
     # witness's look, not a look in the row.
     script = {
         "speech": [called_off(-50)],
-        "look": [look(-20, True), look(-19, True)],
+        "look": [look(-20, True), look(-19, True), look(-18, True)],
         "look_slow": [look(-19.5, False, slow=True)],
     }
     launch = Launch(-60, script, stop_after=60)

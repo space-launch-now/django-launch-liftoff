@@ -433,6 +433,7 @@ def test_the_slow_mark_and_look_names_match_the_look_witness():
     assert signals.LOOK_WITNESS == look_witness.WITNESS
     assert signals.LOOK_KIND == look_witness.LOOK_KIND
     assert signals.LOOK_YES_KEY == look_witness.YES_KEY
+    assert signals.LOOK_FRAMES_KEY == look_witness.FRAMES_KEY
     assert prelaunch.LOOK_SLOW_KEY is signals.LOOK_SLOW_KEY
     assert (countdown.LOOK_WITNESS, countdown.LOOK_KIND, countdown.YES_KEY) == (
         signals.LOOK_WITNESS,

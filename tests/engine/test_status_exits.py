@@ -156,6 +156,7 @@ def test_a_call_made_before_in_flight_is_not_changed_by_a_later_in_flight():
     script = Script().to_mode("COUNTDOWN")
     script.look(-5, True)
     script.look(-4, True)
+    script.look(-3, True)  # before the NET the call needs a third yes (Tasks#2176)
     before = script.decider.calls
     assert [c.kind for c in before] == ["liftoff"] and script.decider.mode == "LIFTOFF_CONFIRMED"
 

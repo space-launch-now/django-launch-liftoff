@@ -4,6 +4,12 @@ The rule (Caleb, D37): a liftoff call matches the In Flight status change, a hol
 Hold status change, and a scrub call matches the next NET move or a change to TBD or TBC. The
 score is the call time minus the Launch Library time, so a negative gap means the detector was
 first. This module reads stored rows only: no model call, no network call.
+
+Two limits on that rule (Tasks#2176). A liftoff call more than ``FALSE_EARLY_S`` before the In
+Flight change is false, not matched: Launch Library is a minute or two behind a real liftoff, not
+minutes. The In Flight change that no call matched then scores as missed. A NET move that Launch
+Library saves in the same edit as In Flight (within ``SAME_EDIT_S``) puts the NET at the real
+liftoff time; it is not a scrub, so it gives no scrub row.
 """
 
 from __future__ import annotations
@@ -22,6 +28,13 @@ Label = LiftoffScore.Label
 _IN_FLIGHT_NAMES = ("in flight",)
 _HOLD_NAMES = ("hold",)
 _SCRUB_NAMES = ("to be determined", "tbd", "to be confirmed", "tbc")
+
+# A liftoff call more than this many seconds before the In Flight change is a false call. The
+# seconds are a guess: the one real lag on record is 115 s, and the false call of Tasks#2176 was
+# 252 s early. A module constant for now: the owner may change the number.
+FALSE_EARLY_S = 180.0
+# A NET move and an In Flight change this close in Launch Library time are one edit.
+SAME_EDIT_S = 5.0
 
 
 @dataclass
@@ -51,6 +64,18 @@ def _is_scrub_change(truth: LiftoffTruth) -> bool:
     return truth.kind == LiftoffTruth.Kind.NET or _named(truth, _SCRUB_NAMES)
 
 
+def _scrub_changes(truths: list[LiftoffTruth]) -> list[LiftoffTruth]:
+    """The scrub changes of ``truths``, less a NET move in the same edit as In Flight."""
+    flights = [t.ll_updated_at for t in truths if _is_in_flight(t)]
+
+    def same_edit(truth: LiftoffTruth) -> bool:
+        return truth.kind == LiftoffTruth.Kind.NET and any(
+            abs((truth.ll_updated_at - at).total_seconds()) <= SAME_EDIT_S for at in flights
+        )
+
+    return [t for t in truths if _is_scrub_change(t) and not same_edit(t)]
+
+
 def _gaps(row: _Row) -> tuple[float | None, float | None]:
     call, truth = row.call, row.truth
     if call is None or truth is None:
@@ -71,6 +96,10 @@ def _nearest_unused(call: LiftoffCall, truths: list[LiftoffTruth], used: set[int
     return min(free, key=lambda t: abs((call.called_at - t.ll_updated_at).total_seconds()))
 
 
+def _false_early(call: LiftoffCall, flight: LiftoffTruth) -> bool:
+    return (flight.ll_updated_at - call.called_at).total_seconds() > FALSE_EARLY_S
+
+
 def _rows_liftoff(calls: list[LiftoffCall], truths: list[LiftoffTruth]) -> list[_Row]:
     kind = CallKind.LIFTOFF
     flight = next((t for t in truths if _is_in_flight(t)), None)
@@ -78,8 +107,13 @@ def _rows_liftoff(calls: list[LiftoffCall], truths: list[LiftoffTruth]) -> list[
         return [_Row(kind, Label.MISSED, truth=flight)] if flight else []
     if flight is None:
         return [_Row(kind, Label.FALSE, call=c) for c in calls]
-    first, *extra = calls
-    return [_Row(kind, Label.MATCHED, first, flight)] + [
+    early = [c for c in calls if _false_early(c, flight)]
+    rest = [c for c in calls if c not in early]
+    rows = [_Row(kind, Label.FALSE, c, flight) for c in early]
+    if not rest:
+        return rows + [_Row(kind, Label.MISSED, truth=flight)]
+    first, *extra = rest
+    return [*rows, _Row(kind, Label.MATCHED, first, flight)] + [
         _Row(kind, Label.NOT_MATCHED, c) for c in extra
     ]
 
@@ -113,7 +147,7 @@ def _scrub_truth(call: LiftoffCall, changes: list[LiftoffTruth], used: set[int])
 
 def _rows_scrub(calls: list[LiftoffCall], truths: list[LiftoffTruth]) -> list[_Row]:
     kind = CallKind.SCRUB
-    changes = [t for t in truths if _is_scrub_change(t)]
+    changes = _scrub_changes(truths)
     used: set[int] = set()
     rows = []
     for call in calls:

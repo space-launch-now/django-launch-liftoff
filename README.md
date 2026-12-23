@@ -315,7 +315,9 @@ is used and one WARNING with the setting name goes to the log.
 - `python manage.py liftoff_score <id>... [--launch-key KEY] [--all] [--rule RULE] [--decider NAME]`
   scores detections again, for example after a rule change. The default rule and decider are the
   live ones; a new `--rule` adds score rows and keeps the old rule's rows. Name ids, a launch
-  key or `--all`.
+  key or `--all`. A liftoff call more than 180 s before the In Flight change scores `false` (and the
+  In Flight change `missed`), not `matched`; a NET move in the same Launch Library edit as In
+  Flight is not a scrub change.
 - `python manage.py liftoff_prune_events` deletes the witness events older than `EVENT_LOG_DAYS`
   and prints the count. The module has no scheduler: run it from the host's own (for example once
   a day). Calls, truth rows and scores stay.
@@ -593,7 +595,11 @@ second, on one thread. That thread is the only one that touches the database:
 - `COUNTDOWN`: the strong-look witness runs, one look each second on the newest frames. Two yes
   looks in a row give one `liftoff` call. The row ends `liftoff`, the one notice goes out, and
   the liftoff time on it is the frame time of the second yes. A climb counts from two minutes
-  before to two minutes after the NET. Two minutes after the NET with no call, the mode goes back
+  before to two minutes after the NET. Two guards keep a weak first look from making the call
+  (Tasks#2176). A look whose strip had fewer than four frames (the first looks after the witness
+  starts: black tiles; the `frames` key of the look pulse) does not count, as a yes or as a no.
+  Before the NET, two yes looks are not enough: the call needs a wire that is on, or a third yes
+  in a row, and then comes at the third yes. From the NET on, two yes looks are enough. Two minutes after the NET with no call, the mode goes back
   to `PRE_LAUNCH`. A `COUNTDOWN` entered two minutes or more after the NET (from the late state,
   or from `HOLD`) counts its two minutes from the entry. When the record status at the entry was
   Go for Launch, the climb counts from the entry too, and an In Flight status set later in that

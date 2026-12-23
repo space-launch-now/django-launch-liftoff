@@ -8,8 +8,11 @@ carries ``frame_at`` of the newest frame of its look (P7), never the time of the
 
 Pulses (witness ``look``):
 
-- ``look``: ``{"yes": true | false | None, "confidence": float | None, "why": str}``. ``yes`` is
-  None when the reply was not readable. The slow witness of ``HOLD`` adds ``"slow": true``.
+- ``look``: ``{"yes": true | false | None, "confidence": float | None, "why": str, "frames": int}``.
+  ``yes`` is None when the reply was not readable. ``frames`` is the number of frames in the strip:
+  the first looks after the witness starts have fewer than ``look_frames`` (black tiles), and the
+  ``COUNTDOWN`` tree does not count them (Tasks#2176). The slow witness of ``HOLD`` adds
+  ``"slow": true``.
 - ``look_error``: ``{"error": <name>, "message": str}``. ``error`` is ``BudgetExceeded`` once
   the cost cap stops the calls (one pulse, then silence), or the type name of a failed call.
 
@@ -44,6 +47,7 @@ __all__ = [
     "LOOK_ERROR",
     "QUEUE_FACTOR",
     "SLOW_KEY",
+    "FRAMES_KEY",
     "LOOK_KIND",
     "WITNESS",
     "YES_KEY",
@@ -58,6 +62,7 @@ LOOK_KIND = "look"
 LOOK_ERROR = "look_error"
 SLOW_KEY = "slow"  # in the value of a look of the slow witness (U23)
 YES_KEY = "yes"  # in the value of every look: true, false or None
+FRAMES_KEY = "frames"  # in the value of every look: the frames in its strip (fewer = black tiles)
 QUEUE_FACTOR = 4  # looks held in all (running and waiting) = this many times the pool size
 FRAME_SLACK_S = 0.1  # a live frame has its picture time: gaps are 1/fps, or 0.95/fps in a slew
 _MESSAGE_LIMIT = 200
@@ -217,7 +222,12 @@ class LookWitness(Witness):
             )
         self._meter.end(reply)
         yes, confidence, why = read_look(reply.text)
-        value: dict[str, Any] = {YES_KEY: yes, "confidence": confidence, "why": why}
+        value: dict[str, Any] = {
+            YES_KEY: yes,
+            "confidence": confidence,
+            "why": why,
+            FRAMES_KEY: len(frames),
+        }
         if self._slow:
             value[SLOW_KEY] = True
         return self._pulse(LOOK_KIND, value, newest)
