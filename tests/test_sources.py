@@ -24,6 +24,7 @@ from launch_liftoff.sources.reader import read_some as _read_some
 from launch_liftoff.sources.ytdlp import (
     YtDlpFrameSource,
     _JpegCutter,
+    REFUSAL_LINE_MAX,
     classify_error,
     live_check_from_info,
     media_url,
@@ -281,6 +282,45 @@ def test_ytdlp_maps_a_refusal_to_stream_refused_with_site_and_reason(stderr):
         stream_for(Runner(result(stderr=stderr, returncode=1)), kind="x").live_check()
     assert caught.value.site == "x"
     assert caught.value.reason
+
+
+BOT_CHECK_LINE = (
+    "ERROR: [youtube] abc123XYZ_0: Sign in to confirm you\u2019re not a bot. Use --cookies-from-browser"
+    " or --cookies for the authentication. See  https://example.invalid/wiki/faq  for how to pass cookies"
+)
+
+
+def test_a_refusal_keeps_the_whole_line_of_the_text_not_only_the_marker():
+    refusal = classify_error("WARNING: slow\n" + BOT_CHECK_LINE + "\nERROR: more", "youtube")
+    assert isinstance(refusal, StreamRefused)
+    assert refusal.reason == (
+        "ERROR: [youtube] <id>: Sign in to confirm you\u2019re not a bot. Use --cookies-from-browser"
+        " or --cookies for the authentication. See <address> for how to pass cookies"
+    )
+    assert refusal.reason in str(refusal)
+
+
+def test_a_refusal_line_is_cut_at_the_limit():
+    long_line = "ERROR: HTTP Error 429: Too Many Requests " + "x" * 2000
+    assert len(classify_error(long_line, "x").reason) == REFUSAL_LINE_MAX
+
+
+@pytest.mark.parametrize(
+    ("stderr", "reason"),
+    [
+        (
+            "ERROR: unable to download: HTTP Error 403: Forbidden",
+            "ERROR: unable to download: HTTP Error 403: Forbidden",
+        ),
+        (
+            "junk\n[http] Server returned 403 Forbidden (access denied)",
+            "[http] Server returned 403 Forbidden (access denied)",
+        ),
+        ("ERROR: captcha required", "ERROR: captcha required"),
+    ],
+)
+def test_a_refusal_reason_is_the_line_that_shows_it(stderr, reason):
+    assert classify_error(stderr, "youtube").reason == reason
 
 
 def test_other_failures_are_stream_errors():

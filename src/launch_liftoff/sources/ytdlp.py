@@ -40,7 +40,7 @@ from typing import Any
 
 from launch_liftoff.engine.feeds import ENDED, STALLED, FrameFeed
 from launch_liftoff.errors import NotLive, StreamEnded, StreamError, StreamRefused
-from launch_liftoff.sources.reader import Child, Reader, StderrTail
+from launch_liftoff.sources.reader import Child, Reader, StderrTail, scrub
 from launch_liftoff.sources.runtime import RunTime
 from launch_liftoff.types import AudioClip, Frame, LiveCheck, LiveStream, StreamRef
 
@@ -154,16 +154,36 @@ def _http_refusal(lowered: str) -> str | None:
     return None
 
 
+# The most of a refusal line that is kept. The breaker keeps 500 characters of a reason too.
+REFUSAL_LINE_MAX = 500
+
+
+def _refusal_line(text: str, hits: Sequence[str]) -> str:
+    """The first line of ``text`` that holds one of ``hits`` (the first line that has text, when
+    none does), scrubbed to one line (no address, no video id) and cut to ``REFUSAL_LINE_MAX``.
+    The full line shows which check the site made (Tasks#2167): ``sign in to confirm`` alone does
+    not."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    line = next((x for x in lines if any(h in x.lower() for h in hits)), lines[0] if lines else "")
+    return scrub(line, limit=10_000)[:REFUSAL_LINE_MAX]
+
+
 def classify_error(stderr: str, site: str) -> Exception:
-    """Map yt-dlp or ffmpeg error text to an error. A refusal is never retried by the module."""
+    """Map yt-dlp or ffmpeg error text to an error. A refusal is never retried by the module.
+
+    A refusal keeps the whole line of the text that shows it, as ``reason`` and in its message,
+    so the detection row, the breaker and the notice name the check that the site made."""
     text = (stderr or "").strip()
     lowered = text.lower()
     code = _http_refusal(lowered)
     if code is not None:
-        return StreamRefused(f"{site} refused the stream: {code}", site=site, reason=code)
+        hit = code.removeprefix("http ")
+        reason = _refusal_line(text, (hit,)) or code
+        return StreamRefused(f"{site} refused the stream: {reason}", site=site, reason=reason)
     for marker in _REFUSAL_MARKERS:
         if marker in lowered:
-            return StreamRefused(f"{site} refused the stream: {marker}", site=site, reason=marker)
+            reason = _refusal_line(text, (marker,)) or marker
+            return StreamRefused(f"{site} refused the stream: {reason}", site=site, reason=reason)
     return StreamError(text[-300:] or "the stream tool failed")
 
 

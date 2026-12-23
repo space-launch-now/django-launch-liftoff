@@ -18,7 +18,8 @@ from launch_liftoff.attempts import take_lease
 from launch_liftoff.engine import hook
 from launch_liftoff.errors import StreamRefused
 from launch_liftoff.models import LiftoffAdminSettings, LiftoffDetection, LiftoffSiteBreaker
-from launch_liftoff.notify import finish_and_notify
+from launch_liftoff.notify import finish_and_notify, svc_of
+from launch_liftoff.sources.ytdlp import classify_error
 from launch_liftoff.services import disable_launch, enable_launch, retry_notification
 from launch_liftoff.testing import FakeFrameSource, FakeStream
 from launch_liftoff.types import Deps, LiveCheck, StreamRef
@@ -338,6 +339,20 @@ def test_a_refusal_ends_stream_refused_with_one_notice_and_no_retry(live):
     row = harness.row()
     assert row.notified_at is None  # the breaker notice covers this row
     assert row.notify_error == "covered by the site breaker notice"
+
+
+def test_the_row_of_a_refused_watch_keeps_the_full_refusal_line(live):
+    stderr = "ERROR: [youtube] abc123XYZ_0: Sign in to confirm you're not a bot. Use --cookies"
+    source = FakeFrameSource([classify_error(stderr, "youtube")], kind="youtube")
+    harness = with_sources(Harness(-60), source)
+
+    assert harness.run().outcome == "stream_refused"
+
+    line = "ERROR: [youtube] <id>: Sign in to confirm you're not a bot. Use --cookies"
+    row = harness.row()
+    assert svc_of(row)["refused"] == {"site": "youtube", "reason": line}
+    assert LiftoffSiteBreaker.objects.get(site="youtube").reason == line
+    assert line in harness.sent[0].detail
 
 
 def test_one_no_result_per_site_per_breaker_period(live):
