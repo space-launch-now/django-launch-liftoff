@@ -126,11 +126,11 @@ def test_the_pair_comes_from_the_first_two_full_looks():
 
 
 def test_a_short_look_is_not_a_no_either():
+    # The short no between two full yes looks does not break their pair.
     decider = run(
-        seen(3, True, 0.9, frames=4), seen(4, False, 0.9, frames=3), seen(5, True, 0.9, frames=4)
+        seen(3, True, 0.9, frames=4), seen(3.5, False, 0.9, frames=3), seen(4, True, 0.9, frames=4)
     )
-    # The short look is out; the two full yes looks are 2 s apart, more than 1.5 look steps.
-    assert liftoff_calls(decider) == []
+    assert [c.at for c in liftoff_calls(decider)] == [at(4)]
 
 
 def test_a_look_without_the_frames_key_counts_as_full():
