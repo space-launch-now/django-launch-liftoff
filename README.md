@@ -324,11 +324,17 @@ is used and one WARNING with the setting name goes to the log.
 
 ## How a liftoff, a scrub and a hold are decided
 
+The full tree (every mode, exit, guard and constant) is in [docs/decision-tree.md](docs/decision-tree.md).
+
 The `modes` engine decides (see "The modes engine" below for its modes, witnesses and calls). In
-short: two yes looks in a row on the newest frames give a liftoff; a hold comes from the clock standing still
-(only whether it moves, never the time it shows), the speech, hold text on the screen or the Launch Library status, and sends one `hold`
-notification for each episode; a scrub read of the speech ends the watch with `scrub`. A hold
-never ends the watch and never counts as a scrub. When the count is on again for less than 20
+short: two yes looks in a row on the newest frames give a liftoff (before the NET the call also
+needs a wire that is on or a third yes, and a look with fewer than four frames does not count); a
+hold comes from the clock standing still (only whether it moves, never the time it shows), the
+speech, hold text on the screen or the Launch Library status, and sends one `hold` notification
+for each episode. A scrub read of the speech sends a `scrub_pending` notice and moves the watch to
+`HOLD`; a second signal (the words again, a scrub card, a NET move to another day, or the end of
+the broadcast) confirms it and ends the watch with `scrub`. A hold never ends the watch and never
+counts as a scrub. When the count is on again for less than 20
 seconds and then holds again, it is the same episode: no second notification. A yes from the slow
 look ends a hold even while the clock shows `stopped`, because a clock graphic can freeze while
 the rocket climbs; when a hold follows within 120 seconds of a move that the slow look alone made,
@@ -614,10 +620,13 @@ second, on one thread. That thread is the only one that touches the database:
   `hold` notice; a second hold in one watch is a second row. A hold that only the record gave
   carries the signal `from the record`. Leaving `HOLD` sets `resolved_at`. In `HOLD` the strong
   look is replaced by the slow look (`look_slow`, one look each `hold_look_every_s`); a slow yes
-  moves the watch back to `COUNTDOWN`, where the fast look runs again. A scrub read of the
-  speech (with a scrub card on the screen: level `high`, else `medium`) ends the row with the
-  outcome `scrub`; the one notice shows the level (as the confidence) and the signals. A
-  `record.net` pulse ends the watch with the outcome `net_moved`. A `climb_out_of_span` call is
+  moves the watch back to `COUNTDOWN`, where the fast look runs again. So does a spoken resume,
+  the clock moving after a stop, or a clock that runs for 20 s. A scrub read of the speech sends
+  a `scrub_pending` notice and opens a scrub; a second signal confirms it and ends the row with the
+  outcome `scrub` (level `high` when a signal that is not speech agrees, `medium` when the second
+  signal is the words again); the one notice shows the level (as the confidence) and the
+  signals. A `record.net` pulse ends the watch with the outcome `net_moved`, except with a scrub
+  open, where a move to another day confirms the scrub. A `climb_out_of_span` call is
   logged and never a notice.
 - `EndWatch` ends the row with an outcome the module has (`net_moved`, `stream_ended`,
   `timeout`, `host_closed`, `window_closed`; an unknown reason gives `window_closed`).
@@ -677,8 +686,8 @@ new row; an older row still holds them, nothing reads them, and nothing writes t
 The default witnesses are the look, the slow look, the clock, the text witness (they need a
 frame feed) and the speech witness (it needs `stream.audio` and `Deps.transcriber`; the
 `whisper` extra is optional). A witness that the stream or the host cannot give is skipped with
-one warning and the watch goes on. Not built yet: the witnesses for the live check, light and
-motion (the mode table names them; the group skips a name with no factory).
+one warning and the watch goes on. The live check (`stream_live`) and the `light` and `motion`
+wires are built too; the wires need the `wires` extra.
 
 **Blind wires and dead feeds.** A wire whose feed is stalled or has ended is blind, not off. The
 light and motion witnesses then pulse `light.blind` and `motion.blind` (at once, again when the
