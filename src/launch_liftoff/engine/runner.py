@@ -1321,11 +1321,15 @@ class _Watch:
         return None
 
     def _set_read_rate(self, now: datetime | None) -> None:
-        """Tell the trigger whether speech is read at the ``HOLD`` rate (``ReadRequester.
-        hold_rate``): the one timer that sets the rate (Tasks#2160)."""
+        """Tell the trigger whether speech is read at the ``HOLD`` rate
+        (``prelaunch.read_at_hold_rate``): the one rate switch (Tasks#2160)."""
         self._read_trigger.set_hold(
-            self._reads.hold_rate(
-                now, self._decider.window, self._decider.mode, self._decider.entered_at
+            prelaunch.read_at_hold_rate(
+                self._decider.window,
+                now,
+                self._decider.mode,
+                self._decider.entered_at,
+                self._params,
             )
         )
 

@@ -913,8 +913,9 @@ def test_a_late_countdown_is_read_at_the_hold_rate_from_its_entry_to_the_end_of_
     assert harness.starts("look") == [-30.0, 200.0]  # the second start is the late entry
     got = harness.fast_seconds()
     # Each value is read after a 1 s sleep, before the step of that second: one second late.
-    assert got == [[1, SPAN], [201, 200 + SPAN]]
-    assert harness.fast_at[SPAN + 1] is False  # between the two spans: the late PRE_LAUNCH
+    # The late COUNTDOWN closes at the end of its span, so the loop sets the rate back at +320.
+    assert got == [[1, SPAN + 1], [201, 200 + SPAN]]
+    assert harness.fast_at[SPAN + 2] is False  # between the two spans: the late PRE_LAUNCH
     assert harness.fast_at[200 + SPAN + 1] is False  # after the span of the late entry
 
 
@@ -925,4 +926,4 @@ def test_with_a_status_other_than_go_only_the_net_span_is_read_at_the_hold_rate(
 
     harness.run()
 
-    assert harness.fast_seconds() == [[1, SPAN]]
+    assert harness.fast_seconds() == [[1, SPAN + 1]]

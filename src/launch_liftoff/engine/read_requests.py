@@ -6,12 +6,10 @@ Library record changes, or T-0 passes with no liftoff (once for each NET,
 ``no_liftoff_read_after_s`` after it). A request is a hint; the witness reads when new words and
 the gap allow it. The reason is a fixed code: no pulse value and no quote.
 
-The rate of the timed reads is not a request: ``hold_rate`` says when speech is read at the
-``HOLD`` rate where an abort can happen (Tasks#2150, Tasks#2160). It is true in ``HOLD``, from
-T-0 to the end of the climb span, and in a ``COUNTDOWN`` entered late with status Go, from the
-entry to the end of its climb span (the span that ``COUNTDOWN`` counts a climb in). The loop gives
-it to ``ReadTrigger.set_hold``, so one timer, the one of the speech witness, sets the rate. A
-liftoff call stops the witnesses and so the reads.
+The rate of the timed reads is not a request: ``prelaunch.read_at_hold_rate`` says when speech is
+read at the ``HOLD`` rate where an abort can happen (Tasks#2150, Tasks#2160), and the loop gives it
+to ``ReadTrigger.set_hold``, so one timer, the one of the speech witness, sets the rate. A liftoff
+call stops the witnesses and so the reads.
 """
 
 from __future__ import annotations
@@ -19,7 +17,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 
-from launch_liftoff.engine.modes import COUNTDOWN, HOLD
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event, Pulse
 from launch_liftoff.engine.trees import prelaunch, scrub, signals
@@ -48,8 +45,6 @@ class ReadRequester:
 
     def __init__(self, params: EngineParams) -> None:
         self._after = timedelta(seconds=params.no_liftoff_read_after_s)
-        self._climb_span = timedelta(seconds=params.climb_after_s)
-        self._params = params
         self._clock_kind: str | None = None  # the newest state of the clock witness
         self._card_up = False  # the newest text read showed a card
         self._no_liftoff_asked: set[datetime] = set()  # the NETs that got their read after T-0
@@ -88,22 +83,3 @@ class ReadRequester:
                 self._no_liftoff_asked.add(net)
                 return READ_NO_LIFTOFF
         return None
-
-    def hold_rate(
-        self, now: datetime | None, window: Sequence[Event], mode: str, entered_at: datetime | None
-    ) -> bool:
-        """True when speech is read at the ``HOLD`` rate at ``now`` (None: no tick yet): in
-        ``HOLD``; from the NET to ``climb_after_s`` after it; and, in a ``COUNTDOWN`` entered late
-        with status Go (``prelaunch.late_go_entry``), from the entry to ``climb_after_s`` after
-        it."""
-        if mode == HOLD:
-            return True
-        if now is None:  # no tick yet
-            return False
-        net = prelaunch.latest_net(window)
-        if net is not None and net <= now < net + self._climb_span:
-            return True
-        late = (
-            prelaunch.late_go_entry(window, entered_at, self._params) if mode == COUNTDOWN else None
-        )
-        return late is not None and late <= now < late + self._climb_span
