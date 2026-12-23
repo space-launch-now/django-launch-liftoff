@@ -58,7 +58,7 @@ from datetime import datetime, timedelta
 
 from launch_liftoff.engine.actions import Action, EndWatch, EnterMode
 from launch_liftoff.engine.decider import ModeState, Tree
-from launch_liftoff.engine.modes import COUNTDOWN, PRE_LAUNCH
+from launch_liftoff.engine.modes import COUNTDOWN, HOLD, PRE_LAUNCH
 from launch_liftoff.engine.params import EngineParams
 from launch_liftoff.engine.pulses import Event
 from launch_liftoff.engine.statuses import is_go_for_launch
@@ -90,6 +90,7 @@ __all__ = [
     "latest_net",
     "net_move_end_rule",
     "now_of",
+    "read_at_hold_rate",
     "register",
     "status_at",
     "status_of",
@@ -235,6 +236,34 @@ def late_go_entry(
     if entered_at < net + timedelta(seconds=params.climb_after_s):
         return None
     return entered_at if is_go_for_launch(status_at(window, entered_at)) else None
+
+
+def read_at_hold_rate(
+    window: Sequence[Event],
+    now: datetime | None,
+    mode: str,
+    entered_at: datetime | None,
+    params: EngineParams,
+) -> bool:
+    """True when speech is read at the ``HOLD`` rate at frame time ``now`` (None: no tick yet), so
+    an abort is heard soon where it can happen (Tasks#2150, Tasks#2160). That is: in ``HOLD``;
+    from the NET to ``climb_after_s`` after it; and, in a ``COUNTDOWN`` entered late with status
+    Go (``late_go_entry``), from the entry to ``climb_after_s`` after it. The end of a span counts,
+    as in the climb span of ``COUNTDOWN``. The span before the NET (``climb_before_s``) does not:
+    no abort of a climb is heard there.
+
+    The one rate switch of the loop: the speech witness is the one timer; nothing else asks for
+    reads at this rate."""
+    if mode == HOLD:
+        return True
+    if now is None:
+        return False
+    span = timedelta(seconds=params.climb_after_s)
+    net = latest_net(window)
+    if net is not None and net <= now <= net + span:
+        return True
+    late = late_go_entry(window, entered_at, params) if mode == COUNTDOWN else None
+    return late is not None and late <= now <= late + span
 
 
 def witnesses_for(

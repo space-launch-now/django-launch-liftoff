@@ -1150,9 +1150,9 @@ class _Watch:
         """Stop the running witnesses that the mode does not name and start the ones it names.
         In the late ``PRE_LAUNCH`` the slow look runs and the clock does not; in a ``COUNTDOWN``
         entered late with status Go the clock does not run (``_wanted``). Nothing starts once the
-        watch is ending. The speech witness reads more often in ``HOLD``, so its trigger is told
-        first (Tasks#2070)."""
-        self._read_trigger.set_hold(self._decider.mode == HOLD)
+        watch is ending. The speech witness reads more often at the ``HOLD`` rate, so its trigger
+        is told first (Tasks#2070)."""
+        self._set_read_rate(prelaunch.now_of(self._decider.window))
         if self._stream is None or self._witnesses_stopped:
             return
         wanted = self._applied = self._wanted()
@@ -1320,9 +1320,24 @@ class _Watch:
             )
         return None
 
+    def _set_read_rate(self, now: datetime | None) -> None:
+        """Tell the trigger whether speech is read at the ``HOLD`` rate
+        (``prelaunch.read_at_hold_rate``): the one rate switch (Tasks#2160)."""
+        self._read_trigger.set_hold(
+            prelaunch.read_at_hold_rate(
+                self._decider.window,
+                now,
+                self._decider.mode,
+                self._decider.entered_at,
+                self._params,
+            )
+        )
+
     def _request_reads(self, pulse: Pulse) -> None:
         """Ask the speech witness for a read at once when another witness sees something strange
-        (``ReadRequester``)."""
+        (``ReadRequester``), and keep its read rate in step with the clock."""
+        if pulse.kind == "tick":
+            self._set_read_rate(pulse.frame_at)
         reason = self._reads.reason(pulse, self._decider.window)
         if reason is not None:
             self._read_trigger.request(reason)
