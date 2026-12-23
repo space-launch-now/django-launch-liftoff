@@ -158,13 +158,13 @@ def _http_refusal(lowered: str) -> str | None:
 REFUSAL_LINE_MAX = 500
 
 
-def _refusal_line(text: str, hits: Sequence[str]) -> str:
-    """The first line of ``text`` that holds one of ``hits`` (the first line that has text, when
+def _refusal_line(text: str, shows: Callable[[str], bool]) -> str:
+    """The first line of ``text`` that ``shows`` the refusal (the first line that has text, when
     none does), scrubbed to one line (no address, no video id) and cut to ``REFUSAL_LINE_MAX``.
     The full line shows which check the site made (Tasks#2167): ``sign in to confirm`` alone does
     not."""
     lines = [line for line in text.splitlines() if line.strip()]
-    line = next((x for x in lines if any(h in x.lower() for h in hits)), lines[0] if lines else "")
+    line = next((x for x in lines if shows(x.lower())), lines[0] if lines else "")
     return scrub(line, limit=10_000)[:REFUSAL_LINE_MAX]
 
 
@@ -177,12 +177,11 @@ def classify_error(stderr: str, site: str) -> Exception:
     lowered = text.lower()
     code = _http_refusal(lowered)
     if code is not None:
-        hit = code.removeprefix("http ")
-        reason = _refusal_line(text, (hit,)) or code
+        reason = _refusal_line(text, lambda line: _HTTP_4XX.search(line) is not None) or code
         return StreamRefused(f"{site} refused the stream: {reason}", site=site, reason=reason)
     for marker in _REFUSAL_MARKERS:
         if marker in lowered:
-            reason = _refusal_line(text, (marker,)) or marker
+            reason = _refusal_line(text, marker.__contains__) or marker
             return StreamRefused(f"{site} refused the stream: {reason}", site=site, reason=reason)
     return StreamError(text[-300:] or "the stream tool failed")
 

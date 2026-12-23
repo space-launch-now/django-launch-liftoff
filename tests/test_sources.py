@@ -302,6 +302,13 @@ def test_a_refusal_keeps_the_whole_line_of_the_text_not_only_the_marker():
     assert refusal.reason in str(refusal)
 
 
+def test_an_http_refusal_is_not_taken_from_a_line_that_only_has_the_digits():
+    stderr = "frame=  403 fps=30 q=-1.0\n[http] Server returned 403 Forbidden (access denied)"
+    assert classify_error(stderr, "youtube").reason == (
+        "[http] Server returned 403 Forbidden (access denied)"
+    )
+
+
 def test_a_refusal_line_is_cut_at_the_limit():
     long_line = "ERROR: HTTP Error 429: Too Many Requests " + "x" * 2000
     assert len(classify_error(long_line, "x").reason) == REFUSAL_LINE_MAX
