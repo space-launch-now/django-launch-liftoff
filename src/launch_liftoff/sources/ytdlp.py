@@ -181,7 +181,7 @@ def classify_error(stderr: str, site: str) -> Exception:
         return StreamRefused(f"{site} refused the stream: {reason}", site=site, reason=reason)
     for marker in _REFUSAL_MARKERS:
         if marker in lowered:
-            reason = _refusal_line(text, marker.__contains__) or marker
+            reason = _refusal_line(text, lambda line, marker=marker: marker in line) or marker
             return StreamRefused(f"{site} refused the stream: {reason}", site=site, reason=reason)
     return StreamError(text[-300:] or "the stream tool failed")
 
