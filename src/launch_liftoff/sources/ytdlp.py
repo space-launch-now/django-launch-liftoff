@@ -156,8 +156,8 @@ def _http_refusal(lowered: str) -> str | None:
 
 # The most of a refusal line that is kept. The breaker keeps 500 characters of a reason too.
 REFUSAL_LINE_MAX = 500
-# ``scrub`` keeps the tail of a line. A refusal keeps the head (it names the check), so ``scrub`` gets
-# room for the whole line and the head is cut after.
+# ``scrub`` keeps the tail of a line. A refusal keeps the head (it names the check), so ``scrub``
+# gets room for the whole line and the head is cut after.
 _SCRUB_WHOLE_LINE = 10_000
 
 
