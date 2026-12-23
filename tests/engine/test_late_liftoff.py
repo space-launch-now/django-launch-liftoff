@@ -874,3 +874,55 @@ def test_three_hours_of_late_waiting_stay_under_the_model_call_cap():
     assert looks < PARAMS.max_model_calls
     with_clock = looks + 3 * 3600 / PARAMS.clock_read_every_s
     assert with_clock > PARAMS.max_model_calls
+
+
+# --- Tasks#2160: speech is read at the HOLD rate in the span of a late COUNTDOWN ----------------
+
+
+class RateHarness(LateHarness):
+    """A ``LateHarness`` that keeps what the read trigger says (the rate of the speech reads) at
+    each sleep of the loop, by the seconds from NET."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.trigger = None
+        self.fast_at: dict[float, bool] = {}
+
+    def witnesses(self, ctx):
+        self.trigger = ctx.read_trigger
+        return super().witnesses(ctx)
+
+    def note_clock(self, harness):
+        super().note_clock(harness)
+        if self.trigger is not None:
+            self.fast_at[(self.now - NET).total_seconds()] = self.trigger.hold
+
+    def fast_seconds(self):
+        return spans(s for s, fast in sorted(self.fast_at.items()) if fast)
+
+
+@pytest.mark.django_db
+def test_a_late_countdown_is_read_at_the_hold_rate_from_its_entry_to_the_end_of_its_span(live):
+    # The NET span ends at +120. The slow yes at +200 opens COUNTDOWN with status Go, so it counts
+    # its climb from the entry to +320 (``SPAN`` after it), and with no climb it closes then. The
+    # speech is read at the HOLD rate in both spans and at the timed rate between and after them.
+    harness = RateHarness(-60, slow=slow_rows((200, True)), stop_after=400)
+
+    harness.run()
+
+    assert harness.starts("look") == [-30.0, 200.0]  # the second start is the late entry
+    got = harness.fast_seconds()
+    # Each value is read after a 1 s sleep, before the step of that second: one second late.
+    assert got == [[1, SPAN], [201, 200 + SPAN]]
+    assert harness.fast_at[SPAN + 1] is False  # between the two spans: the late PRE_LAUNCH
+    assert harness.fast_at[200 + SPAN + 1] is False  # after the span of the late entry
+
+
+@pytest.mark.django_db
+def test_with_a_status_other_than_go_only_the_net_span_is_read_at_the_hold_rate(live):
+    # The slow yes opens no late COUNTDOWN with status TBC, so there is no late span.
+    harness = RateHarness(-60, slow=slow_rows((200, True)), status="TBC", stop_after=400)
+
+    harness.run()
+
+    assert harness.fast_seconds() == [[1, SPAN]]
