@@ -156,6 +156,9 @@ def _http_refusal(lowered: str) -> str | None:
 
 # The most of a refusal line that is kept. The breaker keeps 500 characters of a reason too.
 REFUSAL_LINE_MAX = 500
+# ``scrub`` keeps the tail of a line. A refusal keeps the head (it names the check), so ``scrub`` gets
+# room for the whole line and the head is cut after.
+_SCRUB_WHOLE_LINE = 10_000
 
 
 def _refusal_line(text: str, shows: Callable[[str], bool]) -> str:
@@ -165,7 +168,7 @@ def _refusal_line(text: str, shows: Callable[[str], bool]) -> str:
     not."""
     lines = [line for line in text.splitlines() if line.strip()]
     line = next((x for x in lines if shows(x.lower())), lines[0] if lines else "")
-    return scrub(line, limit=10_000)[:REFUSAL_LINE_MAX]
+    return scrub(line, limit=_SCRUB_WHOLE_LINE)[:REFUSAL_LINE_MAX]
 
 
 def classify_error(stderr: str, site: str) -> Exception:
@@ -177,11 +180,11 @@ def classify_error(stderr: str, site: str) -> Exception:
     lowered = text.lower()
     code = _http_refusal(lowered)
     if code is not None:
-        reason = _refusal_line(text, lambda line: _HTTP_4XX.search(line) is not None) or code
+        reason = _refusal_line(text, lambda line: _HTTP_4XX.search(line) is not None)
         return StreamRefused(f"{site} refused the stream: {reason}", site=site, reason=reason)
     for marker in _REFUSAL_MARKERS:
         if marker in lowered:
-            reason = _refusal_line(text, lambda line, marker=marker: marker in line) or marker
+            reason = _refusal_line(text, lambda line, marker=marker: marker in line)
             return StreamRefused(f"{site} refused the stream: {reason}", site=site, reason=reason)
     return StreamError(text[-300:] or "the stream tool failed")
 
