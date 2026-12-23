@@ -22,9 +22,9 @@ from launch_liftoff.sources.file import (
 from launch_liftoff.sources.reader import STDERR_TAIL_BYTES
 from launch_liftoff.sources.reader import read_some as _read_some
 from launch_liftoff.sources.ytdlp import (
+    REFUSAL_LINE_MAX,
     YtDlpFrameSource,
     _JpegCutter,
-    REFUSAL_LINE_MAX,
     classify_error,
     live_check_from_info,
     media_url,
@@ -285,8 +285,9 @@ def test_ytdlp_maps_a_refusal_to_stream_refused_with_site_and_reason(stderr):
 
 
 BOT_CHECK_LINE = (
-    "ERROR: [youtube] abc123XYZ_0: Sign in to confirm you\u2019re not a bot. Use --cookies-from-browser"
-    " or --cookies for the authentication. See  https://example.invalid/wiki/faq  for how to pass cookies"
+    "ERROR: [youtube] abc123XYZ_0: Sign in to confirm you\u2019re not a bot."
+    " Use --cookies-from-browser or --cookies for the authentication."
+    " See  https://example.invalid/wiki/faq  for how to pass cookies"
 )
 
 
@@ -294,8 +295,9 @@ def test_a_refusal_keeps_the_whole_line_of_the_text_not_only_the_marker():
     refusal = classify_error("WARNING: slow\n" + BOT_CHECK_LINE + "\nERROR: more", "youtube")
     assert isinstance(refusal, StreamRefused)
     assert refusal.reason == (
-        "ERROR: [youtube] <id>: Sign in to confirm you\u2019re not a bot. Use --cookies-from-browser"
-        " or --cookies for the authentication. See <address> for how to pass cookies"
+        "ERROR: [youtube] <id>: Sign in to confirm you\u2019re not a bot."
+        " Use --cookies-from-browser or --cookies for the authentication."
+        " See <address> for how to pass cookies"
     )
     assert refusal.reason in str(refusal)
 
